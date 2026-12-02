@@ -2288,9 +2288,34 @@ pub fn encode_initial_yrs_text(text: &str) -> Vec<u8> {
     {
         let mut txn = doc.transact_mut();
         if !text.is_empty() {
-            ytext.insert(&mut txn, 0, text);
+            // Normalize CRLF/CR to LF so Yrs offsets stay aligned with CodeMirror 6's LF line model
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            ytext.insert(&mut txn, 0, &normalized);
         }
     }
     let txn = doc.transact();
     txn.encode_state_as_update_v1(&StateVector::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_initial_yrs_text;
+    use yrs::{Doc, GetString, Transact, Update, updates::decoder::Decode};
+
+    #[test]
+    fn test_encode_initial_yrs_text_normalizes_crlf() {
+        let update = encode_initial_yrs_text("\\documentclass{article}\r\n\\begin{document}\r\nHi\r\\end{document}\r\n");
+        let doc = Doc::new();
+        let ytext = doc.get_or_insert_text("content");
+        {
+            let mut txn = doc.transact_mut();
+            let decoded = Update::decode_v1(&update).expect("valid Yrs v1 update");
+            let _ = txn.apply_update(decoded);
+        }
+        let txn = doc.transact();
+        assert_eq!(
+            ytext.get_string(&txn),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n"
+        );
+    }
 }
