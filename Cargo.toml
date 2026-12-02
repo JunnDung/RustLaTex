@@ -1,6 +1,6 @@
 [package]
 name = "rustlatex"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Fast, lightweight, open-source self-hosted collaborative LaTeX IDE built with Rust."
@@ -15,6 +15,7 @@ hex = "0.4"
 mime_guess = "2"
 rand = "0.9"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "multipart", "rustls-tls"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
@@ -31,5 +32,4 @@ yrs = { version = "0.28", features = ["sync"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "multipart", "rustls-tls"] }
 tokio-tungstenite = "0.26"

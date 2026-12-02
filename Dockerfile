@@ -22,6 +22,7 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    git \
     libfontconfig1 \
     libfreetype6 \
     libgraphite2-3 \

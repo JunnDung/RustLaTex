@@ -1330,6 +1330,122 @@ input:focus, select:focus, textarea:focus {
   outline: 1px solid rgba(16, 185, 129, 0.35);
 }
 
+.paper-theorem {
+  margin: 14px 0;
+  padding: 11px 15px;
+  background: #f8fafc;
+  border-left: 3px solid #0f766e;
+  border-radius: 4px;
+  font-style: italic;
+}
+
+.paper-theorem-head {
+  font-style: normal;
+  font-weight: 700;
+  color: #0f172a;
+  margin-right: 6px;
+}
+
+.paper-proof {
+  margin: 10px 0 14px;
+  padding: 4px 12px;
+  font-style: normal;
+}
+
+.paper-qed {
+  float: right;
+  font-size: 14px;
+  color: #334155;
+}
+
+.math-float-preview {
+  position: absolute;
+  right: 16px;
+  bottom: 12px;
+  max-width: min(520px, calc(100% - 32px));
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  padding: 10px 16px;
+  box-shadow: var(--shadow);
+  z-index: 30;
+  pointer-events: none;
+  overflow-x: auto;
+  color: var(--text);
+}
+
+.math-float-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.diag-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 3px;
+}
+
+.chat-wrap {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  gap: 8px;
+}
+
+.chat-feed {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-right: 2px;
+}
+
+.chat-bubble {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 9px;
+  font-size: 12.4px;
+}
+
+.chat-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  margin-bottom: 3px;
+}
+
+.search-hit {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  cursor: pointer;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+.search-hit:hover {
+  border-color: var(--accent);
+}
+
+.code-block-copy {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow-x: auto;
+  white-space: pre;
+  margin: 0;
+}
+
 .sidebar-content.drop-active {
   outline: 2px dashed var(--accent);
   outline-offset: -6px;

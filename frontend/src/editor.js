@@ -1,4 +1,4 @@
-import { EditorState } from '@codemirror/state';
+import { Compartment, EditorState } from '@codemirror/state';
 import {
   EditorView,
   keymap,
@@ -426,26 +426,40 @@ export class CollabEditorController {
     member,
     fileId,
     filePath,
+    docEpoch = 1,
+    readOnly = false,
+    fontSize = 13.5,
+    wordWrap = true,
     sendWs,
     getProjectMeta,
     onTextChange,
     onCursorChange,
+    onMathAtCursor,
     onSyncStateChange,
     onCompileShortcut,
     onCommandPaletteShortcut,
+    onProjectSearchShortcut,
   }) {
     this.mountEl = mountEl;
     this.projectId = projectId;
     this.member = member;
     this.fileId = fileId;
     this.filePath = filePath;
+    this.docEpoch = docEpoch;
+    this.readOnly = readOnly;
+    this.fontSize = fontSize;
+    this.wordWrap = wordWrap;
     this.sendWs = sendWs;
     this.getProjectMeta = getProjectMeta;
     this.onTextChange = onTextChange;
     this.onCursorChange = onCursorChange;
+    this.onMathAtCursor = onMathAtCursor;
     this.onSyncStateChange = onSyncStateChange;
     this.onCompileShortcut = onCompileShortcut;
     this.onCommandPaletteShortcut = onCommandPaletteShortcut;
+    this.onProjectSearchShortcut = onProjectSearchShortcut;
+    this.wrapCompartment = new Compartment();
+    this.themeCompartment = new Compartment();
 
     this.doc = new Y.Doc();
     this.ytext = this.doc.getText('content');
@@ -466,7 +480,7 @@ export class CollabEditorController {
       colorLight: member.color + '33',
     });
 
-    const dbName = `rustlatex:${projectId}:${member.id}:${fileId}`;
+    const dbName = `rustlatex:${projectId}:${member.id}:${fileId}:e${docEpoch}`;
     this.idb = new IndexeddbPersistence(dbName, this.doc);
 
     this.idb.whenSynced.then(() => {
@@ -529,6 +543,13 @@ export class CollabEditorController {
         },
       },
       {
+        key: 'Mod-Shift-f',
+        run: () => {
+          this.onProjectSearchShortcut?.();
+          return true;
+        },
+      },
+      {
         key: 'Mod-b',
         run: (view) => {
           wrapSelection(view, '\\textbf{', '}');
@@ -569,7 +590,10 @@ export class CollabEditorController {
         bracketMatching(),
         foldGutter(),
         highlightSelectionMatches(),
-        EditorView.lineWrapping,
+        this.wrapCompartment.of(this.wordWrap ? EditorView.lineWrapping : []),
+        this.themeCompartment.of(EditorView.theme({ '&': { fontSize: `${this.fontSize}px` } })),
+        EditorState.readOnly.of(this.readOnly),
+        EditorView.editable.of(!this.readOnly),
         latexStreamMode,
         syntaxHighlighting(latexHighlightStyle),
         autocompletion({
@@ -589,6 +613,9 @@ export class CollabEditorController {
               line: line.number,
               col: head - line.from + 1,
             });
+            if (this.onMathAtCursor) {
+              this.onMathAtCursor(extractMathAtPosition(u.state.doc, head));
+            }
           }
         }),
       ],
@@ -775,7 +802,70 @@ export class CollabEditorController {
   }
 
   wrapSelection(before, after) {
+    if (this.readOnly) return;
     wrapSelection(this.view, before, after);
+  }
+
+  setFontSize(px) {
+    this.fontSize = px;
+    this.view.dispatch({
+      effects: this.themeCompartment.reconfigure(
+        EditorView.theme({ '&': { fontSize: `${px}px` } })
+      ),
+    });
+  }
+
+  setWordWrap(enabled) {
+    this.wordWrap = enabled;
+    this.view.dispatch({
+      effects: this.wrapCompartment.reconfigure(enabled ? EditorView.lineWrapping : []),
+    });
+  }
+
+  replaceLine(lineNumber, newText) {
+    if (this.readOnly) return;
+    const doc = this.view.state.doc;
+    const clamped = Math.max(1, Math.min(lineNumber, doc.lines));
+    const line = doc.line(clamped);
+    this.view.dispatch({
+      changes: { from: line.from, to: line.to, insert: newText },
+      selection: { anchor: line.from },
+    });
+    this.view.focus();
+  }
+
+  insertLineBefore(lineNumber, text) {
+    if (this.readOnly) return;
+    const doc = this.view.state.doc;
+    if (lineNumber > doc.lines) {
+      this.view.dispatch({
+        changes: { from: doc.length, to: doc.length, insert: `\n${text}\n` },
+      });
+    } else {
+      const clamped = Math.max(1, lineNumber);
+      const line = doc.line(clamped);
+      this.view.dispatch({
+        changes: { from: line.from, to: line.from, insert: `${text}\n` },
+        selection: { anchor: line.from },
+      });
+    }
+    this.view.focus();
+  }
+
+  replaceAllText(searchStr, replacement, caseSensitive = false) {
+    if (this.readOnly || !searchStr) return 0;
+    const src = this.view.state.doc.toString();
+    const escaped = searchStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(escaped, caseSensitive ? 'g' : 'gi');
+    const changes = [];
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      changes.push({ from: m.index, to: m.index + m[0].length, insert: replacement });
+    }
+    if (changes.length > 0) {
+      this.view.dispatch({ changes });
+    }
+    return changes.length;
   }
 
   destroy() {
@@ -840,4 +930,51 @@ function autoCloseBeginEnv(view) {
     selection: { anchor: sel.from + indent.length + 3 },
   });
   return true;
+}
+
+/** Detects whether the editor cursor is inside an inline ($...$) or display math block. */
+function extractMathAtPosition(doc, pos) {
+  const line = doc.lineAt(pos);
+  const col = pos - line.from;
+
+  // 1. Check inline $...$ on current line
+  const reInline = /\$([^$]+)\$/g;
+  let m;
+  while ((m = reInline.exec(line.text)) !== null) {
+    if (col >= m.index && col <= m.index + m[0].length) {
+      return { tex: m[1].trim(), displayMode: false };
+    }
+  }
+
+  // 2. Check enclosing \begin{equation|align|gather}...\end{...} within +/-25 lines
+  const startLn = Math.max(1, line.number - 25);
+  const endLn = Math.min(doc.lines, line.number + 25);
+  let openEnv = null;
+  let openLine = -1;
+  for (let ln = line.number; ln >= startLn; ln--) {
+    const txt = doc.line(ln).text;
+    const endM = txt.match(/\\end\{(equation\*?|align\*?|gather\*?)\}/);
+    if (endM && ln < line.number) break;
+    const begM = txt.match(/\\begin\{(equation\*?|align\*?|gather\*?)\}/);
+    if (begM) {
+      openEnv = begM[1];
+      openLine = ln;
+      break;
+    }
+  }
+  if (openEnv && openLine > 0) {
+    const body = [];
+    for (let ln = openLine + 1; ln <= endLn; ln++) {
+      const txt = doc.line(ln).text;
+      if (txt.includes(`\\end{${openEnv}}`)) {
+        const inner = body.join('\n').trim();
+        if (!inner) return null;
+        const tex = openEnv.startsWith('align') ? `\\begin{aligned}${inner}\\end{aligned}` : inner;
+        return { tex, displayMode: true };
+      }
+      const trimmed = txt.trim();
+      if (trimmed && !trimmed.startsWith('\\label{')) body.push(trimmed);
+    }
+  }
+  return null;
 }

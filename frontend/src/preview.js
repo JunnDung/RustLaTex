@@ -25,17 +25,39 @@ function stripComment(line) {
   return line;
 }
 
-function renderKatexSafe(tex, displayMode) {
+function renderKatexSafe(tex, displayMode, macros = {}) {
   try {
     return katex.renderToString(tex.trim(), {
       displayMode,
       throwOnError: false,
       strict: false,
       trust: false,
+      macros: { ...macros },
     });
   } catch {
     return `<span style="color:#dc2626;font-family:monospace">${escapeHtml(tex)}</span>`;
   }
+}
+
+export function extractMathMacros(filesContentMap) {
+  const macros = {};
+  const newcmdRe = /\\(?:re)?newcommand\*?\{\\([a-zA-Z]+)\}(?:\[\d+\])?\{((?:[^{}]|\{[^{}]*\})*)\}/g;
+  const mathOpRe = /\\DeclareMathOperator\*?\{\\([a-zA-Z]+)\}\{([^{}]+)\}/g;
+  for (const [path, text] of Object.entries(filesContentMap || {})) {
+    if (!path.toLowerCase().endsWith('.tex') && !path.toLowerCase().endsWith('.sty')) continue;
+    let m;
+    while ((m = newcmdRe.exec(text)) !== null) {
+      macros[`\\${m[1]}`] = m[2];
+    }
+    while ((m = mathOpRe.exec(text)) !== null) {
+      macros[`\\${m[1]}`] = `\\operatorname{${m[2]}}`;
+    }
+  }
+  return macros;
+}
+
+export function renderMathSnippetHtml(tex, displayMode, macros = {}) {
+  return renderKatexSafe(tex, displayMode, macros);
 }
 
 export function parseBibEntries(filesContentMap) {
@@ -173,6 +195,7 @@ export function renderInstantLatexHtml({
   }
 
   const { byKey: bibMap } = parseBibEntries(filesContentMap);
+  const mathMacros = extractMathMacros(filesContentMap);
   const fileByPath = new Map(fileEntries.map((f) => [f.path, f]));
 
   // Pass 1: Preamble metadata & label numbers
@@ -223,7 +246,7 @@ export function renderInstantLatexHtml({
     const mathSlots = [];
     let s = raw.replace(/\$([^$]+)\$/g, (_, expr) => {
       const idx = mathSlots.length;
-      mathSlots.push(renderKatexSafe(expr, false));
+      mathSlots.push(renderKatexSafe(expr, false, mathMacros));
       return `@@MATH${idx}@@`;
     });
 
@@ -395,7 +418,7 @@ export function renderInstantLatexHtml({
       }
       const numHtml = numbered ? `<span class="paper-eq-num">(${++eq})</span>` : '';
       parts.push(
-        `<div class="paper-eq-row" ${attr}><div class="paper-eq-body">${renderKatexSafe(expr, true)}</div>${numHtml}</div>`
+        `<div class="paper-eq-row" ${attr}><div class="paper-eq-body">${renderKatexSafe(expr, true, mathMacros)}</div>${numHtml}</div>`
       );
       continue;
     }
@@ -442,6 +465,33 @@ export function renderInstantLatexHtml({
         i++;
       }
       parts.push(`<blockquote class="paper-quote" ${attr}>${formatInline(buf.join(' '))}</blockquote>`);
+      continue;
+    }
+
+    // AMS Theorem / Lemma / Proposition / Corollary / Definition / Remark / Example / Proof
+    const thmMatch = t.match(/\\begin\{(theorem|lemma|proposition|corollary|definition|remark|example|proof)\}(?:\[([^\]]+)\])?/);
+    if (thmMatch) {
+      flushPara();
+      const env = thmMatch[1];
+      const optTitle = thmMatch[2] ? ` (${formatInline(thmMatch[2])})` : '';
+      const endTag = `\\end{${env}}`;
+      const buf = [];
+      i++;
+      while (i < expanded.length && !stripComment(expanded[i].text).includes(endTag)) {
+        const l = stripComment(expanded[i].text).trim();
+        if (l && !l.startsWith('\\label{')) buf.push(l);
+        i++;
+      }
+      const labelTitle = env[0].toUpperCase() + env.slice(1);
+      if (env === 'proof') {
+        parts.push(
+          `<div class="paper-proof" ${attr}><em>${labelTitle}${optTitle}.</em> ${formatInline(buf.join(' '))}<span class="paper-qed">&#9633;</span><div style="clear:both"></div></div>`
+        );
+      } else {
+        parts.push(
+          `<div class="paper-theorem" ${attr}><span class="paper-theorem-head">${labelTitle}${optTitle}.</span>${formatInline(buf.join(' '))}</div>`
+        );
+      }
       continue;
     }
 

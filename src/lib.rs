@@ -1,11 +1,15 @@
 pub mod archive;
 pub mod auth;
+pub mod bibtex;
 pub mod build;
+pub mod chat;
 pub mod comments;
 pub mod db;
 pub mod files;
+pub mod git_sync;
 pub mod history;
 pub mod latex_pdf;
+pub mod mcp;
 pub mod projects;
 pub mod sync;
 pub mod templates;
@@ -135,6 +139,35 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/projects/{project_id}/comments/{comment_id}",
             patch(comments::update_comment).delete(comments::delete_comment),
+        )
+        // Team Chat
+        .route(
+            "/api/projects/{project_id}/chat",
+            get(chat::list_chat).post(chat::send_chat),
+        )
+        // Project-Wide Search & Native MCP AI Endpoint
+        .route(
+            "/api/projects/{project_id}/search",
+            get(mcp::search_project_files),
+        )
+        .route("/api/projects/{project_id}/mcp", post(mcp::mcp_endpoint))
+        // DOI / arXiv Citation Lookup & BibTeX Formatter
+        .route(
+            "/api/projects/{project_id}/bibtex/lookup",
+            post(bibtex::lookup_citation),
+        )
+        .route(
+            "/api/projects/{project_id}/bibtex/format",
+            post(bibtex::format_bibtex),
+        )
+        // Native Git History Bundle Export
+        .route(
+            "/api/projects/{project_id}/git/status",
+            get(git_sync::get_git_status),
+        )
+        .route(
+            "/api/projects/{project_id}/git/bundle",
+            get(git_sync::export_git_bundle),
         )
         // Real-time Yrs CRDT WebSocket
         .route("/ws/projects/{project_id}", get(sync::ws_project_handler))

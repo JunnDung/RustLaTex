@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::{
     AppState,
-    auth::{ApiError, require_project_member},
+    auth::{ApiError, require_project_editor, require_project_member},
 };
 
 pub const MAX_SINGLE_FILE_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
@@ -184,7 +184,7 @@ pub async fn create_text_file(
     Path(project_id): Path<String>,
     Json(req): Json<CreateFileRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let member = require_project_member(&state.db, &headers, None, &project_id)?;
+    let member = require_project_editor(&state.db, &headers, &project_id)?;
     let norm_path = normalize_project_path(&req.path)?;
     let content_str = req.content.unwrap_or_default();
     if content_str.len() > MAX_SINGLE_FILE_BYTES {
@@ -227,7 +227,7 @@ pub async fn upload_files(
     Path(project_id): Path<String>,
     mut multipart: Multipart,
 ) -> Result<impl IntoResponse, ApiError> {
-    let member = require_project_member(&state.db, &headers, None, &project_id)?;
+    let member = require_project_editor(&state.db, &headers, &project_id)?;
     let mut folder_prefix = String::new();
     let mut pending: Vec<(String, Vec<u8>)> = Vec::new();
 
@@ -314,7 +314,7 @@ pub async fn rename_file(
     Path((project_id, file_id)): Path<(String, String)>,
     Json(req): Json<RenameFileRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _member = require_project_member(&state.db, &headers, None, &project_id)?;
+    let _member = require_project_editor(&state.db, &headers, &project_id)?;
     let new_path = normalize_project_path(&req.new_path)?;
 
     if state.db.get_file_by_path(&project_id, &new_path)?.is_some() {
@@ -350,7 +350,7 @@ pub async fn delete_file(
     headers: HeaderMap,
     Path((project_id, file_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _member = require_project_member(&state.db, &headers, None, &project_id)?;
+    let _member = require_project_editor(&state.db, &headers, &project_id)?;
     let Some((path, revision)) = state.db.delete_file(&project_id, &file_id)? else {
         return Err(ApiError::not_found("File not found"));
     };

@@ -20,7 +20,7 @@ use tokio::{process::Command, sync::Mutex};
 use crate::{
     AppState,
     auth::{ApiError, require_project_member},
-    db::{BuildRecord, Diagnostic},
+    db::{BuildRecord, Diagnostic, QuickFix},
     files::TokenQuery,
     latex_pdf::compile_latex_builtin,
 };
@@ -382,6 +382,8 @@ async fn run_isolated_compile(
                     severity: "error".to_string(),
                     message: format!("Internal build error: {e}"),
                     context: None,
+                    hint: None,
+                    quick_fix: None,
                 }],
             },
         };
@@ -444,6 +446,8 @@ async fn run_isolated_compile(
                 severity: "error".to_string(),
                 message: format!("Main file '{}' not found", main_file),
                 context: None,
+                hint: Some("Choose an existing .tex file as Main File from the sidebar.".to_string()),
+                quick_fix: None,
             }],
         };
     }
@@ -501,6 +505,14 @@ async fn run_isolated_compile(
                     severity: "error".to_string(),
                     message: format!("Compiler '{}' execution failed: {e}", engine),
                     context: None,
+                    hint: Some("Switch engine to 'auto' or 'builtin', or run RustLaTex via Docker with Tectonic.".to_string()),
+                    quick_fix: Some(QuickFix {
+                        label: "Switch to Built-in Fast-PDF".to_string(),
+                        action: "switch_engine".to_string(),
+                        file: main_file.to_string(),
+                        line: None,
+                        text: "builtin".to_string(),
+                    }),
                 }],
             };
         }
@@ -518,6 +530,8 @@ async fn run_isolated_compile(
                     severity: "error".to_string(),
                     message: format!("Build exceeded {}s timeout limit", timeout_secs),
                     context: None,
+                    hint: Some("Check for infinite TeX macro loops or raise RUSTLATEX_BUILD_TIMEOUT_SECS.".to_string()),
+                    quick_fix: None,
                 }],
             };
         }
@@ -569,6 +583,8 @@ async fn run_isolated_compile(
             severity: "error".to_string(),
             message: format!("Compilation with '{}' failed (exit {:?})", engine, output.status.code()),
             context: None,
+            hint: Some("Open the Raw Log tab for complete compiler output.".to_string()),
+            quick_fix: None,
         });
     }
 
@@ -607,12 +623,16 @@ pub fn parse_tex_log(
             let raw_path = cap[1].replace('\\', "/");
             let file = resolve_known_file(&raw_path, known_files, main_file);
             let line_num = cap[2].parse::<usize>().ok();
+            let msg = cap[3].trim().to_string();
+            let hint = suggest_tex_hint(&msg);
             diagnostics.push(Diagnostic {
                 file,
                 line: line_num,
                 severity: "error".to_string(),
-                message: cap[3].trim().to_string(),
+                message: msg,
                 context: None,
+                hint,
+                quick_fix: None,
             });
             i += 1;
             continue;
@@ -632,24 +652,32 @@ pub fn parse_tex_log(
                     break;
                 }
             }
+            let msg = err_msg.trim().to_string();
+            let hint = suggest_tex_hint(&msg);
             diagnostics.push(Diagnostic {
                 file: main_file.to_string(),
                 line: found_line,
                 severity: "error".to_string(),
-                message: err_msg.trim().to_string(),
+                message: msg,
                 context,
+                hint,
+                quick_fix: None,
             });
             i += 1;
             continue;
         }
 
         if let Some(cap) = re_warn_line.captures(line) {
+            let msg = cap[1].trim().to_string();
+            let hint = suggest_tex_hint(&msg);
             diagnostics.push(Diagnostic {
                 file: main_file.to_string(),
                 line: cap[2].parse::<usize>().ok(),
                 severity: "warning".to_string(),
-                message: cap[1].trim().to_string(),
+                message: msg,
                 context: None,
+                hint,
+                quick_fix: None,
             });
         }
 
@@ -666,10 +694,35 @@ pub fn parse_tex_log(
             severity: "error".to_string(),
             message: "Engine incompatibility: this template requires XeLaTeX, LuaLaTeX, or Tectonic (fontspec is not supported by pdfLaTeX).".to_string(),
             context: None,
+            hint: Some("Switch your project's compiler engine to Tectonic, XeLaTeX, or LuaLaTeX.".to_string()),
+            quick_fix: Some(QuickFix {
+                label: "Switch engine to auto (Tectonic/XeLaTeX)".to_string(),
+                action: "switch_engine".to_string(),
+                file: main_file.to_string(),
+                line: None,
+                text: "auto".to_string(),
+            }),
         });
     }
 
     diagnostics
+}
+
+fn suggest_tex_hint(msg: &str) -> Option<String> {
+    let low = msg.to_ascii_lowercase();
+    if low.contains("missing $") {
+        Some("Math commands (like \\alpha, _, ^) must be wrapped inside $...$ or \\begin{equation}.".to_string())
+    } else if low.contains("undefined control sequence") {
+        Some("Check command spelling or add the required \\usepackage{...} in the preamble.".to_string())
+    } else if low.contains("reference") && low.contains("undefined") {
+        Some("Ensure a matching \\label{...} exists and compile twice if using pdfLaTeX.".to_string())
+    } else if low.contains("citation") && low.contains("undefined") {
+        Some("Add the missing BibTeX entry in your .bib file (or fetch via DOI/arXiv).".to_string())
+    } else if low.contains("extra }") || low.contains("too many }'s") {
+        Some("Remove the extra closing '}' or escape a literal brace as '\\}'.".to_string())
+    } else {
+        None
+    }
 }
 
 fn resolve_known_file(raw: &str, known: &HashSet<String>, fallback: &str) -> String {

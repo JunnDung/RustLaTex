@@ -1108,3 +1108,355 @@ async fn test_25_concurrent_users_crdt_stress_and_convergence() {
         p99
     );
 }
+
+#[tokio::test]
+async fn test_viewer_role_enforcement_chat_and_quick_fixes() {
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+    let viewer = client_with_cookies();
+
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({ "title": "Viewer & Chat Test", "owner_name": "Prof", "template": "blank" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+    // Owner creates a read-only viewer invite
+    let inv: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/invites", project_id)))
+        .json(&json!({ "label": "Reviewer", "role": "viewer", "expires_in_seconds": 3600 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inv["invite"]["role"], "viewer");
+
+    let joined: Value = viewer
+        .post(srv.url(&format!("/api/invites/{}/redeem", inv["token"].as_str().unwrap())))
+        .json(&json!({ "display_name": "Advisor" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(joined["member"]["role"], "viewer");
+    let viewer_token = joined["member_token"].as_str().unwrap().to_string();
+
+    // Viewer CAN read project & send team chat & search
+    assert_eq!(
+        viewer.get(srv.url(&format!("/api/projects/{}", project_id))).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    let chat_resp = viewer
+        .post(srv.url(&format!("/api/projects/{}/chat", project_id)))
+        .json(&json!({ "body": "Great draft, check Lemma 1!" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::CREATED);
+
+    let chat_list: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/chat", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(chat_list["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(chat_list["messages"][0]["body"], "Great draft, check Lemma 1!");
+
+    // Viewer CANNOT create files or snapshots (403 Forbidden)
+    let bad_write = viewer
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "hack.tex", "content": "nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_write.status(), StatusCode::FORBIDDEN);
+
+    let bad_snap = viewer
+        .post(srv.url(&format!("/api/projects/{}/snapshots", project_id)))
+        .json(&json!({ "label": "nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_snap.status(), StatusCode::FORBIDDEN);
+
+    // Viewer CANNOT mutate document over WebSocket
+    let files_resp: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let file_id = files_resp["files"][0]["id"].as_str().unwrap().to_string();
+    let (mut ws_v, _) = connect_async(srv.ws_url(&format!(
+        "/ws/projects/{}?token={}",
+        project_id, viewer_token
+    )))
+    .await
+    .unwrap();
+    let fake_doc = Doc::new();
+    let yt = fake_doc.get_or_insert_text("content");
+    {
+        let mut txn = fake_doc.transact_mut();
+        yt.insert(&mut txn, 0, "VIEWER_HACK");
+    }
+    let upd = fake_doc.transact().encode_state_as_update_v1(&StateVector::default());
+    ws_v.send(WsMsg::Text(
+        json!({
+            "type": "doc_update",
+            "file_id": file_id,
+            "update_b64": B64.encode(upd),
+            "client_msg_id": "v1",
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut saw_error = false;
+    for _ in 0..5 {
+        let msg = tokio::time::timeout(Duration::from_secs(3), ws_v.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let WsMsg::Text(t) = msg {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == "error" && v["message"].as_str().unwrap_or("").contains("Read-only") {
+                saw_error = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_error, "expected WS error rejecting viewer doc_update");
+
+    // Verify Error Assist hints + One-Click Quick Fixes + Theorem compilation
+    let broken_with_thm = "\\documentclass{article}\n\\begin{document}\n\\begin{theorem}[Convergence]\nEvery CRDT merges.\n\\end{theorem}\n\\begin{itemize}\n  \\item Forgot close\n\\end{document}\n";
+    owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "main.tex", "content": broken_with_thm }))
+        .send()
+        .await
+        .unwrap();
+
+    let build: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/builds", project_id)))
+        .json(&json!({ "engine": "builtin" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(build["build"]["status"], "failed");
+    let diags = build["build"]["diagnostics"].as_array().unwrap();
+    let fixable = diags
+        .iter()
+        .find(|d| d["quick_fix"].is_object() && d["hint"].is_string())
+        .expect("expected diagnostic with hint and quick_fix");
+    assert!(fixable["quick_fix"]["text"].as_str().unwrap().contains("\\end{itemize}"));
+}
+
+#[tokio::test]
+async fn test_mcp_jsonrpc_ai_bridge_git_bundle_and_bibtex_tools() {
+    use rustlatex::bibtex::{parse_arxiv_atom, parse_crossref_json};
+
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({ "title": "Git & MCP Paper", "owner_name": "Alice", "template": "article" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+    let owner_token = created["member_token"].as_str().unwrap().to_string();
+
+    // 1. MCP initialize & tools/list
+    let init: Value = Client::new()
+        .post(srv.url(&format!("/api/projects/{}/mcp", project_id)))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "rustlatex-mcp");
+
+    let tools: Value = Client::new()
+        .post(srv.url(&format!("/api/projects/{}/mcp", project_id)))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 6);
+
+    // 2. MCP write_file creates an automatic revertible snapshot and updates content
+    let snaps_before: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/snapshots", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let snap_count_before = snaps_before["snapshots"].as_array().unwrap().len();
+
+    let write_res: Value = Client::new()
+        .post(srv.url(&format!("/api/projects/{}/mcp", project_id)))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "write_file",
+                "arguments": {
+                    "path": "sections/mcp_notes.tex",
+                    "content": "\\section{MCP Added}\n\\begin{theorem}[MCP]\nVerified via JSON-RPC.\n\\end{theorem}\n",
+                    "summary": "AI added theorem section"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(write_res["result"]["isError"], false);
+
+    let snaps_after: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/snapshots", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snaps_after["snapshots"].as_array().unwrap().len(),
+        snap_count_before + 1
+    );
+
+    // 3. MCP search_project & compile_pdf
+    let search_res: Value = Client::new()
+        .post(srv.url(&format!("/api/projects/{}/mcp", project_id)))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "search_project", "arguments": { "query": "JSON-RPC" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(search_res["result"]["content"][0]["text"].as_str().unwrap().contains("sections/mcp_notes.tex"));
+
+    let comp_res: Value = Client::new()
+        .post(srv.url(&format!("/api/projects/{}/mcp", project_id)))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "compile_pdf", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(comp_res["result"]["isError"], false);
+
+    // 4. Native Git Bundle export -> actually `git clone` it and verify commit history!
+    let bundle_resp = owner
+        .get(srv.url(&format!("/api/projects/{}/git/bundle", project_id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bundle_resp.status(), StatusCode::OK);
+    let bundle_bytes = bundle_resp.bytes().await.unwrap();
+    assert!(bundle_bytes.starts_with(b"# v2 git bundle"));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bpath = tmp.path().join("paper.bundle");
+    let clone_dir = tmp.path().join("cloned");
+    std::fs::write(&bpath, &bundle_bytes).unwrap();
+    let status = std::process::Command::new("git")
+        .args(["clone", bpath.to_str().unwrap(), clone_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "git clone bundle failed: {}", String::from_utf8_lossy(&status.stderr));
+    let git_log = std::process::Command::new("git")
+        .args(["log", "--oneline"])
+        .current_dir(&clone_dir)
+        .output()
+        .unwrap();
+    let log_str = String::from_utf8_lossy(&git_log.stdout);
+    assert!(log_str.lines().count() >= 3, "expected >=3 commits in cloned git bundle, got:\n{}", log_str);
+    assert!(clone_dir.join("sections/mcp_notes.tex").is_file());
+
+    // 5. BibTeX formatter + duplicate detector + arXiv & Crossref parsers
+    let raw_bib = "@article{zeta,\n title={Z Paper},\n author={Z Author},\n year={2025}\n}\n@book{alpha,\n author={A Author},\n title={A Book},\n year={2024}\n}\n@article{alpha,\n author={Dup},\n title={Dup},\n year={2024}\n}\n";
+    let fmt_resp: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/bibtex/format", project_id)))
+        .json(&json!({ "content": raw_bib }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fmt_resp["entry_count"], 3);
+    assert_eq!(fmt_resp["duplicate_keys"], json!(["alpha"]));
+    let formatted_str = fmt_resp["formatted"].as_str().unwrap();
+    assert!(formatted_str.find("@book{alpha,").unwrap() < formatted_str.find("@article{zeta,").unwrap());
+
+    let arxiv_xml = "<feed><entry><title>Attention Is All You Need</title><author><name>Ashish Vaswani</name></author><published>2017-06-12T00:00:00Z</published></entry></feed>";
+    let arx = parse_arxiv_atom("1706.03762", arxiv_xml).unwrap();
+    assert_eq!(arx.year, "2017");
+    assert!(arx.bibtex.contains("eprint        = {1706.03762}"));
+
+    let crossref_json = json!({
+        "message": {
+            "type": "proceedings-article",
+            "title": ["Conflict-Free Replicated Data Types"],
+            "author": [{ "given": "Marc", "family": "Shapiro" }],
+            "container-title": ["SSS"],
+            "issued": { "date-parts": [[2011]] }
+        }
+    });
+    let cr = parse_crossref_json("10.1007/978-3-642-24550-3_29", &crossref_json).unwrap();
+    assert_eq!(cr.year, "2011");
+    assert!(cr.bibtex.contains("@inproceedings{shapiro2011"));
+}

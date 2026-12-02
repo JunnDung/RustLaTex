@@ -5,6 +5,8 @@ import {
   renderInstantLatexHtml,
   parseBibEntries,
   extractProjectOutlineAndLabels,
+  extractMathMacros,
+  renderMathSnippetHtml,
 } from './preview.js';
 import {
   SYMBOL_GROUPS,
@@ -390,7 +392,14 @@ async function renderWorkspace(projectId) {
     latestBuild: boot.latest_build || null,
     comments: boot.comments || [],
     snapshots: boot.snapshots || [],
+    chatMessages: boot.chat_messages || [],
+    unreadChat: 0,
     availableEngines: boot.available_engines || [],
+    isReadOnly: boot.me.role === 'viewer',
+    fontSize: Number(localStorage.getItem('rustlatex.fontSize')) || 13.5,
+    wordWrap: localStorage.getItem('rustlatex.wordWrap') !== 'false',
+    searchQuery: '',
+    searchResults: [],
     filesContentMap: {}, // path -> string (for instant preview & autocomplete)
     activeFileId: null,
     sidebarTab: 'files',
@@ -441,11 +450,13 @@ async function renderWorkspace(projectId) {
           <button id="btn-back-dash" class="ghost sm" title="${esc(t('backDashboard'))}">← ${esc(t('backDashboard'))}</button>
           <input id="proj-title" type="text" class="project-title-input" value="${esc(state.project.title)}" ${state.me.role !== 'owner' ? 'readonly' : ''} />
           <span id="sync-badge" class="badge">…</span>
+          ${state.isReadOnly ? `<span class="badge amber">${esc(t('readOnlyBadge'))}</span>` : ''}
         </div>
         <div class="topbar-center">
           <div id="avatar-stack" class="avatar-stack"></div>
           <button id="btn-share" class="sm">👥 ${esc(t('share'))}</button>
           <button id="btn-history" class="sm">🕘 ${esc(t('history'))}</button>
+          <button id="btn-git-mcp" class="sm">⚡ ${esc(t('gitMcp'))}</button>
           <button id="btn-export-zip" class="sm">📦 ${esc(t('exportZip'))}</button>
           <button id="btn-download-pdf" class="sm">⬇ ${esc(t('downloadPdf'))}</button>
         </div>
@@ -476,10 +487,12 @@ async function renderWorkspace(projectId) {
       <div id="ide-body" class="ide-body">
         <aside class="activity-rail">
           <button class="rail-btn active" data-tab="files" title="${esc(t('tabFiles'))}">📁</button>
+          <button class="rail-btn" data-tab="search" title="${esc(t('tabSearch'))} (Ctrl+Shift+F)">🔍</button>
           <button class="rail-btn" data-tab="outline" title="${esc(t('tabOutline'))}">☰</button>
           <button class="rail-btn" data-tab="bibtex" title="${esc(t('tabBibtex'))}">📚</button>
           <button class="rail-btn" data-tab="symbols" title="${esc(t('tabSymbols'))}">∑</button>
           <button class="rail-btn" data-tab="comments" title="${esc(t('tabComments'))}">💬<span id="comments-badge" class="rail-badge" style="display:none">0</span></button>
+          <button class="rail-btn" data-tab="chat" title="${esc(t('tabChat'))}">🗨<span id="chat-badge" class="rail-badge" style="display:none">0</span></button>
         </aside>
 
         <aside class="sidebar">
@@ -500,11 +513,17 @@ async function renderWorkspace(projectId) {
               </div>
               <div class="editor-toolbar-group">
                 <span id="active-file-label" class="badge" style="font-family:var(--font-mono)"></span>
+                <button class="ghost sm" id="btn-font-dec" title="Smaller font">A-</button>
+                <button class="ghost sm" id="btn-font-inc" title="Larger font">A+</button>
+                <button class="ghost sm" id="btn-wrap" title="Toggle word wrap">↩</button>
                 <button class="ghost sm" id="btn-cmd-palette" title="${esc(t('commandPalette'))}">⌘K</button>
                 <button class="ghost sm" id="btn-zen" title="${esc(t('zenMode'))}">⛶</button>
               </div>
             </div>
-            <div id="editor-mount" class="editor-mount"></div>
+            <div style="flex:1;position:relative;min-height:0;display:flex;flex-direction:column">
+              <div id="editor-mount" class="editor-mount"></div>
+              <div id="math-float" class="math-float-preview" style="display:none"></div>
+            </div>
             <div id="diag-drawer" class="diag-drawer collapsed">
               <div id="diag-header" class="diag-header"></div>
               <div id="diag-body" style="display:none;overflow:auto;flex:1"></div>
@@ -729,6 +748,17 @@ async function renderWorkspace(projectId) {
             state.snapshots.unshift(msg.snapshot);
           }
           break;
+        case 'chat_message':
+          if (msg.message && !state.chatMessages.some((m) => m.id === msg.message.id)) {
+            state.chatMessages.push(msg.message);
+            if (state.sidebarTab === 'chat') {
+              renderSidebar();
+            } else if (msg.message.author_member_id !== state.me.id) {
+              state.unreadChat++;
+              updateChatBadge();
+            }
+          }
+          break;
         case 'member_joined':
           if (msg.member && !state.members.some((m) => m.id === msg.member.id)) {
             state.members.push(msg.member);
@@ -817,7 +847,11 @@ async function renderWorkspace(projectId) {
     const file = state.files.find((f) => f.id === fileId);
     if (!file) return;
 
-    const sameFile = state.activeFileId === fileId && editorCtrl && !file.is_binary;
+    const sameFile =
+      state.activeFileId === fileId &&
+      editorCtrl &&
+      editorCtrl.docEpoch === (file.doc_epoch || 1) &&
+      !file.is_binary;
     if (sameFile) {
       if (jumpLine) editorCtrl.jumpToLine(jumpLine);
       return;
@@ -862,6 +896,10 @@ async function renderWorkspace(projectId) {
       member: state.me,
       fileId: file.id,
       filePath: file.path,
+      docEpoch: file.doc_epoch || 1,
+      readOnly: state.isReadOnly,
+      fontSize: state.fontSize,
+      wordWrap: state.wordWrap,
       sendWs,
       getProjectMeta,
       onTextChange: (text) => {
@@ -886,14 +924,30 @@ async function renderWorkspace(projectId) {
         if (posEl) posEl.textContent = `Ln ${pos.line}, Col ${pos.col}`;
         highlightPreviewForCursor(file.path, pos.line);
       },
+      onMathAtCursor: (mathInfo) => {
+        const floatEl = document.getElementById('math-float');
+        if (!floatEl) return;
+        if (!mathInfo || !mathInfo.tex) {
+          floatEl.style.display = 'none';
+          return;
+        }
+        const macros = extractMathMacros(state.filesContentMap);
+        floatEl.innerHTML = `<div class="math-float-label">Live KaTeX Preview</div>${renderMathSnippetHtml(mathInfo.tex, mathInfo.displayMode, macros)}`;
+        floatEl.style.display = 'block';
+      },
       onSyncStateChange: (status) => {
         if (!state.accessRevoked) {
           state.syncStatus = status;
           updateSyncBadge();
         }
       },
-      onCompileShortcut: () => triggerCompile(),
+      onCompileShortcut: () => triggerCompile(false),
       onCommandPaletteShortcut: () => openCommandPalette(),
+      onProjectSearchShortcut: () => {
+        state.sidebarTab = 'search';
+        renderSidebar();
+        setTimeout(() => document.getElementById('proj-search-input')?.focus(), 40);
+      },
     });
 
     if (jumpLine) {
@@ -925,12 +979,15 @@ async function renderWorkspace(projectId) {
           })
       );
       state.filesContentMap = newMap;
-      if (forceReopen || !state.files.some((f) => f.id === state.activeFileId)) {
+      const activeFresh = state.files.find((f) => f.id === state.activeFileId);
+      const epochChanged =
+        activeFresh && editorCtrl && editorCtrl.docEpoch !== (activeFresh.doc_epoch || 1);
+      if (forceReopen || epochChanged || !activeFresh) {
         if (editorCtrl) {
           editorCtrl.destroy();
           editorCtrl = null;
         }
-        const next = state.files.find((f) => f.path === state.project.main_file) || state.files[0];
+        const next = activeFresh || state.files.find((f) => f.path === state.project.main_file) || state.files[0];
         if (next) openFile(next.id);
       } else {
         renderSidebar();
@@ -1182,10 +1239,16 @@ async function renderWorkspace(projectId) {
             (d, idx) => `
           <div class="diag-row ${esc(d.severity)}" data-diag-idx="${idx}">
             <span class="badge ${d.severity === 'error' ? 'red' : 'amber'}" style="flex-shrink:0">${esc(d.file)}${d.line ? `:${d.line}` : ''}</span>
-            <div style="min-width:0">
+            <div style="min-width:0;flex:1">
               <div>${esc(d.message)}</div>
               ${d.context ? `<code style="font-size:11px;color:var(--text-muted)">${esc(d.context)}</code>` : ''}
+              ${d.hint ? `<div class="diag-hint">💡 ${esc(d.hint)}</div>` : ''}
             </div>
+            ${
+              d.quick_fix && !state.isReadOnly
+                ? `<button class="sm primary btn-quick-fix" data-diag-idx="${idx}" style="flex-shrink:0">✨ ${esc(d.quick_fix.label)}</button>`
+                : ''
+            }
           </div>
         `
           )
@@ -1194,11 +1257,70 @@ async function renderWorkspace(projectId) {
     `;
 
     body.querySelectorAll('.diag-row').forEach((row) => {
-      row.onclick = () => {
+      row.onclick = (e) => {
+        if (e.target.closest('.btn-quick-fix')) return;
         const d = diags[Number(row.dataset.diagIdx)];
         if (d) openFileByPath(d.file, d.line || 1);
       };
     });
+    body.querySelectorAll('.btn-quick-fix').forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const d = diags[Number(btn.dataset.diagIdx)];
+        if (d && d.quick_fix) await applyQuickFix(d.quick_fix);
+      };
+    });
+  }
+
+  async function applyQuickFix(qf) {
+    try {
+      if (qf.action === 'switch_engine') {
+        const sel = document.getElementById('engine-select');
+        if (sel) sel.value = qf.text;
+        if (state.me.role === 'owner') {
+          await api(`/api/projects/${encodeURIComponent(projectId)}`, {
+            method: 'PATCH',
+            body: { compiler: qf.text },
+          });
+        }
+        showToast(`Switched engine to ${qf.text}`);
+        return;
+      }
+      if (qf.action === 'create_file') {
+        const res = await api(`/api/projects/${encodeURIComponent(projectId)}/files`, {
+          method: 'POST',
+          body: { path: qf.file, content: qf.text },
+        });
+        await reloadProjectFiles();
+        openFile(res.file.id);
+        showToast(`Created ${qf.file}`);
+        return;
+      }
+      if (qf.action === 'add_bib_stub') {
+        const bibFile = state.files.find((f) => f.path.toLowerCase().endsWith('.bib'));
+        const targetPath = bibFile ? bibFile.path : qf.file;
+        const existing = state.filesContentMap[targetPath] || '';
+        await api(`/api/projects/${encodeURIComponent(projectId)}/files`, {
+          method: 'POST',
+          body: { path: targetPath, content: existing + qf.text },
+        });
+        await reloadProjectFiles();
+        showToast(`Added citation stub to ${targetPath}`);
+        return;
+      }
+      openFileByPath(qf.file, qf.line || 1);
+      setTimeout(() => {
+        if (!editorCtrl) return;
+        if (qf.action === 'replace_line' && qf.line) {
+          editorCtrl.replaceLine(qf.line, qf.text);
+        } else if (qf.action === 'insert_line' && qf.line) {
+          editorCtrl.insertLineBefore(qf.line, qf.text);
+        }
+        showToast(`Applied quick fix: ${qf.label}`);
+      }, 90);
+    } catch (err) {
+      showToast(err.message);
+    }
   }
 
   // ---------------- Sidebar Rendering ----------------
@@ -1215,6 +1337,13 @@ async function renderWorkspace(projectId) {
     if (!badge) return;
     badge.style.display = openCount > 0 ? 'grid' : 'none';
     badge.textContent = String(openCount);
+  }
+
+  function updateChatBadge() {
+    const badge = document.getElementById('chat-badge');
+    if (!badge) return;
+    badge.style.display = state.unreadChat > 0 ? 'grid' : 'none';
+    badge.textContent = String(state.unreadChat);
   }
 
   function renderSidebar() {
@@ -1350,6 +1479,82 @@ async function renderWorkspace(projectId) {
       return;
     }
 
+    if (state.sidebarTab === 'search') {
+      head.innerHTML = `<span>${esc(t('tabSearch'))}</span>`;
+      content.innerHTML = `
+        <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px">
+          <input type="text" id="proj-search-input" value="${esc(state.searchQuery)}" placeholder="${esc(t('searchPlaceholder'))}" style="width:100%;font-size:12px" />
+          ${
+            !state.isReadOnly
+              ? `<div style="display:flex;gap:5px">
+                  <input type="text" id="proj-replace-input" placeholder="${esc(t('replacePlaceholder'))}" style="flex:1;min-width:0;font-size:12px" />
+                  <button id="btn-replace-file" class="sm">${esc(t('replaceAllBtn'))}</button>
+                </div>`
+              : ''
+          }
+        </div>
+        <div id="proj-search-results"></div>
+      `;
+
+      const runSearch = () => {
+        const q = (document.getElementById('proj-search-input')?.value || '').trim();
+        state.searchQuery = q;
+        const box = document.getElementById('proj-search-results');
+        if (!box) return;
+        if (!q) {
+          box.innerHTML = `<p style="color:var(--text-muted);font-size:12px">Type to search across all .tex and .bib files.</p>`;
+          return;
+        }
+        const ql = q.toLowerCase();
+        const hits = [];
+        for (const [fpath, text] of Object.entries(state.filesContentMap)) {
+          const lines = text.split('\n');
+          for (let i = 0; i < lines.length; i++) {
+            if (lines[i].toLowerCase().includes(ql)) {
+              hits.push({ file: fpath, line: i + 1, text: lines[i].trim().slice(0, 110) });
+              if (hits.length >= 120) break;
+            }
+          }
+          if (hits.length >= 120) break;
+        }
+        box.innerHTML =
+          hits.length === 0
+            ? `<p style="color:var(--text-muted);font-size:12px">No matches found.</p>`
+            : `<div style="font-size:11px;color:var(--text-muted);margin-bottom:6px">${hits.length} match${hits.length === 1 ? '' : 'es'}</div>` +
+              hits
+                .map(
+                  (h, idx) => `
+              <div class="search-hit" data-hit="${idx}">
+                <div style="font-family:var(--font-mono);font-size:11px;color:var(--accent)">${esc(h.file)}:${h.line}</div>
+                <div style="color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(h.text)}</div>
+              </div>
+            `
+                )
+                .join('');
+        box.querySelectorAll('.search-hit').forEach((el) => {
+          el.onclick = () => {
+            const h = hits[Number(el.dataset.hit)];
+            if (h) openFileByPath(h.file, h.line);
+          };
+        });
+      };
+
+      document.getElementById('proj-search-input').oninput = runSearch;
+      const repBtn = document.getElementById('btn-replace-file');
+      if (repBtn) {
+        repBtn.onclick = () => {
+          const q = document.getElementById('proj-search-input').value;
+          const rep = document.getElementById('proj-replace-input').value;
+          if (!q || !editorCtrl) return;
+          const n = editorCtrl.replaceAllText(q, rep, false);
+          showToast(`Replaced ${n} occurrence${n === 1 ? '' : 's'} in current file`);
+          runSearch();
+        };
+      }
+      runSearch();
+      return;
+    }
+
     if (state.sidebarTab === 'outline') {
       const { outline } = getProjectMeta();
       head.innerHTML = `<span>${esc(t('tabOutline'))}</span><span class="badge">${outline.length}</span>`;
@@ -1378,13 +1583,73 @@ async function renderWorkspace(projectId) {
       const { entries } = parseBibEntries(state.filesContentMap);
       head.innerHTML = `
         <span>${esc(t('tabBibtex'))}</span>
-        <button id="btn-add-bib" class="sm">+ Add</button>
+        <div style="display:flex;gap:4px">
+          ${!state.isReadOnly ? `<button id="btn-format-bib" class="sm" title="${esc(t('formatBib'))}">✨</button>` : ''}
+          ${!state.isReadOnly ? `<button id="btn-add-bib" class="sm">+ Add</button>` : ''}
+        </div>
       `;
-      document.getElementById('btn-add-bib').onclick = () => openAddBibModal();
+      const addBibBtn = document.getElementById('btn-add-bib');
+      if (addBibBtn) addBibBtn.onclick = () => openAddBibModal();
+      const fmtBibBtn = document.getElementById('btn-format-bib');
+      if (fmtBibBtn) {
+        fmtBibBtn.onclick = async () => {
+          const bibFile = state.files.find((f) => f.path.toLowerCase().endsWith('.bib'));
+          if (!bibFile) {
+            showToast('No .bib file in project');
+            return;
+          }
+          try {
+            const cur = state.filesContentMap[bibFile.path] || '';
+            const res = await api(`/api/projects/${encodeURIComponent(projectId)}/bibtex/format`, {
+              method: 'POST',
+              body: { content: cur },
+            });
+            await api(`/api/projects/${encodeURIComponent(projectId)}/files`, {
+              method: 'POST',
+              body: { path: bibFile.path, content: res.formatted },
+            });
+            await reloadProjectFiles();
+            renderSidebar();
+            const dupNote = res.duplicate_keys?.length ? ` (Duplicates: ${res.duplicate_keys.join(', ')})` : '';
+            showToast(`Formatted ${res.entry_count} BibTeX entries${dupNote}`);
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
       content.innerHTML = `
+        ${
+          !state.isReadOnly
+            ? `<form id="doi-lookup-form" style="display:flex;gap:4px;margin-bottom:8px">
+                <input type="text" id="doi-input" placeholder="${esc(t('doiPlaceholder'))}" style="flex:1;min-width:0;padding:5px 7px;font-size:11.5px" />
+                <button type="submit" class="primary sm">${esc(t('fetchCite'))}</button>
+              </form>`
+            : ''
+        }
         <input type="text" id="bib-filter" placeholder="Filter citations…" style="width:100%;margin-bottom:8px;padding:5px 8px;font-size:12px" />
         <div id="bib-list"></div>
       `;
+      const doiForm = document.getElementById('doi-lookup-form');
+      if (doiForm) {
+        doiForm.onsubmit = async (e) => {
+          e.preventDefault();
+          const q = document.getElementById('doi-input').value.trim();
+          if (!q) return;
+          try {
+            showToast('Fetching BibTeX from DOI / arXiv…');
+            const res = await api(`/api/projects/${encodeURIComponent(projectId)}/bibtex/lookup`, {
+              method: 'POST',
+              body: { query: q, append_to_bib: true },
+            });
+            document.getElementById('doi-input').value = '';
+            await reloadProjectFiles();
+            renderSidebar();
+            showToast(`Imported @${res.citation.key} into ${res.appended_to}`);
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
       const renderBibList = (q = '') => {
         const ql = q.toLowerCase();
         const filtered = entries.filter(
@@ -1548,6 +1813,61 @@ async function renderWorkspace(projectId) {
           }
         };
       });
+      return;
+    }
+
+    if (state.sidebarTab === 'chat') {
+      state.unreadChat = 0;
+      updateChatBadge();
+      head.innerHTML = `<span>${esc(t('tabChat'))}</span><span class="badge">${state.chatMessages.length}</span>`;
+      content.innerHTML = `
+        <div class="chat-wrap">
+          <div class="chat-feed" id="chat-feed">
+            ${
+              state.chatMessages.length === 0
+                ? `<p style="color:var(--text-muted);font-size:12px">No messages yet. Say hi to your co-authors!</p>`
+                : state.chatMessages
+                    .map(
+                      (m) => `
+                <div class="chat-bubble">
+                  <div class="chat-meta">
+                    <strong style="color:${esc(m.author_color)}">${esc(m.author_name)}</strong>
+                    <span style="color:var(--text-dim)">${new Date(m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                  </div>
+                  <div style="white-space:pre-wrap;word-break:break-word">${esc(m.body)}</div>
+                </div>
+              `
+                    )
+                    .join('')
+            }
+          </div>
+          <form id="chat-form" style="display:flex;gap:5px">
+            <input type="text" id="chat-input" placeholder="${esc(t('chatPlaceholder'))}" style="flex:1;min-width:0;font-size:12px" required />
+            <button type="submit" class="primary sm">Send</button>
+          </form>
+        </div>
+      `;
+      const feed = document.getElementById('chat-feed');
+      if (feed) feed.scrollTop = feed.scrollHeight;
+      document.getElementById('chat-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const inp = document.getElementById('chat-input');
+        const body = inp.value.trim();
+        if (!body) return;
+        inp.value = '';
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(projectId)}/chat`, {
+            method: 'POST',
+            body: { body },
+          });
+          if (!state.chatMessages.some((m) => m.id === res.message.id)) {
+            state.chatMessages.push(res.message);
+          }
+          renderSidebar();
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
     }
   }
 
@@ -1646,13 +1966,17 @@ async function renderWorkspace(projectId) {
       <div style="display:flex;flex-direction:column;gap:8px">
         <strong>${esc(t('createInvite'))}</strong>
         <form id="invite-create-form" style="display:flex;gap:8px;flex-wrap:wrap">
-          <input type="text" id="inv-label" placeholder="Label (e.g., Co-authors)" value="Team Invite" style="flex:1;min-width:140px" />
+          <input type="text" id="inv-label" placeholder="Label (e.g., Co-authors)" value="Team Invite" style="flex:1;min-width:130px" />
+          <select id="inv-role">
+            <option value="editor" selected>Editor</option>
+            <option value="viewer">Viewer (Read-Only)</option>
+          </select>
           <select id="inv-exp">
             <option value="3600">1 hour</option>
             <option value="86400" selected>24 hours</option>
             <option value="604800">7 days</option>
           </select>
-          <input type="number" id="inv-max" placeholder="Max uses" min="1" max="50" style="width:92px" />
+          <input type="number" id="inv-max" placeholder="Max uses" min="1" max="50" style="width:86px" />
           <button type="submit" class="primary sm">${esc(t('createInvite'))}</button>
         </form>
         <div id="new-invite-link-box"></div>
@@ -1700,13 +2024,14 @@ async function renderWorkspace(projectId) {
       form.onsubmit = async (e) => {
         e.preventDefault();
         const label = document.getElementById('inv-label').value.trim();
+        const role = document.getElementById('inv-role')?.value || 'editor';
         const expires_in_seconds = Number(document.getElementById('inv-exp').value);
         const maxVal = document.getElementById('inv-max').value.trim();
         const max_uses = maxVal ? Number(maxVal) : null;
         try {
           const res = await api(`/api/projects/${encodeURIComponent(projectId)}/invites`, {
             method: 'POST',
-            body: { label, expires_in_seconds, max_uses },
+            body: { label, role, expires_in_seconds, max_uses },
           });
           const fullUrl = `${window.location.origin}${res.invite_path}`;
           const box = document.getElementById('new-invite-link-box');
@@ -1928,10 +2253,80 @@ async function renderWorkspace(projectId) {
     };
   }
 
+  async function openGitMcpModal() {
+    let gitStatus = { git_available: false, commit_count: 1, clone_hint: '' };
+    try {
+      gitStatus = await api(`/api/projects/${encodeURIComponent(projectId)}/git/status`);
+    } catch {
+      // ignore
+    }
+    const mcpUrl = `${window.location.origin}/api/projects/${projectId}/mcp`;
+    const mcpSnippet = JSON.stringify(
+      {
+        mcpServers: {
+          rustlatex: {
+            url: mcpUrl,
+            headers: {
+              Authorization: 'Bearer <YOUR_MEMBER_TOKEN>',
+            },
+          },
+        },
+      },
+      null,
+      2
+    );
+
+    showModal(
+      'Git Export & AI / MCP Integration',
+      `
+      <div style="display:flex;flex-direction:column;gap:8px;padding-bottom:12px;border-bottom:1px solid var(--border)">
+        <strong>🔀 Native Git Repository Bundle (Full Snapshot History)</strong>
+        <p style="margin:0;font-size:12.2px;color:var(--text-muted)">
+          Exports all ${gitStatus.commit_count} project snapshots as authentic Git commits into a portable <code>.bundle</code> file you can clone locally or push to GitHub/GitLab.
+        </p>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button id="btn-dl-git-bundle" class="primary sm" ${!gitStatus.git_available ? 'disabled' : ''}>⬇ Download .bundle Repo</button>
+          <span class="badge">${gitStatus.git_available ? esc(gitStatus.git_version) : 'git CLI not found on host'}</span>
+        </div>
+        ${gitStatus.clone_hint ? `<pre class="code-block-copy">${esc(gitStatus.clone_hint)}</pre>` : ''}
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <strong>🤖 Native MCP (Model Context Protocol) Endpoint for AI Assistants</strong>
+        <p style="margin:0;font-size:12.2px;color:var(--text-muted)">
+          Connect Claude Code, Cursor, or Antigravity directly to this project via JSON-RPC 2.0 MCP (<code>list_files</code>, <code>read_file</code>, <code>write_file</code>, <code>compile_pdf</code>, <code>get_diagnostics</code>, <code>search_project</code>). Every AI edit automatically captures a revertible snapshot and syncs live to all browsers.
+        </p>
+        <div style="display:flex;gap:6px;align-items:center">
+          <input type="text" value="${esc(mcpUrl)}" readonly style="flex:1;font-family:var(--font-mono);font-size:12px" />
+          <button id="btn-copy-mcp-url" class="sm">Copy URL</button>
+        </div>
+        <pre class="code-block-copy">${esc(mcpSnippet)}</pre>
+      </div>
+    `
+    );
+
+    const dlBtn = document.getElementById('btn-dl-git-bundle');
+    if (dlBtn) {
+      dlBtn.onclick = () => {
+        window.location.href = `/api/projects/${encodeURIComponent(projectId)}/git/bundle`;
+      };
+    }
+    const copyMcp = document.getElementById('btn-copy-mcp-url');
+    if (copyMcp) {
+      copyMcp.onclick = () => {
+        navigator.clipboard?.writeText(mcpUrl);
+        showToast('Copied MCP endpoint URL!');
+      };
+    }
+  }
+
   function openCommandPalette() {
     const { outline } = getProjectMeta();
     const commands = [
-      { label: '▶ Compile PDF', hint: 'Ctrl+Enter', run: () => triggerCompile() },
+      { label: '▶ Compile PDF', hint: 'Ctrl+Enter', run: () => triggerCompile(false) },
+      { label: '🔍 Search Across All Files', hint: 'Ctrl+Shift+F', run: () => { state.sidebarTab = 'search'; renderSidebar(); setTimeout(() => document.getElementById('proj-search-input')?.focus(), 40); } },
+      { label: '⚡ Git Repo Bundle & MCP AI Config', hint: 'Modal', run: () => openGitMcpModal() },
+      { label: '🗨 Open Team Chat', hint: 'Sidebar', run: () => { state.sidebarTab = 'chat'; renderSidebar(); } },
       { label: '👥 Share & Team Invites', hint: 'Modal', run: () => openShareModal() },
       { label: '🕘 Version History & Diff', hint: 'Modal', run: () => openHistoryModal() },
       { label: '⛶ Toggle Zen Mode', hint: 'View', run: () => toggleZen() },
@@ -1997,6 +2392,23 @@ async function renderWorkspace(projectId) {
   document.getElementById('btn-lang').onclick = toggleLang;
   document.getElementById('btn-share').onclick = openShareModal;
   document.getElementById('btn-history').onclick = openHistoryModal;
+  document.getElementById('btn-git-mcp').onclick = openGitMcpModal;
+  document.getElementById('btn-font-dec').onclick = () => {
+    state.fontSize = Math.max(11, state.fontSize - 1);
+    localStorage.setItem('rustlatex.fontSize', String(state.fontSize));
+    editorCtrl?.setFontSize(state.fontSize);
+  };
+  document.getElementById('btn-font-inc').onclick = () => {
+    state.fontSize = Math.min(20, state.fontSize + 1);
+    localStorage.setItem('rustlatex.fontSize', String(state.fontSize));
+    editorCtrl?.setFontSize(state.fontSize);
+  };
+  document.getElementById('btn-wrap').onclick = () => {
+    state.wordWrap = !state.wordWrap;
+    localStorage.setItem('rustlatex.wordWrap', String(state.wordWrap));
+    editorCtrl?.setWordWrap(state.wordWrap);
+    showToast(state.wordWrap ? 'Word wrap ON' : 'Word wrap OFF');
+  };
   document.getElementById('btn-compile').onclick = () => triggerCompile(false);
   document.getElementById('toggle-autocompile').onchange = (e) => {
     state.autoCompile = e.target.checked;

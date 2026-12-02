@@ -3,7 +3,7 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use crate::db::Diagnostic;
+use crate::db::{Diagnostic, QuickFix};
 
 static RE_INPUT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\(?:input|include)\{([^}]+)\}").unwrap());
 static RE_BEGIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\begin\{([^}]+)\}").unwrap());
@@ -73,6 +73,11 @@ enum Block {
     },
     Verbatim(Vec<String>),
     Quote(String),
+    Theorem {
+        header: String,
+        body: String,
+        is_proof: bool,
+    },
     Table {
         caption: Option<String>,
         rows: Vec<Vec<String>>,
@@ -104,6 +109,14 @@ pub fn compile_latex_builtin(
             severity: "error".to_string(),
             message: format!("Main file '{}' not found in project", main_file),
             context: None,
+            hint: Some("Select an existing .tex file as Main File from the sidebar (★ icon) or create this file.".to_string()),
+            quick_fix: Some(QuickFix {
+                label: format!("Create '{}'", main_file),
+                action: "create_file".to_string(),
+                file: main_file.to_string(),
+                line: Some(1),
+                text: "\\documentclass{article}\n\\begin{document}\nHello RustLaTex!\n\\end{document}\n".to_string(),
+            }),
         });
         log_lines.push(format!("! Main file '{}' not found.", main_file));
         return BuiltinCompileOutput {
@@ -236,6 +249,8 @@ fn expand_file_lines(
                         severity: "error".to_string(),
                         message: format!("Circular \\input detected for '{}'", resolved),
                         context: Some(raw_line.trim().to_string()),
+                        hint: Some("Remove one of the recursive \\input/\\include statements to break the cycle.".to_string()),
+                        quick_fix: None,
                     });
                 } else if let Some(bytes) = files.get(&resolved) {
                     let sub_text = String::from_utf8_lossy(bytes);
@@ -244,12 +259,25 @@ fn expand_file_lines(
                     stack.pop();
                 }
             } else {
+                let target_file = if target_raw.ends_with(".tex") {
+                    target_raw.clone()
+                } else {
+                    format!("{}.tex", target_raw)
+                };
                 diagnostics.push(Diagnostic {
                     file: current_file.to_string(),
                     line: Some(line_num),
                     severity: "error".to_string(),
                     message: format!("File '{}' not found for \\input/\\include", target_raw),
                     context: Some(raw_line.trim().to_string()),
+                    hint: Some(format!("Create '{}' in the project or fix the relative path.", target_file)),
+                    quick_fix: Some(QuickFix {
+                        label: format!("Create {}", target_file),
+                        action: "create_file".to_string(),
+                        file: target_file.clone(),
+                        line: Some(1),
+                        text: format!("% {}\n\\section{{New Section}}\nWrite content here.\n", target_file),
+                    }),
                 });
             }
         } else {
@@ -301,6 +329,14 @@ fn validate_latex_structure(
                 severity: "error".to_string(),
                 message: format!("Undefined control sequence \\{}", &m[1]),
                 context: Some(sl.text.trim().to_string()),
+                hint: Some(format!("Check spelling of \\{} or define it with \\newcommand.", &m[1])),
+                quick_fix: Some(QuickFix {
+                    label: format!("Comment out line {}", sl.line_num),
+                    action: "replace_line".to_string(),
+                    file: sl.file.clone(),
+                    line: Some(sl.line_num),
+                    text: format!("% {}", sl.text),
+                }),
             });
         }
 
@@ -314,6 +350,8 @@ fn validate_latex_structure(
                     severity: "warning".to_string(),
                     message: format!("Image file '{}' not found in project", p),
                     context: Some(sl.text.trim().to_string()),
+                    hint: Some("Drag & drop the image into the Files sidebar or verify its relative path.".to_string()),
+                    quick_fix: None,
                 });
             }
         }
@@ -329,12 +367,21 @@ fn validate_latex_structure(
             if chars[i] == '{' {
                 brace_stack.push((sl.file.clone(), sl.line_num));
             } else if chars[i] == '}' && brace_stack.pop().is_none() {
+                let fixed_line = sl.text.replacen('}', "", 1);
                 diagnostics.push(Diagnostic {
                     file: sl.file.clone(),
                     line: Some(sl.line_num),
                     severity: "error".to_string(),
                     message: "Extra closing brace '}' without matching '{'".to_string(),
                     context: Some(sl.text.trim().to_string()),
+                    hint: Some("Remove the unmatched '}' or escape it as '\\}' if meant literally.".to_string()),
+                    quick_fix: Some(QuickFix {
+                        label: "Remove extra '}'".to_string(),
+                        action: "replace_line".to_string(),
+                        file: sl.file.clone(),
+                        line: Some(sl.line_num),
+                        text: fixed_line,
+                    }),
                 });
             }
             i += 1;
@@ -368,6 +415,7 @@ fn validate_latex_structure(
                 match env_stack.pop() {
                     Some((open_env, _, _)) if open_env == env => {}
                     Some((open_env, open_file, open_line)) => {
+                        let fixed = sl.text.replace(&format!("\\end{{{}}}", env), &format!("\\end{{{}}}", open_env));
                         diagnostics.push(Diagnostic {
                             file: sl.file.clone(),
                             line: Some(sl.line_num),
@@ -377,6 +425,18 @@ fn validate_latex_structure(
                                 env, open_env, open_file, open_line
                             ),
                             context: Some(sl.text.trim().to_string()),
+                            hint: Some(format!("Close '{}' before closing '{}', or rename \\end{{{}}} to \\end{{{}}}.", open_env, env, env, open_env)),
+                            quick_fix: Some(QuickFix {
+                                label: format!("Insert \\end{{{}}} before line {}", open_env, sl.line_num),
+                                action: "insert_line".to_string(),
+                                file: sl.file.clone(),
+                                line: Some(sl.line_num),
+                                text: if env == "document" {
+                                    format!("\\end{{{}}}", open_env)
+                                } else {
+                                    fixed
+                                },
+                            }),
                         });
                     }
                     None => {
@@ -386,6 +446,14 @@ fn validate_latex_structure(
                             severity: "error".to_string(),
                             message: format!("Unexpected \\end{{{}}} without matching \\begin", env),
                             context: Some(sl.text.trim().to_string()),
+                            hint: Some(format!("Remove stray \\end{{{}}} or add \\begin{{{}}} above it.", env, env)),
+                            quick_fix: Some(QuickFix {
+                                label: format!("Remove stray \\end{{{}}}", env),
+                                action: "replace_line".to_string(),
+                                file: sl.file.clone(),
+                                line: Some(sl.line_num),
+                                text: sl.text.replace(&format!("\\end{{{}}}", env), ""),
+                            }),
                         });
                     }
                 }
@@ -394,26 +462,45 @@ fn validate_latex_structure(
     }
 
     if !has_begin_doc {
+        let f = lines
+            .first()
+            .map(|l| l.file.clone())
+            .unwrap_or_else(|| "main.tex".to_string());
         diagnostics.push(Diagnostic {
-            file: lines
-                .first()
-                .map(|l| l.file.clone())
-                .unwrap_or_else(|| "main.tex".to_string()),
+            file: f.clone(),
             line: Some(1),
             severity: "error".to_string(),
             message: "Missing \\begin{document}".to_string(),
             context: None,
+            hint: Some("Every standalone LaTeX document needs \\begin{document} ... \\end{document}.".to_string()),
+            quick_fix: Some(QuickFix {
+                label: "Insert \\begin{document}".to_string(),
+                action: "insert_line".to_string(),
+                file: f,
+                line: Some(2),
+                text: "\\begin{document}".to_string(),
+            }),
         });
     } else if !has_end_doc {
         let last = lines.last();
+        let f = last
+            .map(|l| l.file.clone())
+            .unwrap_or_else(|| "main.tex".to_string());
+        let ln = last.map(|l| l.line_num).unwrap_or(1);
         diagnostics.push(Diagnostic {
-            file: last
-                .map(|l| l.file.clone())
-                .unwrap_or_else(|| "main.tex".to_string()),
-            line: Some(last.map(|l| l.line_num).unwrap_or(1)),
+            file: f.clone(),
+            line: Some(ln),
             severity: "error".to_string(),
             message: "Missing \\end{document}".to_string(),
             context: None,
+            hint: Some("Append \\end{document} at the end of your main .tex file.".to_string()),
+            quick_fix: Some(QuickFix {
+                label: "Append \\end{document}".to_string(),
+                action: "insert_line".to_string(),
+                file: f,
+                line: Some(ln + 1),
+                text: "\\end{document}".to_string(),
+            }),
         });
     }
 
@@ -422,11 +509,19 @@ fn validate_latex_structure(
             continue;
         }
         diagnostics.push(Diagnostic {
-            file,
+            file: file.clone(),
             line: Some(line),
             severity: "error".to_string(),
             message: format!("Unclosed environment \\begin{{{}}}", env),
             context: None,
+            hint: Some(format!("Add matching \\end{{{}}} after this block.", env)),
+            quick_fix: Some(QuickFix {
+                label: format!("Insert \\end{{{}}}", env),
+                action: "insert_line".to_string(),
+                file,
+                line: Some(line + 1),
+                text: format!("\\end{{{}}}", env),
+            }),
         });
     }
 
@@ -437,8 +532,39 @@ fn validate_latex_structure(
             severity: "error".to_string(),
             message: "Unclosed brace '{' — missing matching '}'".to_string(),
             context: None,
+            hint: Some("Check command arguments on or after this line for a missing '}'.".to_string()),
+            quick_fix: None,
         });
     }
+}
+
+fn detect_theorem_env(trimmed: &str) -> Option<(&'static str, String)> {
+    let envs = [
+        ("theorem", "Theorem"),
+        ("lemma", "Lemma"),
+        ("proposition", "Proposition"),
+        ("corollary", "Corollary"),
+        ("definition", "Definition"),
+        ("remark", "Remark"),
+        ("example", "Example"),
+        ("proof", "Proof"),
+    ];
+    for (env, label) in envs {
+        let needle = format!("\\begin{{{}}}", env);
+        if let Some(pos) = trimmed.find(&needle) {
+            let after = trimmed[pos + needle.len()..].trim();
+            if let Some(rest) = after.strip_prefix('[')
+                && let Some(end) = rest.find(']')
+            {
+                let opt = clean_inline_tex(&rest[..end]);
+                if !opt.is_empty() {
+                    return Some((env, format!("{} ({})", label, opt)));
+                }
+            }
+            return Some((env, label.to_string()));
+        }
+    }
+    None
 }
 
 fn resolve_image_path(raw: &str, files: &HashMap<String, Vec<u8>>) -> Option<String> {
@@ -896,6 +1022,40 @@ fn parse_document_blocks(
             continue;
         }
 
+        // AMS Theorem-like & Proof environments
+        if let Some((thm_env, thm_title)) = detect_theorem_env(trimmed) {
+            flush_para(&mut para_buf, &mut blocks);
+            let end_tag = format!("\\end{{{}}}", thm_env);
+            let is_proof = thm_env == "proof";
+            let mut tbuf = Vec::new();
+            i += 1;
+            while i < lines.len() {
+                let l = strip_comment(&lines[i].text).trim();
+                if l.contains(&end_tag) {
+                    break;
+                }
+                if !l.is_empty() && !l.starts_with("\\label{") {
+                    tbuf.push(resolve_inline_refs(
+                        l,
+                        &lines[i],
+                        &labels,
+                        bib_entries,
+                        &mut cited_order,
+                        &mut cited_set,
+                        diagnostics,
+                    ));
+                }
+                i += 1;
+            }
+            blocks.push(Block::Theorem {
+                header: thm_title,
+                body: tbuf.join(" "),
+                is_proof,
+            });
+            i += 1;
+            continue;
+        }
+
         // Table / tabular
         if trimmed.contains("\\begin{table}") || trimmed.contains("\\begin{tabular}") {
             flush_para(&mut para_buf, &mut blocks);
@@ -1155,6 +1315,14 @@ fn resolve_inline_refs(
                         severity: "warning".to_string(),
                         message: format!("Citation '{}' is undefined in .bib files", k),
                         context: Some(sl.text.trim().to_string()),
+                        hint: Some("Import this paper via DOI/arXiv in the BibTeX sidebar or add a stub entry.".to_string()),
+                        quick_fix: Some(QuickFix {
+                            label: format!("Add '{}' stub to references.bib", k),
+                            action: "add_bib_stub".to_string(),
+                            file: "references.bib".to_string(),
+                            line: None,
+                            text: format!("\n@misc{{{},\n  author = {{Author}},\n  title  = {{Title}},\n  year   = {{2026}}\n}}\n", k),
+                        }),
                     });
                 }
                 let pos = cited_order.iter().position(|x| x == k).unwrap_or(0) + 1;
@@ -1176,6 +1344,8 @@ fn resolve_inline_refs(
                         severity: "warning".to_string(),
                         message: format!("Reference '{}' is undefined", k),
                         context: Some(sl.text.trim().to_string()),
+                        hint: Some(format!("Add \\label{{{}}} to the target section, equation, figure, or table.", k)),
+                        quick_fix: None,
                     });
                     "(??)".to_string()
                 }
@@ -1195,6 +1365,8 @@ fn resolve_inline_refs(
                         severity: "warning".to_string(),
                         message: format!("Reference '{}' is undefined", k),
                         context: Some(sl.text.trim().to_string()),
+                        hint: Some(format!("Add \\label{{{}}} to the target section, equation, figure, or table.", k)),
+                        quick_fix: None,
                     });
                     "??".to_string()
                 }
@@ -1613,6 +1785,18 @@ fn render_blocks_to_pdf(blocks: &[Block]) -> (Vec<u8>, usize) {
             }
             Block::Quote(text) => {
                 b.draw_wrapped("F3", 10.5, 22.0, text, 14.5);
+                b.y -= 8.0;
+            }
+            Block::Theorem {
+                header,
+                body,
+                is_proof,
+            } => {
+                b.y -= 4.0;
+                let suffix = if *is_proof { " [QED]" } else { "" };
+                let full = format!("{}. {}{}", header, body, suffix);
+                let font = if *is_proof { "F1" } else { "F3" };
+                b.draw_wrapped(font, 10.6, 12.0, &full, 14.5);
                 b.y -= 8.0;
             }
             Block::Table { caption, rows } => {

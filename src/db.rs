@@ -82,6 +82,7 @@ pub struct FileEntry {
     pub is_binary: bool,
     pub mime_type: String,
     pub size_bytes: i64,
+    pub doc_epoch: i64,
     pub updated_at: String,
 }
 
@@ -92,12 +93,36 @@ pub struct FileRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickFix {
+    pub label: String,
+    pub action: String, // "insert_line" | "replace_line" | "create_file" | "add_bib_stub" | "switch_engine"
+    pub file: String,
+    pub line: Option<usize>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub file: String,
     pub line: Option<usize>,
     pub severity: String, // "error" | "warning"
     pub message: String,
     pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_fix: Option<QuickFix>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    pub project_id: String,
+    pub author_member_id: String,
+    pub author_name: String,
+    pub author_color: String,
+    pub body: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,7 +257,7 @@ impl Database {
                 project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                 token_hash TEXT NOT NULL UNIQUE,
                 label TEXT NOT NULL DEFAULT '',
-                role TEXT NOT NULL DEFAULT 'editor' CHECK(role IN ('editor')),
+                role TEXT NOT NULL DEFAULT 'editor' CHECK(role IN ('editor', 'viewer')),
                 expires_at TEXT NOT NULL,
                 max_uses INTEGER,
                 use_count INTEGER NOT NULL DEFAULT 0,
@@ -247,7 +272,7 @@ impl Database {
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                 display_name TEXT NOT NULL,
-                role TEXT NOT NULL CHECK(role IN ('owner', 'editor')),
+                role TEXT NOT NULL CHECK(role IN ('owner', 'editor', 'viewer')),
                 color TEXT NOT NULL,
                 token_hash TEXT NOT NULL UNIQUE,
                 invite_id TEXT REFERENCES invites(id) ON DELETE SET NULL,
@@ -272,6 +297,7 @@ impl Database {
                 mime_type TEXT NOT NULL DEFAULT 'text/plain',
                 content BLOB NOT NULL,
                 size_bytes INTEGER NOT NULL DEFAULT 0,
+                doc_epoch INTEGER NOT NULL DEFAULT 1,
                 updated_at TEXT NOT NULL,
                 UNIQUE(project_id, path)
             );
@@ -337,8 +363,24 @@ impl Database {
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_comments_project ON comments(project_id, file_path);
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                author_member_id TEXT NOT NULL,
+                author_name TEXT NOT NULL,
+                author_color TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_project ON chat_messages(project_id, created_at DESC);
             "#,
         )?;
+        // Safe migration for existing v0.2 SQLite databases missing doc_epoch
+        let _ = conn.execute(
+            "ALTER TABLE project_files ADD COLUMN doc_epoch INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
         Ok(())
     }
 
@@ -740,6 +782,7 @@ impl Database {
         project_id: &str,
         created_by: &str,
         label: &str,
+        role: &str,
         expires_in_secs: i64,
         max_uses: Option<i64>,
     ) -> Result<(Invite, String), rusqlite::Error> {
@@ -750,11 +793,12 @@ impl Database {
         let now = Utc::now();
         let expires_at = (now + chrono::Duration::seconds(expires_in_secs)).to_rfc3339();
         let created_at = now.to_rfc3339();
+        let safe_role = if role == "viewer" { "viewer" } else { "editor" };
 
         conn.execute(
             "INSERT INTO invites (id, project_id, token_hash, label, role, expires_at, max_uses, use_count, created_by, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'editor', ?5, ?6, 0, ?7, ?8)",
-            params![id, project_id, token_hash, label.trim(), expires_at, max_uses, created_by, created_at],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)",
+            params![id, project_id, token_hash, label.trim(), safe_role, expires_at, max_uses, created_by, created_at],
         )?;
 
         Ok((
@@ -762,7 +806,7 @@ impl Database {
                 id,
                 project_id: project_id.to_string(),
                 label: label.trim().to_string(),
-                role: "editor".to_string(),
+                role: safe_role.to_string(),
                 expires_at,
                 max_uses,
                 use_count: 0,
@@ -850,6 +894,7 @@ impl Database {
         struct InviteLookup {
             id: String,
             project_id: String,
+            role: String,
             expires_at: String,
             max_uses: Option<i64>,
             use_count: i64,
@@ -857,17 +902,18 @@ impl Database {
         }
         let invite_row: Option<InviteLookup> = tx
             .query_row(
-                "SELECT id, project_id, expires_at, max_uses, use_count, revoked_at
+                "SELECT id, project_id, role, expires_at, max_uses, use_count, revoked_at
                  FROM invites WHERE token_hash = ?1",
                 params![hash],
                 |row| {
                     Ok(InviteLookup {
                         id: row.get(0)?,
                         project_id: row.get(1)?,
-                        expires_at: row.get(2)?,
-                        max_uses: row.get(3)?,
-                        use_count: row.get(4)?,
-                        revoked_at: row.get(5)?,
+                        role: row.get(2)?,
+                        expires_at: row.get(3)?,
+                        max_uses: row.get(4)?,
+                        use_count: row.get(5)?,
+                        revoked_at: row.get(6)?,
                     })
                 },
             )
@@ -876,6 +922,7 @@ impl Database {
         let Some(InviteLookup {
             id: invite_id,
             project_id,
+            role: invite_role,
             expires_at,
             max_uses,
             use_count,
@@ -922,8 +969,8 @@ impl Database {
 
         tx.execute(
             "INSERT INTO members (id, project_id, display_name, role, color, token_hash, invite_id, created_at)
-             VALUES (?1, ?2, ?3, 'editor', ?4, ?5, ?6, ?7)",
-            params![member_id, project_id, name, color, member_token_hash, invite_id, now],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![member_id, project_id, name, invite_role, color, member_token_hash, invite_id, now],
         )?;
 
         tx.execute(
@@ -964,7 +1011,7 @@ impl Database {
             id: member_id,
             project_id,
             display_name: name,
-            role: "editor".to_string(),
+            role: invite_role,
             color,
             revoked_at: None,
             created_at: now,
@@ -977,7 +1024,7 @@ impl Database {
     pub fn list_files(&self, project_id: &str) -> Result<Vec<FileEntry>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, project_id, path, is_binary, mime_type, size_bytes, updated_at
+            "SELECT id, project_id, path, is_binary, mime_type, size_bytes, doc_epoch, updated_at
              FROM project_files WHERE project_id = ?1 ORDER BY path ASC",
         )?;
         let rows = stmt.query_map(params![project_id], |row| {
@@ -988,7 +1035,8 @@ impl Database {
                 is_binary: row.get::<_, i64>(3)? != 0,
                 mime_type: row.get(4)?,
                 size_bytes: row.get(5)?,
-                updated_at: row.get(6)?,
+                doc_epoch: row.get(6)?,
+                updated_at: row.get(7)?,
             })
         })?;
         rows.collect()
@@ -997,7 +1045,7 @@ impl Database {
     pub fn list_files_with_content(&self, project_id: &str) -> Result<Vec<FileRecord>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, project_id, path, is_binary, mime_type, size_bytes, updated_at, content
+            "SELECT id, project_id, path, is_binary, mime_type, size_bytes, doc_epoch, updated_at, content
              FROM project_files WHERE project_id = ?1 ORDER BY path ASC",
         )?;
         let rows = stmt.query_map(params![project_id], |row| {
@@ -1009,9 +1057,10 @@ impl Database {
                     is_binary: row.get::<_, i64>(3)? != 0,
                     mime_type: row.get(4)?,
                     size_bytes: row.get(5)?,
-                    updated_at: row.get(6)?,
+                    doc_epoch: row.get(6)?,
+                    updated_at: row.get(7)?,
                 },
-                content: row.get(7)?,
+                content: row.get(8)?,
             })
         })?;
         rows.collect()
@@ -1020,7 +1069,7 @@ impl Database {
     pub fn get_file_by_id(&self, project_id: &str, file_id: &str) -> Result<Option<FileRecord>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, project_id, path, is_binary, mime_type, size_bytes, updated_at, content
+            "SELECT id, project_id, path, is_binary, mime_type, size_bytes, doc_epoch, updated_at, content
              FROM project_files WHERE project_id = ?1 AND id = ?2",
             params![project_id, file_id],
             |row| {
@@ -1032,9 +1081,10 @@ impl Database {
                         is_binary: row.get::<_, i64>(3)? != 0,
                         mime_type: row.get(4)?,
                         size_bytes: row.get(5)?,
-                        updated_at: row.get(6)?,
+                        doc_epoch: row.get(6)?,
+                        updated_at: row.get(7)?,
                     },
-                    content: row.get(7)?,
+                    content: row.get(8)?,
                 })
             },
         )
@@ -1044,7 +1094,7 @@ impl Database {
     pub fn get_file_by_path(&self, project_id: &str, path: &str) -> Result<Option<FileRecord>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, project_id, path, is_binary, mime_type, size_bytes, updated_at, content
+            "SELECT id, project_id, path, is_binary, mime_type, size_bytes, doc_epoch, updated_at, content
              FROM project_files WHERE project_id = ?1 AND path = ?2",
             params![project_id, path],
             |row| {
@@ -1056,9 +1106,10 @@ impl Database {
                         is_binary: row.get::<_, i64>(3)? != 0,
                         mime_type: row.get(4)?,
                         size_bytes: row.get(5)?,
-                        updated_at: row.get(6)?,
+                        doc_epoch: row.get(6)?,
+                        updated_at: row.get(7)?,
                     },
-                    content: row.get(7)?,
+                    content: row.get(8)?,
                 })
             },
         )
@@ -1085,30 +1136,31 @@ impl Database {
             |row| row.get(0),
         )?;
 
-        let existing_id: Option<String> = tx
+        let existing: Option<(String, i64)> = tx
             .query_row(
-                "SELECT id FROM project_files WHERE project_id = ?1 AND path = ?2",
+                "SELECT id, doc_epoch FROM project_files WHERE project_id = ?1 AND path = ?2",
                 params![project_id, path],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
 
-        let file_id = if let Some(eid) = existing_id {
+        let (file_id, doc_epoch) = if let Some((eid, old_epoch)) = existing {
+            let next_epoch = old_epoch + 1;
             tx.execute(
-                "UPDATE project_files SET is_binary = ?1, mime_type = ?2, content = ?3, size_bytes = ?4, updated_at = ?5
-                 WHERE id = ?6",
-                params![if is_binary { 1 } else { 0 }, mime_type, content, size_bytes, now, eid],
+                "UPDATE project_files SET is_binary = ?1, mime_type = ?2, content = ?3, size_bytes = ?4, doc_epoch = ?5, updated_at = ?6
+                 WHERE id = ?7",
+                params![if is_binary { 1 } else { 0 }, mime_type, content, size_bytes, next_epoch, now, eid],
             )?;
             tx.execute("DELETE FROM yrs_updates WHERE file_id = ?1", params![eid])?;
-            eid
+            (eid, next_epoch)
         } else {
             let new_id = Uuid::new_v4().to_string();
             tx.execute(
-                "INSERT INTO project_files (id, project_id, path, is_binary, mime_type, content, size_bytes, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO project_files (id, project_id, path, is_binary, mime_type, content, size_bytes, doc_epoch, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)",
                 params![new_id, project_id, path, if is_binary { 1 } else { 0 }, mime_type, content, size_bytes, now],
             )?;
-            new_id
+            (new_id, 1)
         };
 
         if !is_binary {
@@ -1130,6 +1182,7 @@ impl Database {
                 is_binary,
                 mime_type: mime_type.to_string(),
                 size_bytes,
+                doc_epoch,
                 updated_at: now,
             },
             new_rev,
@@ -1144,14 +1197,14 @@ impl Database {
     ) -> Result<Option<(FileEntry, String, i64)>, rusqlite::Error> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let old: Option<(String, bool, String, i64)> = tx
+        let old: Option<(String, bool, String, i64, i64)> = tx
             .query_row(
-                "SELECT path, is_binary, mime_type, size_bytes FROM project_files WHERE id = ?1 AND project_id = ?2",
+                "SELECT path, is_binary, mime_type, size_bytes, doc_epoch FROM project_files WHERE id = ?1 AND project_id = ?2",
                 params![file_id, project_id],
-                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .optional()?;
-        let Some((old_path, is_binary, mime_type, size_bytes)) = old else {
+        let Some((old_path, is_binary, mime_type, size_bytes, doc_epoch)) = old else {
             return Ok(None);
         };
         let now = now_iso();
@@ -1178,6 +1231,7 @@ impl Database {
                 is_binary,
                 mime_type,
                 size_bytes,
+                doc_epoch,
                 updated_at: now,
             },
             old_path,
@@ -1680,6 +1734,56 @@ impl Database {
             params![comment_id, project_id],
         )?;
         Ok(changed > 0)
+    }
+
+    // ---- Team Chat ----
+
+    pub fn list_chat_messages(&self, project_id: &str, limit: i64) -> Result<Vec<ChatMessage>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, author_member_id, author_name, author_color, body, created_at
+             FROM (
+               SELECT id, project_id, author_member_id, author_name, author_color, body, created_at, rowid
+               FROM chat_messages WHERE project_id = ?1 ORDER BY rowid DESC LIMIT ?2
+             ) ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![project_id, limit], |row| {
+            Ok(ChatMessage {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                author_member_id: row.get(2)?,
+                author_name: row.get(3)?,
+                author_color: row.get(4)?,
+                body: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn create_chat_message(
+        &self,
+        project_id: &str,
+        member: &Member,
+        body: &str,
+    ) -> Result<ChatMessage, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO chat_messages (id, project_id, author_member_id, author_name, author_color, body, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, project_id, member.id, member.display_name, member.color, body.trim(), now],
+        )?;
+        Ok(ChatMessage {
+            id,
+            project_id: project_id.to_string(),
+            author_member_id: member.id.clone(),
+            author_name: member.display_name.clone(),
+            author_color: member.color.clone(),
+            body: body.trim().to_string(),
+            created_at: now,
+        })
     }
 }
 

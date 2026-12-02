@@ -9,30 +9,32 @@ Self-host it on your own laptop, lab server, or Docker container as a single nat
 
 ---
 
-## Why RustLaTex?
+## Why RustLaTex v0.3.0?
 
-| Capability | Overleaf Free | Overleaf CE (Self-Hosted) | TeXstudio | **RustLaTex (MIT)** |
+| Capability | Overleaf Free / Pro | Aldine (AGPL) | VS Code + LaTeX Workshop | **RustLaTex v0.3.0 (MIT)** |
 |---|---|---|---|---|
-| **Real-time Collaboration & Live Cursors** | Max 1 collaborator | Unlimited | No | **Unlimited (Yrs/Yjs CRDT)** |
-| **Offline-First Editing & Auto-Merge** | No | No | Local only | **Yes (IndexedDB + CRDT)** |
-| **Instant Live Math Preview (0ms lag)** | No (wait for PDF) | No (wait for PDF) | Partial | **Yes (KaTeX + Click-to-Source)** |
-| **Real PDF Compilation** | 10s timeout cap | Full TeX Live | Local TeX | **Tectonic / XeLaTeX / pdfLaTeX / LuaLaTeX + Built-in Rust Fast-PDF** |
-| **Version History & Visual Diff** | Paywalled | Paywalled (Server Pro) | Manual Git | **Built-in & Free (Snapshots + Diff + Restore)** |
-| **Collaborative Review Comments** | Paywalled | Paywalled (Server Pro) | No | **Built-in & Free (Line-anchored)** |
-| **Resource Footprint** | SaaS | ~1.5–2 GB RAM (Mongo+Redis+6 containers) | Desktop | **Single Rust binary (~25 MB RAM + SQLite)** |
-| **License** | Proprietary | AGPL + Paid Pro | GPL | **MIT (100% Free & Open Source)** |
+| **Real-time CRDT + Live Cursors** | 1 collab Free / Paid Pro | Yes (Yjs) | No | **Unlimited (Yrs/Yjs CRDT + Editor & Viewer roles)** |
+| **Offline-First Editing & Auto-Merge** | No | No | Local only | **Yes (IndexedDB + `doc_epoch` + CRDT)** |
+| **Instant Live Math Preview & Hover** | No | No | Hover math only | **52ms KaTeX Preview + Floating Math Card + `\newcommand` + AMS Theorems + Bidirectional Sync** |
+| **Error Assist & One-Click Auto-Fix** | Paid Pro AI only | Manual / MCP | Log only | **Built-in & Free (Plain hints + 1-click Auto-Fix)** |
+| **DOI & arXiv BibTeX Importer + Formatter** | Paid Zotero sync | Zotero | Extension | **Built-in 1-click DOI / arXiv fetch + `.bib` formatter & duplicate detector** |
+| **Git Repository & History** | Paid Pro ($200+/yr) | Native Git | Native Git | **Free Snapshots + Diff + Restore + Cloneable `.bundle` Git Repo Export** |
+| **Native AI / MCP (JSON-RPC 2.0)** | Proprietary AI | Optional MCP | Extensions | **Built-in `/mcp` endpoint (auto-snapshot before AI edits + live browser sync)** |
+| **Review Comments & Team Chat** | Paid Pro | Comments | No | **Built-in & Free (Line-anchored Comments + Live Team Chat)** |
+| **Resource Footprint** | SaaS / ~1,800 MB CE | 2 containers | ~680 MB (1 user) | **Single 13.3 MB Rust binary (8 MB idle / 14.5 MB for 8 active browsers)** |
+| **License** | Proprietary / AGPL+Pro | AGPL-3.0 | MIT | **MIT (100% Free & Open Source)** |
 
-### Measured Release Benchmarks (Windows x64, 8 Concurrent Browsers & 25-User WS Load)
+### Measured Release Benchmarks (v0.3.0 Windows x64, 8 Concurrent Browsers & 25-User WS Load)
 
 | Metric | Measured Result |
 |---|---|
-| Single portable release binary (with embedded CodeMirror 6 + Yjs + KaTeX) | **10.15 MB** |
-| Server cold startup | **309.7 ms** |
-| Server RAM at idle / with 8 concurrent browsers | **7.2 MB / 13.0 MB** |
-| Keystroke → Instant KaTeX live preview (p50 / p95) | **58.8 ms / 84.9 ms** |
-| Keystroke → Remote browser peer CRDT sync (p50 / p95) | **65.2 ms / 98.0 ms** |
-| 25-user concurrent CRDT stress test (300 persisted SQLite WAL writes) | **642.8 writes/s** (`p50=21.4 ms`, `p99=37.7 ms`, 100% convergence) |
-| 20-section / 20-equation / 10-table PDF build (Built-in Rust Fast-PDF) | **3 ms server / 7.7 ms E2E HTTP** |
+| Single portable release binary (embedded CodeMirror 6 + Yjs + KaTeX + MCP + Git + DOI/arXiv) | **13.26 MB** |
+| Server cold startup | **43.9 ms** |
+| Server RAM at idle / with 8 concurrent browsers | **8.01 MB / 14.47 MB** |
+| Keystroke → Instant KaTeX live preview (p50 / p95) | **52.0 ms / 75.6 ms** |
+| Keystroke → Remote browser peer CRDT sync (p50 / p95) | **71.4 ms / 97.9 ms** |
+| 25-user concurrent CRDT stress test (300 persisted SQLite WAL writes) | **620.8 writes/s** (`p50=22.7 ms`, `p99=38.1 ms`, 100% convergence) |
+| 20-section / 20-equation / 10-table PDF build (Built-in Rust Fast-PDF) | **3 ms server / 7.4 ms E2E HTTP** |
 
 ---
 

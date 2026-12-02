@@ -153,6 +153,20 @@ pub fn require_project_owner(
     Ok(member)
 }
 
+pub fn require_project_editor(
+    db: &Database,
+    headers: &HeaderMap,
+    project_id: &str,
+) -> Result<Member, ApiError> {
+    let member = require_project_member(db, headers, None, project_id)?;
+    if member.role == "viewer" {
+        return Err(ApiError::forbidden(
+            "Read-only viewers cannot modify project files or snapshots",
+        ));
+    }
+    Ok(member)
+}
+
 pub fn resolve_existing_session(
     db: &Database,
     headers: &HeaderMap,

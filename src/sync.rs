@@ -464,6 +464,17 @@ async fn handle_socket(socket: WebSocket, state: AppState, project_id: String, m
                         update_b64,
                         client_msg_id,
                     } => {
+                        if member.role == "viewer" {
+                            let _ = tx.send(WsOutbound::Text(
+                                json!({
+                                    "type": "error",
+                                    "message": "Read-only viewers cannot edit documents",
+                                    "client_msg_id": client_msg_id,
+                                })
+                                .to_string(),
+                            ));
+                            continue;
+                        }
                         // Enforce active membership on EVERY write before persisting!
                         if !state
                             .db

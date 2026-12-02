@@ -36,6 +36,7 @@ pub struct UpdateProjectRequest {
 #[derive(Deserialize)]
 pub struct CreateInviteRequest {
     pub label: Option<String>,
+    pub role: Option<String>,
     pub expires_in_seconds: Option<i64>,
     pub max_uses: Option<i64>,
 }
@@ -152,6 +153,7 @@ pub async fn get_project(
     };
     let comments = state.db.list_comments(&project_id)?;
     let snapshots = state.db.list_snapshots(&project_id)?;
+    let chat_messages = state.db.list_chat_messages(&project_id, 100)?;
 
     Ok(Json(json!({
         "project": project,
@@ -162,6 +164,7 @@ pub async fn get_project(
         "latest_build": latest_build,
         "comments": comments,
         "snapshots": snapshots,
+        "chat_messages": chat_messages,
         "available_engines": detect_available_engines(),
     })))
 }
@@ -245,10 +248,16 @@ pub async fn create_invite(
         return Err(ApiError::bad_request("max_uses must be positive"));
     }
 
+    let role = req.role.as_deref().unwrap_or("editor");
+    if !matches!(role, "editor" | "viewer") {
+        return Err(ApiError::bad_request("Invite role must be 'editor' or 'viewer'"));
+    }
+
     let (invite, token) = state.db.create_invite(
         &project_id,
         &owner.id,
         req.label.as_deref().unwrap_or("Team Invite"),
+        role,
         expires_in,
         req.max_uses,
     )?;
@@ -306,6 +315,7 @@ pub async fn inspect_invite(
         "exhausted": exhausted,
         "project_title": project_title,
         "label": invite.label,
+        "role": invite.role,
         "expires_at": invite.expires_at,
     })))
 }

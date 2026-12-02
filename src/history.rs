@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::{
     AppState,
-    auth::{ApiError, require_project_member},
+    auth::{ApiError, require_project_editor, require_project_member},
 };
 
 #[derive(Deserialize)]
@@ -57,7 +57,7 @@ pub async fn create_snapshot(
     Path(project_id): Path<String>,
     Json(req): Json<CreateSnapshotRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let member = require_project_member(&state.db, &headers, None, &project_id)?;
+    let member = require_project_editor(&state.db, &headers, &project_id)?;
     let label = req.label.as_deref().unwrap_or("");
     let snapshot = state
         .db
@@ -242,7 +242,7 @@ pub async fn restore_snapshot(
     headers: HeaderMap,
     Path((project_id, snapshot_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let member = require_project_member(&state.db, &headers, None, &project_id)?;
+    let member = require_project_editor(&state.db, &headers, &project_id)?;
     let Some(new_rev) = state
         .db
         .restore_snapshot(&project_id, &snapshot_id, &member.id)?
