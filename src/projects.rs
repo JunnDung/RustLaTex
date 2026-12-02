@@ -183,6 +183,11 @@ pub async fn update_project(
 ) -> Result<impl IntoResponse, ApiError> {
     let _owner = require_project_owner(&state.db, &headers, &project_id)?;
 
+    if let Some(ref t) = req.title
+        && t.trim().is_empty()
+    {
+        return Err(ApiError::bad_request("Project title cannot be empty"));
+    }
     if let Some(ref mf) = req.main_file {
         let exists = state.db.get_file_by_path(&project_id, mf)?.is_some();
         if !exists {

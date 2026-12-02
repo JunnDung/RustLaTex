@@ -1978,8 +1978,10 @@ fn render_blocks_to_pdf(blocks: &[LocatedBlock]) -> (Vec<u8>, usize, Vec<SyncTex
                         for (cidx, cell) in row.iter().enumerate() {
                             let x = MARGIN_X + (cidx as f32) * col_w + 4.0;
                             let max_c = ((col_w / 5.5) as usize).max(6);
-                            let truncated = if cell.len() > max_c {
-                                format!("{}...", &cell[..max_c.saturating_sub(3)])
+                            let truncated = if cell.chars().count() > max_c {
+                                let prefix: String =
+                                    cell.chars().take(max_c.saturating_sub(3)).collect();
+                                format!("{}...", prefix)
                             } else {
                                 cell.clone()
                             };

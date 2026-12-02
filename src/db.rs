@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use uuid::Uuid;
 
 use crate::templates::{TemplateFile, get_template};
@@ -243,7 +243,7 @@ pub fn hash_token(token: &str) -> String {
 }
 
 pub fn generate_secret_token() -> String {
-    use rand::Rng;
+    use rand::RngExt;
     let mut bytes = [0u8; 32];
     rand::rng().fill(&mut bytes);
     hex::encode(bytes)
@@ -258,6 +258,13 @@ pub fn pick_color(index: usize) -> String {
 }
 
 impl Database {
+    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|poisoned| {
+            tracing::warn!("Recovering poisoned SQLite connection mutex");
+            poisoned.into_inner()
+        })
+    }
+
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, rusqlite::Error> {
         if let Some(parent) = path.as_ref().parent()
             && !parent.as_os_str().is_empty()
@@ -282,7 +289,7 @@ impl Database {
     }
 
     fn init_schema(&self) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -505,7 +512,7 @@ impl Database {
         existing_token: Option<&str>,
         display_name: Option<&str>,
     ) -> Result<(String, String, bool), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         if let Some(tok) = existing_token {
             let hash = hash_token(tok);
             let found: Option<String> = conn
@@ -542,7 +549,7 @@ impl Database {
     }
 
     pub fn find_session_id_by_token(&self, token: &str) -> Result<Option<(String, String)>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let hash = hash_token(token);
         conn.query_row(
             "SELECT id, display_name FROM user_sessions WHERE token_hash = ?1",
@@ -592,7 +599,7 @@ impl Database {
         owner_name: &str,
         files: Vec<(String, Vec<u8>, bool, String)>,
     ) -> Result<(Project, Member, String), rusqlite::Error> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
 
         let project_id = Uuid::new_v4().to_string();
@@ -695,7 +702,7 @@ impl Database {
     }
 
     pub fn list_projects_for_session(&self, session_id: &str) -> Result<Vec<ProjectSummary>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT p.id, p.title, p.description, p.main_file, p.compiler, p.revision,
                     p.last_good_build_id, p.last_good_revision, m.role, m.id, m.display_name,
@@ -729,7 +736,7 @@ impl Database {
     }
 
     pub fn get_project(&self, project_id: &str) -> Result<Option<Project>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT id, title, description, main_file, compiler, revision,
                     last_good_build_id, last_good_revision, created_at, updated_at
@@ -761,7 +768,7 @@ impl Database {
         main_file: Option<&str>,
         compiler: Option<&str>,
     ) -> Result<Option<Project>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = now_iso();
         if let Some(t) = title {
             conn.execute(
@@ -792,7 +799,7 @@ impl Database {
     }
 
     pub fn delete_project(&self, project_id: &str) -> Result<bool, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let changed = conn.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
         Ok(changed > 0)
     }
@@ -802,7 +809,7 @@ impl Database {
         session_id: &str,
         project_id: &str,
     ) -> Result<Option<Member>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT m.id, m.project_id, m.display_name, m.role, m.color, m.revoked_at, m.created_at
              FROM session_memberships sm
@@ -829,7 +836,7 @@ impl Database {
         token: &str,
         project_id: &str,
     ) -> Result<Option<Member>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let hash = hash_token(token);
         conn.query_row(
             "SELECT id, project_id, display_name, role, color, revoked_at, created_at
@@ -852,7 +859,7 @@ impl Database {
     }
 
     pub fn list_members(&self, project_id: &str) -> Result<Vec<Member>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, display_name, role, color, revoked_at, created_at
              FROM members WHERE project_id = ?1 ORDER BY created_at ASC",
@@ -872,7 +879,7 @@ impl Database {
     }
 
     pub fn revoke_member(&self, project_id: &str, member_id: &str) -> Result<bool, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let changed = conn.execute(
             "UPDATE members SET revoked_at = ?1
              WHERE id = ?2 AND project_id = ?3 AND role != 'owner' AND revoked_at IS NULL",
@@ -882,7 +889,7 @@ impl Database {
     }
 
     pub fn is_member_active(&self, project_id: &str, member_id: &str) -> Result<bool, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let found: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM members WHERE id = ?1 AND project_id = ?2 AND revoked_at IS NULL",
@@ -902,7 +909,7 @@ impl Database {
         expires_in_secs: i64,
         max_uses: Option<i64>,
     ) -> Result<(Invite, String), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let id = Uuid::new_v4().to_string();
         let raw_token = generate_secret_token();
         let token_hash = hash_token(&raw_token);
@@ -935,7 +942,7 @@ impl Database {
     }
 
     pub fn list_invites(&self, project_id: &str) -> Result<Vec<Invite>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, label, role, expires_at, max_uses, use_count, revoked_at, created_by, created_at
              FROM invites WHERE project_id = ?1 ORDER BY created_at DESC",
@@ -958,7 +965,7 @@ impl Database {
     }
 
     pub fn revoke_invite(&self, project_id: &str, invite_id: &str) -> Result<bool, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let changed = conn.execute(
             "UPDATE invites SET revoked_at = ?1 WHERE id = ?2 AND project_id = ?3 AND revoked_at IS NULL",
             params![now_iso(), invite_id, project_id],
@@ -967,7 +974,7 @@ impl Database {
     }
 
     pub fn inspect_invite_token(&self, raw_token: &str) -> Result<Option<(Invite, String)>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let hash = hash_token(raw_token);
         conn.query_row(
             "SELECT i.id, i.project_id, i.label, i.role, i.expires_at, i.max_uses, i.use_count,
@@ -1003,7 +1010,7 @@ impl Database {
         session_id: &str,
         display_name: &str,
     ) -> Result<Result<(Project, Member, String), &'static str>, rusqlite::Error> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let hash = hash_token(raw_token);
 
@@ -1138,7 +1145,7 @@ impl Database {
     // ---- File Operations ----
 
     pub fn list_files(&self, project_id: &str) -> Result<Vec<FileEntry>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, path, is_binary, mime_type, size_bytes, doc_epoch, updated_at
              FROM project_files WHERE project_id = ?1 ORDER BY path ASC",
@@ -1159,7 +1166,7 @@ impl Database {
     }
 
     pub fn list_files_with_content(&self, project_id: &str) -> Result<Vec<FileRecord>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, path, is_binary, mime_type, size_bytes, doc_epoch, updated_at, content
              FROM project_files WHERE project_id = ?1 ORDER BY path ASC",
@@ -1183,7 +1190,7 @@ impl Database {
     }
 
     pub fn get_file_by_id(&self, project_id: &str, file_id: &str) -> Result<Option<FileRecord>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT id, project_id, path, is_binary, mime_type, size_bytes, doc_epoch, updated_at, content
              FROM project_files WHERE project_id = ?1 AND id = ?2",
@@ -1208,7 +1215,7 @@ impl Database {
     }
 
     pub fn get_file_by_path(&self, project_id: &str, path: &str) -> Result<Option<FileRecord>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT id, project_id, path, is_binary, mime_type, size_bytes, doc_epoch, updated_at, content
              FROM project_files WHERE project_id = ?1 AND path = ?2",
@@ -1241,7 +1248,7 @@ impl Database {
         mime_type: &str,
         member_id: Option<&str>,
     ) -> Result<(FileEntry, i64), rusqlite::Error> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let now = now_iso();
         let size_bytes = content.len() as i64;
@@ -1311,7 +1318,7 @@ impl Database {
         file_id: &str,
         new_path: &str,
     ) -> Result<Option<(FileEntry, String, i64)>, rusqlite::Error> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let old: Option<(String, bool, String, i64, i64)> = tx
             .query_row(
@@ -1356,7 +1363,7 @@ impl Database {
     }
 
     pub fn delete_file(&self, project_id: &str, file_id: &str) -> Result<Option<(String, i64)>, rusqlite::Error> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let old_path: Option<String> = tx
             .query_row(
@@ -1383,7 +1390,7 @@ impl Database {
     }
 
     pub fn load_yrs_updates(&self, file_id: &str) -> Result<Vec<Vec<u8>>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT update_blob FROM yrs_updates WHERE file_id = ?1 ORDER BY id ASC",
         )?;
@@ -1401,7 +1408,7 @@ impl Database {
         materialized_text: &str,
         member_id: &str,
     ) -> Result<i64, rusqlite::Error> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let now = now_iso();
         let new_rev: i64 = tx.query_row(
@@ -1432,7 +1439,7 @@ impl Database {
         engine: &str,
         triggered_by: Option<&str>,
     ) -> Result<BuildRecord, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let id = Uuid::new_v4().to_string();
         let now = now_iso();
         conn.execute(
@@ -1501,7 +1508,7 @@ impl Database {
         page_count: usize,
         duration_ms: i64,
     ) -> Result<BuildRecord, rusqlite::Error> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let finished_at = now_iso();
         let status = if succeeded { "succeeded" } else { "failed" };
@@ -1569,7 +1576,7 @@ impl Database {
     }
 
     pub fn get_latest_build(&self, project_id: &str) -> Result<Option<BuildRecord>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT id, project_id, source_revision, engine, status, log_text, diagnostics_json,
                     duration_ms, pdf_blob IS NOT NULL, triggered_by, created_at, finished_at,
@@ -1601,7 +1608,7 @@ impl Database {
     }
 
     pub fn list_builds(&self, project_id: &str, limit: i64) -> Result<Vec<BuildRecord>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, source_revision, engine, status, log_text, diagnostics_json,
                     duration_ms, pdf_blob IS NOT NULL, triggered_by, created_at, finished_at,
@@ -1635,7 +1642,7 @@ impl Database {
         &self,
         project_id: &str,
     ) -> Result<Option<SyncTexIndex>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT b.id, b.source_revision, b.page_count, b.synctex_json
              FROM projects p
@@ -1658,7 +1665,7 @@ impl Database {
     }
 
     pub fn get_last_good_pdf(&self, project_id: &str) -> Result<Option<(String, i64, Vec<u8>)>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT b.id, b.source_revision, b.pdf_blob
              FROM projects p
@@ -1678,7 +1685,7 @@ impl Database {
         label: &str,
         author_name: &str,
     ) -> Result<SnapshotMeta, rusqlite::Error> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let revision: i64 = tx.query_row(
             "SELECT revision FROM projects WHERE id = ?1",
@@ -1724,7 +1731,7 @@ impl Database {
     }
 
     pub fn list_snapshots(&self, project_id: &str) -> Result<Vec<SnapshotMeta>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT s.id, s.project_id, s.revision, s.label, s.author_name, s.created_at,
                     (SELECT COUNT(*) FROM snapshot_files sf WHERE sf.snapshot_id = s.id)
@@ -1749,7 +1756,7 @@ impl Database {
         project_id: &str,
         snapshot_id: &str,
     ) -> Result<Option<(SnapshotMeta, Vec<SnapshotFile>)>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let meta: Option<SnapshotMeta> = conn
             .query_row(
                 "SELECT s.id, s.project_id, s.revision, s.label, s.author_name, s.created_at,
@@ -1797,7 +1804,7 @@ impl Database {
         let Some((_, files)) = self.get_snapshot_files(project_id, snapshot_id)? else {
             return Ok(None);
         };
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let now = now_iso();
         let new_rev: i64 = tx.query_row(
@@ -1832,7 +1839,7 @@ impl Database {
     // ---- Collaborative Comments ----
 
     pub fn list_comments(&self, project_id: &str) -> Result<Vec<Comment>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, file_path, line_number, author_member_id, author_name,
                     author_color, body, resolved, created_at, updated_at
@@ -1864,7 +1871,7 @@ impl Database {
         member: &Member,
         body: &str,
     ) -> Result<Comment, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let id = Uuid::new_v4().to_string();
         let now = now_iso();
         conn.execute(
@@ -1893,7 +1900,7 @@ impl Database {
         comment_id: &str,
         resolved: bool,
     ) -> Result<Option<Comment>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = now_iso();
         let changed = conn.execute(
             "UPDATE comments SET resolved = ?1, updated_at = ?2 WHERE id = ?3 AND project_id = ?4",
@@ -1927,7 +1934,7 @@ impl Database {
     }
 
     pub fn delete_comment(&self, project_id: &str, comment_id: &str) -> Result<bool, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let changed = conn.execute(
             "DELETE FROM comments WHERE id = ?1 AND project_id = ?2",
             params![comment_id, project_id],
@@ -1938,7 +1945,7 @@ impl Database {
     // ---- Team Chat ----
 
     pub fn list_chat_messages(&self, project_id: &str, limit: i64) -> Result<Vec<ChatMessage>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, author_member_id, author_name, author_color, body, created_at
              FROM (
@@ -1966,7 +1973,7 @@ impl Database {
         member: &Member,
         body: &str,
     ) -> Result<ChatMessage, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let id = Uuid::new_v4().to_string();
         let now = now_iso();
         conn.execute(
@@ -1995,7 +2002,7 @@ impl Database {
         scope: &str,
         expires_in_secs: Option<i64>,
     ) -> Result<(McpToken, String), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let id = Uuid::new_v4().to_string();
         let raw_secret = format!("rlt_mcp_{}", generate_secret_token());
         let token_prefix = raw_secret.chars().take(16).collect::<String>();
@@ -2034,7 +2041,7 @@ impl Database {
     }
 
     pub fn list_mcp_tokens(&self, project_id: &str) -> Result<Vec<McpToken>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, label, scope, token_prefix, created_by, expires_at, revoked_at, last_used_at, created_at
              FROM mcp_tokens WHERE project_id = ?1 ORDER BY created_at DESC",
@@ -2057,7 +2064,7 @@ impl Database {
     }
 
     pub fn revoke_mcp_token(&self, project_id: &str, token_id: &str) -> Result<bool, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let changed = conn.execute(
             "UPDATE mcp_tokens SET revoked_at = ?1 WHERE id = ?2 AND project_id = ?3 AND revoked_at IS NULL",
             params![now_iso(), token_id, project_id],
@@ -2066,7 +2073,7 @@ impl Database {
     }
 
     pub fn find_active_mcp_token(&self, raw_token: &str, project_id: &str) -> Result<Option<McpToken>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let hash = hash_token(raw_token);
         let found: Option<McpToken> = conn
             .query_row(
@@ -2119,7 +2126,7 @@ impl Database {
         base_revision: i64,
         proposed_content: &str,
     ) -> Result<AiProposal, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let id = Uuid::new_v4().to_string();
         let now = now_iso();
         conn.execute(
@@ -2144,7 +2151,7 @@ impl Database {
     }
 
     pub fn list_ai_proposals(&self, project_id: &str) -> Result<Vec<AiProposal>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, file_path, title, rationale, agent_name, base_revision,
                     proposed_content, status, resolved_by, created_at, resolved_at
@@ -2170,7 +2177,7 @@ impl Database {
     }
 
     pub fn get_ai_proposal(&self, project_id: &str, proposal_id: &str) -> Result<Option<AiProposal>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT id, project_id, file_path, title, rationale, agent_name, base_revision,
                     proposed_content, status, resolved_by, created_at, resolved_at
@@ -2203,7 +2210,7 @@ impl Database {
         status: &str,
         resolved_by: &str,
     ) -> Result<Option<AiProposal>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = now_iso();
         let changed = conn.execute(
             "UPDATE ai_proposals SET status = ?1, resolved_by = ?2, resolved_at = ?3
@@ -2230,7 +2237,7 @@ impl Database {
         summary: &str,
         duration_ms: i64,
     ) -> Result<McpAuditEntry, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = now_iso();
         conn.execute(
             "INSERT INTO mcp_audit_log (project_id, actor_name, method, tool_or_uri, status, summary, duration_ms, created_at)
@@ -2252,7 +2259,7 @@ impl Database {
     }
 
     pub fn list_mcp_audit(&self, project_id: &str, limit: i64) -> Result<Vec<McpAuditEntry>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, actor_name, method, tool_or_uri, status, summary, duration_ms, created_at
              FROM mcp_audit_log WHERE project_id = ?1 ORDER BY id DESC LIMIT ?2",

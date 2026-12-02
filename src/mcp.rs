@@ -32,7 +32,7 @@ use crate::{
     },
     db::{Member, now_iso},
     export::{analyze_manuscript_readiness, build_arxiv_package, readiness_summary_json},
-    files::{detect_file_type, normalize_project_path},
+    files::{MAX_SINGLE_FILE_BYTES, detect_file_type, normalize_project_path},
     latex_pdf::compile_latex_builtin,
 };
 
@@ -333,6 +333,11 @@ pub async fn create_proposal(
 ) -> Result<impl IntoResponse, ApiError> {
     let member = require_project_editor(&state.db, &headers, &project_id)?;
     let norm = normalize_project_path(&req.file_path)?;
+    if req.proposed_content.len() > MAX_SINGLE_FILE_BYTES {
+        return Err(ApiError::bad_request(
+            "Proposed content exceeds 10 MiB maximum file size",
+        ));
+    }
     let project = state
         .db
         .get_project(&project_id)?
@@ -1150,7 +1155,14 @@ pub async fn mcp_endpoint(
                     .complete(task_id, tool_res, format!("Proposal {}", final_status))
                     .await;
             }
-            let updated = state.tasks.get(&project_id, task_id).await.unwrap();
+            let Some(updated) = state.tasks.get(&project_id, task_id).await else {
+                return Ok(rpc_err_response(
+                    req.id,
+                    &negotiated_ver,
+                    -32004,
+                    format!("Task '{}' not found", task_id),
+                ));
+            };
             log_and_broadcast_audit(
                 &state,
                 &project_id,
@@ -1524,8 +1536,16 @@ pub async fn mcp_endpoint(
         )),
         "resources/read" => {
             let uri = req.params["uri"].as_str().unwrap_or("");
-            let content = read_mcp_resource(&state, &project_id, uri)?;
-            let trace_note = tp_ref.map(|t| format!(" (trace {})", &t[..t.len().min(16)])).unwrap_or_default();
+            let content = match read_mcp_resource(&state, &project_id, uri) {
+                Ok(c) => c,
+                Err(e) => {
+                    let code = if e.status == StatusCode::NOT_FOUND { -32002 } else { -32602 };
+                    return Ok(rpc_err_response(req.id, &negotiated_ver, code, e.message));
+                }
+            };
+            let trace_note = tp_ref
+                .map(|t| format!(" (trace {})", t.chars().take(16).collect::<String>()))
+                .unwrap_or_default();
             log_and_broadcast_audit(
                 &state,
                 &project_id,
@@ -1616,7 +1636,12 @@ pub async fn mcp_endpoint(
         "prompts/get" => {
             let name = req.params["name"].as_str().unwrap_or("");
             let args = &req.params["arguments"];
-            let prompt_resp = build_mcp_prompt(&state, &project_id, name, args)?;
+            let prompt_resp = match build_mcp_prompt(&state, &project_id, name, args) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok(rpc_err_response(req.id, &negotiated_ver, -32602, e.message));
+                }
+            };
             log_and_broadcast_audit(
                 &state,
                 &project_id,
@@ -1801,7 +1826,25 @@ pub async fn mcp_endpoint(
                         tp_ref,
                     ));
                 };
-                let norm = normalize_project_path(raw_path)?;
+                let norm = match normalize_project_path(raw_path) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Ok(rpc_ok_response(
+                            req.id,
+                            &negotiated_ver,
+                            tool_text_result(e.message, true),
+                            tp_ref,
+                        ));
+                    }
+                };
+                if proposed.len() > MAX_SINGLE_FILE_BYTES {
+                    return Ok(rpc_ok_response(
+                        req.id,
+                        &negotiated_ver,
+                        tool_text_result("Proposed content exceeds 10 MiB limit".to_string(), true),
+                        tp_ref,
+                    ));
+                }
                 let title = args["title"].as_str().unwrap_or("AI Proposed Edit");
                 let rationale = args["rationale"].as_str().unwrap_or("");
                 let prop = state.db.create_ai_proposal(
@@ -1893,7 +1936,9 @@ pub async fn mcp_endpoint(
             } else {
                 "ok"
             };
-            let trace_note = tp_ref.map(|t| format!(" [trace:{}]", &t[..t.len().min(16)])).unwrap_or_default();
+            let trace_note = tp_ref
+                .map(|t| format!(" [trace:{}]", t.chars().take(16).collect::<String>()))
+                .unwrap_or_default();
             log_and_broadcast_audit(
                 &state,
                 &project_id,
@@ -2623,10 +2668,24 @@ async fn execute_mcp_tool(
                     let total_lines = full.lines().count();
                     let start = args["start_line"].as_u64().map(|n| n.max(1) as usize);
                     let end = args["end_line"].as_u64().map(|n| n.max(1) as usize);
+                    if let (Some(s_req), Some(e_req)) = (start, end)
+                        && s_req > e_req
+                    {
+                        return Ok((
+                            tool_text_result(
+                                format!(
+                                    "Invalid line range: start_line ({}) cannot exceed end_line ({})",
+                                    s_req, e_req
+                                ),
+                                true,
+                            ),
+                            "Invalid line range".to_string(),
+                        ));
+                    }
                     let out = if start.is_some() || end.is_some() {
                         let lines: Vec<&str> = full.lines().collect();
                         let s = start.unwrap_or(1).saturating_sub(1).min(lines.len());
-                        let e = end.unwrap_or(lines.len()).min(lines.len());
+                        let e = end.unwrap_or(lines.len()).min(lines.len()).max(s);
                         lines[s..e]
                             .iter()
                             .enumerate()
@@ -2667,10 +2726,25 @@ async fn execute_mcp_tool(
             let Some(new_text) = args["new_text"].as_str() else {
                 return Ok((tool_text_result("Missing 'new_text'".to_string(), true), "Missing new_text".to_string()));
             };
-            let norm = normalize_project_path(raw_path)?;
+            let norm = match normalize_project_path(raw_path) {
+                Ok(p) => p,
+                Err(e) => return Ok((tool_text_result(e.message, true), "Invalid path".to_string())),
+            };
+            if old_text.is_empty() {
+                return Ok((
+                    tool_text_result("Patch failed: 'old_text' cannot be empty".to_string(), true),
+                    format!("Empty old_text on {}", norm),
+                ));
+            }
             let Some(existing) = state.db.get_file_by_path(project_id, &norm)? else {
                 return Ok((tool_text_result(format!("File '{}' not found", norm), true), "File not found".to_string()));
             };
+            if existing.meta.is_binary {
+                return Ok((
+                    tool_text_result(format!("Cannot patch binary file '{}'", norm), true),
+                    format!("Binary {}", norm),
+                ));
+            }
             let cur = String::from_utf8_lossy(&existing.content).to_string();
             let count = cur.matches(old_text).count();
             if count == 0 {
@@ -2680,6 +2754,12 @@ async fn execute_mcp_tool(
                 ));
             }
             let updated = cur.replacen(old_text, new_text, 1);
+            if updated.len() > MAX_SINGLE_FILE_BYTES {
+                return Ok((
+                    tool_text_result("Patched file exceeds 10 MiB limit".to_string(), true),
+                    format!("Oversized patch on {}", norm),
+                ));
+            }
             let summary = args["summary"].as_str().unwrap_or("Before MCP patch_file");
             let _ = state.db.create_snapshot(project_id, summary, &actor.name);
             let (_, mime) = detect_file_type(&norm, updated.as_bytes());
@@ -2734,7 +2814,16 @@ async fn execute_mcp_tool(
             let Some(content) = args["content"].as_str() else {
                 return Ok((tool_text_result("Missing 'content'".to_string(), true), "Missing content".to_string()));
             };
-            let norm = normalize_project_path(raw_path)?;
+            let norm = match normalize_project_path(raw_path) {
+                Ok(p) => p,
+                Err(e) => return Ok((tool_text_result(e.message, true), "Invalid path".to_string())),
+            };
+            if content.len() > MAX_SINGLE_FILE_BYTES {
+                return Ok((
+                    tool_text_result("File content exceeds 10 MiB limit".to_string(), true),
+                    format!("Oversized write on {}", norm),
+                ));
+            }
             let summary = args["summary"].as_str().unwrap_or("Before MCP write_file");
             let _ = state.db.create_snapshot(project_id, summary, &actor.name);
             let (_, mime) = detect_file_type(&norm, content.as_bytes());
@@ -2778,7 +2867,16 @@ async fn execute_mcp_tool(
             let Some(proposed) = args["proposed_content"].as_str() else {
                 return Ok((tool_text_result("Missing 'proposed_content'".to_string(), true), "Missing content".to_string()));
             };
-            let norm = normalize_project_path(raw_path)?;
+            let norm = match normalize_project_path(raw_path) {
+                Ok(p) => p,
+                Err(e) => return Ok((tool_text_result(e.message, true), "Invalid path".to_string())),
+            };
+            if proposed.len() > MAX_SINGLE_FILE_BYTES {
+                return Ok((
+                    tool_text_result("Proposed content exceeds 10 MiB limit".to_string(), true),
+                    format!("Oversized proposal on {}", norm),
+                ));
+            }
             let project = state
                 .db
                 .get_project(project_id)?
@@ -2848,7 +2946,10 @@ async fn execute_mcp_tool(
                     .db
                     .create_build(project_id, project.revision, "builtin", Some(&actor.name))?;
             let t0 = Instant::now();
-            let out = compile_latex_builtin(&map, &project.main_file);
+            let main_owned = project.main_file.clone();
+            let out = tokio::task::spawn_blocking(move || compile_latex_builtin(&map, &main_owned))
+                .await
+                .map_err(|e| ApiError::internal(format!("Build worker panic: {e}")))?;
             let ms = t0.elapsed().as_millis() as i64;
             let finished = state.db.finish_build_with_synctex(
                 &build_row.id,
@@ -2952,22 +3053,41 @@ async fn execute_mcp_tool(
 
             let res = if let Some(cap) = RE_ARXIV_ID.captures(q) {
                 let id = cap[1].to_string();
-                let resp = client
+                match client
                     .get(format!("https://export.arxiv.org/api/query?id_list={}", id))
                     .send()
                     .await
-                    .map_err(|e| ApiError::bad_request(format!("arXiv error: {e}")))?;
-                let xml = resp.text().await.unwrap_or_default();
-                parse_arxiv_atom(&id, &xml)
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        let xml = resp.text().await.unwrap_or_default();
+                        parse_arxiv_atom(&id, &xml)
+                    }
+                    Ok(resp) => Err(ApiError::bad_request(format!(
+                        "arXiv API returned HTTP {}",
+                        resp.status()
+                    ))),
+                    Err(e) => Err(ApiError::bad_request(format!("Could not reach arXiv API: {e}"))),
+                }
             } else if let Some(cap) = RE_DOI_ID.captures(q) {
                 let doi = cap[1].trim_end_matches(&['.', ',', ';'][..]).to_string();
-                let resp = client
+                match client
                     .get(format!("https://api.crossref.org/works/{}", doi))
                     .send()
                     .await
-                    .map_err(|e| ApiError::bad_request(format!("Crossref error: {e}")))?;
-                let data: Value = resp.json().await.unwrap_or(Value::Null);
-                parse_crossref_json(&doi, &data)
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        let data: Value = resp.json().await.unwrap_or(Value::Null);
+                        parse_crossref_json(&doi, &data)
+                    }
+                    Ok(resp) => Err(ApiError::not_found(format!(
+                        "DOI '{}' not found (HTTP {})",
+                        doi,
+                        resp.status()
+                    ))),
+                    Err(e) => Err(ApiError::bad_request(format!(
+                        "Could not reach Crossref DOI API: {e}"
+                    ))),
+                }
             } else {
                 // Fallback to OpenAlex natural-language lookup
                 match query_openalex(q, 1).await {
@@ -3006,11 +3126,17 @@ async fn execute_mcp_tool(
             }
         }
         "add_review_comment" => {
-            let file_path = args["file_path"].as_str().unwrap_or("main.tex");
+            let file_path = args["file_path"].as_str().unwrap_or("main.tex").trim();
+            if file_path.is_empty() {
+                return Ok((tool_text_result("Comment file_path cannot be empty".to_string(), true), "Empty file_path".to_string()));
+            }
             let line = args["line_number"].as_i64().unwrap_or(1).max(1);
             let body = args["body"].as_str().unwrap_or("").trim();
             if body.is_empty() {
                 return Ok((tool_text_result("Comment body cannot be empty".to_string(), true), "Empty comment".to_string()));
+            }
+            if body.chars().count() > 4000 {
+                return Ok((tool_text_result("Comment body is too long (max 4000 chars)".to_string(), true), "Comment too long".to_string()));
             }
             let pseudo_member = actor.member.clone().unwrap_or(Member {
                 id: "mcp-agent".to_string(),
@@ -3046,6 +3172,9 @@ async fn execute_mcp_tool(
             let body = args["body"].as_str().unwrap_or("").trim();
             if body.is_empty() {
                 return Ok((tool_text_result("Chat body cannot be empty".to_string(), true), "Empty chat".to_string()));
+            }
+            if body.chars().count() > 2000 {
+                return Ok((tool_text_result("Chat message is too long (max 2000 chars)".to_string(), true), "Chat too long".to_string()));
             }
             let pseudo_member = actor.member.clone().unwrap_or(Member {
                 id: "mcp-agent".to_string(),

@@ -551,25 +551,53 @@ pub async fn stream_ai_assist(
             }
         } else {
             let mut buf = String::new();
-            while let Ok(Some(chunk)) = upstream.chunk().await {
-                buf.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(pos) = buf.find('\n') {
-                    let line = buf[..pos].trim().to_string();
-                    buf.drain(..=pos);
-                    if let Some(data_raw) = line.strip_prefix("data:") {
-                        let data = data_raw.trim();
-                        if data == "[DONE]" {
-                            break;
-                        }
-                        if let Ok(v) = serde_json::from_str::<Value>(data)
-                            && let Some(delta) = v["choices"][0]["delta"]["content"].as_str()
-                            && !delta.is_empty()
-                        {
-                            accumulated.push_str(delta);
-                            let _ = tx.send(json!({ "delta": delta }).to_string());
+            let mut stream_err: Option<String> = None;
+            'stream: loop {
+                match upstream.chunk().await {
+                    Ok(Some(chunk)) => {
+                        buf.push_str(&String::from_utf8_lossy(&chunk));
+                        while let Some(pos) = buf.find('\n') {
+                            let line = buf[..pos].trim().to_string();
+                            buf.drain(..=pos);
+                            if let Some(data_raw) = line.strip_prefix("data:") {
+                                let data = data_raw.trim();
+                                if data == "[DONE]" {
+                                    break 'stream;
+                                }
+                                if let Ok(v) = serde_json::from_str::<Value>(data)
+                                    && let Some(delta) = v["choices"][0]["delta"]["content"].as_str()
+                                    && !delta.is_empty()
+                                {
+                                    accumulated.push_str(delta);
+                                    let _ = tx.send(json!({ "delta": delta }).to_string());
+                                }
+                            }
                         }
                     }
+                    Ok(None) => {
+                        let trailing = buf.trim();
+                        if let Some(data_raw) = trailing.strip_prefix("data:") {
+                            let data = data_raw.trim();
+                            if data != "[DONE]"
+                                && let Ok(v) = serde_json::from_str::<Value>(data)
+                                && let Some(delta) = v["choices"][0]["delta"]["content"].as_str()
+                                && !delta.is_empty()
+                            {
+                                accumulated.push_str(delta);
+                                let _ = tx.send(json!({ "delta": delta }).to_string());
+                            }
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        stream_err = Some(format!("AI stream interrupted: {err}"));
+                        break;
+                    }
                 }
+            }
+            if let Some(err_msg) = stream_err {
+                let _ = tx.send(json!({ "error": err_msg }).to_string());
+                return;
             }
         }
 

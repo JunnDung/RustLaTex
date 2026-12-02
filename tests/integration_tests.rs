@@ -2893,3 +2893,289 @@ async fn test_mcp_2026_07_28_tasks_extension_mrtr_and_new_tools() {
     assert_eq!(arxiv_tool["result"]["structuredContent"]["format"], "tar.gz");
     assert!(arxiv_tool["result"]["structuredContent"]["archive_bytes"].as_u64().unwrap() > 100);
 }
+
+#[tokio::test]
+async fn test_stability_hardening_unicode_tables_mcp_edge_cases_and_guards() {
+    use rustlatex::build::BuildCoordinator;
+    use rustlatex::latex_pdf::compile_latex_builtin;
+
+    // 1. Unicode multi-byte table cells must never panic during PDF truncation
+    let vn_table_tex = r#"\documentclass{article}
+\begin{document}
+\section{Báo cáo Tiếng Việt}
+\begin{table}
+\caption{Bảng kết quả thử nghiệm tiếng Việt có dấu rất dài}
+\begin{tabular}{lll}
+\toprule
+Phương pháp nghiên cứu & Độ chính xác trung bình trên tập kiểm thử & Ghi chú bổ sung chi tiết \\
+\midrule
+Mô hình đề xuất cải tiến với cơ chế chú ý đa tầng & 98.76\% (vượt trội hoàn toàn so với đối chứng) & Ổn định tuyệt đối \\
+\bottomrule
+\end{tabular}
+\end{table}
+\end{document}
+"#;
+    let mut files_map = HashMap::new();
+    files_map.insert("main.tex".to_string(), vn_table_tex.as_bytes().to_vec());
+    let pdf_out = compile_latex_builtin(&files_map, "main.tex");
+    assert!(pdf_out.succeeded, "Unicode table PDF build failed: {}", pdf_out.log);
+    assert!(
+        pdf_out.pdf.as_deref().unwrap_or_default().starts_with(b"%PDF-1.4"),
+        "expected valid PDF-1.4 output"
+    );
+
+    // 2. BuildCoordinator RAII guard must always release lock on drop
+    let coord = BuildCoordinator::new();
+    {
+        let guard = coord.try_acquire("proj-1", "b1").expect("first acquire");
+        guard.set_build_id("build-real-1");
+        assert!(coord.is_active("proj-1"));
+        assert!(coord.try_acquire("proj-1", "b2").is_err());
+        // guard drops here without explicit release()
+    }
+    assert!(!coord.is_active("proj-1"));
+    let guard2 = coord.try_acquire("proj-1", "b2").expect("re-acquire after drop");
+    guard2.release();
+    assert!(!coord.is_active("proj-1"));
+
+    // 3. Server-level hardening checks (REST + MCP edge cases)
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({ "title": "Hardening Suite", "owner_name": "Alice", "template": "blank" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+    // .git path segment rejected, .gitignore allowed
+    let git_reject = owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": ".git/hooks/post-commit", "content": "echo pwn" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(git_reject.status(), StatusCode::BAD_REQUEST);
+
+    let gitignore_ok = owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": ".gitignore", "content": "*.aux\n" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gitignore_ok.status(), StatusCode::CREATED);
+
+    // Empty title rejected on project PATCH
+    let bad_title = owner
+        .patch(srv.url(&format!("/api/projects/{}", project_id)))
+        .json(&json!({ "title": "   " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_title.status(), StatusCode::BAD_REQUEST);
+
+    // Empty file_path rejected on comment POST
+    let bad_comment = owner
+        .post(srv.url(&format!("/api/projects/{}/comments", project_id)))
+        .json(&json!({ "file_path": "  ", "line_number": 1, "body": "Check this" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_comment.status(), StatusCode::BAD_REQUEST);
+
+    // Unicode chat length counts chars, not bytes (1500 'á' = 3000 bytes, <= 2000 chars)
+    let ok_unicode_chat = owner
+        .post(srv.url(&format!("/api/projects/{}/chat", project_id)))
+        .json(&json!({ "body": "á".repeat(1500) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_unicode_chat.status(), StatusCode::CREATED);
+
+    let too_long_chat = owner
+        .post(srv.url(&format!("/api/projects/{}/chat", project_id)))
+        .json(&json!({ "body": "a".repeat(2001) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_long_chat.status(), StatusCode::BAD_REQUEST);
+
+    // Upload a binary file for MCP binary patch protection test
+    let bin_form = multipart::Form::new().part(
+        "file",
+        multipart::Part::bytes(vec![0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF])
+            .file_name("diagram.png")
+            .mime_str("image/png")
+            .unwrap(),
+    );
+    let bin_up = owner
+        .post(srv.url(&format!("/api/projects/{}/files/upload", project_id)))
+        .multipart(bin_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bin_up.status(), StatusCode::CREATED);
+
+    // MCP edge cases: inverted read_file range, UTF-8 traceparent, empty old_text, binary patch, unknown URI/prompt
+    let tok_resp: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/mcp/tokens", project_id)))
+        .json(&json!({ "label": "EdgeTester", "scope": "write" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret = tok_resp["secret"].as_str().unwrap().to_string();
+    let mcp_url = srv.url(&format!("/api/projects/{}/mcp", project_id));
+    let http = Client::new();
+    let utf8_trace = "đồng-bộ-tiếng-việt-traceparent-🚀-9999";
+
+    // Inverted start_line > end_line must return clean tool error (no panic)
+    let inv_read: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "inv-read",
+            "method": "tools/call",
+            "params": {
+                "name": "read_file",
+                "arguments": { "path": "main.tex", "start_line": 10, "end_line": 2 },
+                "_meta": { "traceparent": utf8_trace }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inv_read["result"]["isError"], true);
+
+    // start_line past EOF returns clean empty content (no panic)
+    let eof_read: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "eof-read",
+            "method": "tools/call",
+            "params": {
+                "name": "read_file",
+                "arguments": { "path": "main.tex", "start_line": 9999 }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(eof_read["result"]["isError"], false);
+
+    // Empty old_text in patch_file rejected cleanly
+    let empty_patch: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "empty-patch",
+            "method": "tools/call",
+            "params": {
+                "name": "patch_file",
+                "arguments": { "path": "main.tex", "old_text": "", "new_text": "oops" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_patch["result"]["isError"], true);
+
+    // Binary patch_file rejected cleanly
+    let bin_patch: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "bin-patch",
+            "method": "tools/call",
+            "params": {
+                "name": "patch_file",
+                "arguments": { "path": "diagram.png", "old_text": "PNG", "new_text": "JPG" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bin_patch["result"]["isError"], true);
+
+    // Unknown resource URI returns JSON-RPC error -32002 (not raw HTTP 404)
+    let unknown_res = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "bad-uri",
+            "method": "resources/read",
+            "params": {
+                "uri": "rustlatex://project/files/does_not_exist.tex",
+                "_meta": { "traceparent": utf8_trace }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_res.status(), StatusCode::OK);
+    let unknown_res_json: Value = unknown_res.json().await.unwrap();
+    assert_eq!(unknown_res_json["error"]["code"], -32002);
+
+    // Unknown prompt returns JSON-RPC error -32602
+    let unknown_prompt = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "bad-prompt",
+            "method": "prompts/get",
+            "params": { "name": "nonexistent_prompt" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_prompt.status(), StatusCode::OK);
+    let unknown_prompt_json: Value = unknown_prompt.json().await.unwrap();
+    assert_eq!(unknown_prompt_json["error"]["code"], -32602);
+
+    // Valid resource read with multi-byte UTF-8 traceparent succeeds
+    let ok_res: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "ok-uri",
+            "method": "resources/read",
+            "params": {
+                "uri": "rustlatex://project/summary",
+                "_meta": { "traceparent": utf8_trace }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ok_res.get("error").is_none());
+    assert!(ok_res["result"]["contents"][0]["text"].is_string());
+}

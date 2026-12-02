@@ -8,24 +8,24 @@ repository = "https://github.com/JunnDung/RustLaTex"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws", "multipart"] }
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 futures-util = "0.3"
 hex = "0.4"
 mime_guess = "2"
-rand = "0.9"
+rand = "0.10"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "multipart", "rustls-tls"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
-similar = "2"
+sha2 = "0.11"
+similar = "3"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "process", "time", "sync", "fs", "signal"] }
-tower-http = { version = "0.6", features = ["limit", "trace"] }
+tower-http = { version = "0.7", features = ["limit", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
@@ -33,4 +33,4 @@ yrs = { version = "0.28", features = ["sync"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
-tokio-tungstenite = "0.26"
+tokio-tungstenite = "0.29"
