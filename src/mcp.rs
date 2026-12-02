@@ -34,6 +34,7 @@ use crate::{
     export::{analyze_manuscript_readiness, build_arxiv_package, readiness_summary_json},
     files::{MAX_SINGLE_FILE_BYTES, detect_file_type, normalize_project_path},
     latex_pdf::compile_latex_builtin,
+    shared_http_client,
 };
 
 static RE_OUTLINE_SEC: LazyLock<Regex> = LazyLock::new(|| {
@@ -3045,16 +3046,13 @@ async fn execute_mcp_tool(
                     "Denied (read-only)".to_string(),
                 ));
             }
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(8))
-                .user_agent(format!("RustLaTex/{}", env!("CARGO_PKG_VERSION")))
-                .build()
-                .map_err(|e| ApiError::internal(format!("HTTP error: {e}")))?;
+            let client = shared_http_client()?;
 
             let res = if let Some(cap) = RE_ARXIV_ID.captures(q) {
                 let id = cap[1].to_string();
                 match client
                     .get(format!("https://export.arxiv.org/api/query?id_list={}", id))
+                    .timeout(Duration::from_secs(8))
                     .send()
                     .await
                 {
@@ -3072,6 +3070,7 @@ async fn execute_mcp_tool(
                 let doi = cap[1].trim_end_matches(&['.', ',', ';'][..]).to_string();
                 match client
                     .get(format!("https://api.crossref.org/works/{}", doi))
+                    .timeout(Duration::from_secs(8))
                     .send()
                     .await
                 {

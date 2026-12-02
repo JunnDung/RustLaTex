@@ -16,6 +16,7 @@ use std::{
 use crate::{
     AppState,
     auth::{ApiError, require_project_editor, require_project_member},
+    shared_http_client,
 };
 
 static RE_ARXIV: LazyLock<Regex> =
@@ -362,14 +363,7 @@ pub async fn query_openalex(query: &str, limit: usize) -> Result<Vec<CitationLoo
         return Err(ApiError::bad_request("Provide a search query (title, keywords, or author)"));
     }
     let per_page = limit.clamp(1, 15);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(format!(
-            "RustLaTex/{} (https://github.com/JunnDung/RustLaTex; mailto:team@rustlatex.local)",
-            env!("CARGO_PKG_VERSION")
-        ))
-        .build()
-        .map_err(|e| ApiError::internal(format!("HTTP client error: {e}")))?;
+    let client = shared_http_client()?;
 
     let url = format!(
         "https://api.openalex.org/works?search={}&per-page={}&sort=relevance_score:desc",
@@ -378,6 +372,7 @@ pub async fn query_openalex(query: &str, limit: usize) -> Result<Vec<CitationLoo
     );
     let resp = client
         .get(&url)
+        .timeout(Duration::from_secs(10))
         .send()
         .await
         .map_err(|e| ApiError::bad_request(format!("Could not reach OpenAlex API: {e}")))?;
@@ -457,17 +452,14 @@ pub async fn lookup_citation(
         return Err(ApiError::bad_request("Enter a DOI (10.xxxx/...) or arXiv ID (e.g. 1706.03762)"));
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .user_agent(format!("RustLaTex/{} (https://github.com/JunnDung/RustLaTex)", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| ApiError::internal(format!("HTTP client error: {e}")))?;
+    let client = shared_http_client()?;
 
     let result = if let Some(cap) = RE_ARXIV.captures(q) {
         let arxiv_id = cap[1].to_string();
         let url = format!("https://export.arxiv.org/api/query?id_list={}", arxiv_id);
         let resp = client
             .get(&url)
+            .timeout(Duration::from_secs(8))
             .send()
             .await
             .map_err(|e| ApiError::bad_request(format!("Could not reach arXiv API: {e}")))?;
@@ -487,6 +479,7 @@ pub async fn lookup_citation(
         let url = format!("https://api.crossref.org/works/{}", doi);
         let resp = client
             .get(&url)
+            .timeout(Duration::from_secs(8))
             .send()
             .await
             .map_err(|e| ApiError::bad_request(format!("Could not reach Crossref DOI API: {e}")))?;

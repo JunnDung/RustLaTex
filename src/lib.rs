@@ -22,9 +22,36 @@ use axum::{
     extract::DefaultBodyLimit,
     routing::{delete, get, patch, post},
 };
+use std::{sync::LazyLock, time::Duration};
 use tower_http::trace::TraceLayer;
 
-use crate::{build::BuildCoordinator, db::Database, mcp::McpTaskStore, sync::SyncHub};
+use crate::{
+    auth::ApiError,
+    build::BuildCoordinator,
+    db::Database,
+    mcp::McpTaskStore,
+    sync::SyncHub,
+};
+
+static SHARED_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(8)
+        .user_agent(format!(
+            "RustLaTex/{} (https://github.com/JunnDung/RustLaTex; mailto:team@rustlatex.local)",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))
+});
+
+/// Returns a lazily-initialized, connection-pooled HTTP client shared across AI, BibTeX, and MCP handlers.
+/// Callers set per-request timeouts via `.timeout(...)` (or omit it for long-lived SSE streams).
+pub fn shared_http_client() -> Result<&'static reqwest::Client, ApiError> {
+    SHARED_HTTP_CLIENT
+        .as_ref()
+        .map_err(|msg| ApiError::internal(msg.clone()))
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -258,4 +285,16 @@ pub fn build_router(state: AppState) -> Router {
         .fallback(web::serve_static_or_spa)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shared_http_client;
+
+    #[test]
+    fn test_shared_http_client_reuses_singleton() {
+        let c1 = shared_http_client().expect("shared client init");
+        let c2 = shared_http_client().expect("shared client reuse");
+        assert!(std::ptr::eq(c1, c2));
+    }
 }
