@@ -3559,3 +3559,761 @@ Table~\ref{tab:engines} confirms multi-file cross-reference and SyncTeX fidelity
         good_rev.to_string().as_str()
     );
 }
+
+fn value_matches_json_type(val: &Value, expected: &str) -> bool {
+    match expected {
+        "object" => val.is_object(),
+        "array" => val.is_array(),
+        "string" => val.is_string(),
+        "boolean" => val.is_boolean(),
+        "integer" => val.as_i64().is_some() || val.as_u64().is_some(),
+        "number" => val.is_number(),
+        "null" => val.is_null(),
+        _ => true,
+    }
+}
+
+fn assert_matches_output_schema(ctx: &str, schema: &Value, value: &Value) {
+    if let Some(ty) = schema.get("type") {
+        let type_ok = match ty {
+            Value::String(s) => value_matches_json_type(value, s),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|s| value_matches_json_type(value, s)),
+            _ => true,
+        };
+        assert!(
+            type_ok,
+            "{}: value {:?} does not match schema type {:?}",
+            ctx, value, ty
+        );
+    }
+    if let Some(obj) = value.as_object() {
+        if let Some(req) = schema.get("required").and_then(|v| v.as_array()) {
+            for r in req.iter().filter_map(|v| v.as_str()) {
+                assert!(
+                    obj.contains_key(r),
+                    "{}: missing required key '{}' in {:?}",
+                    ctx,
+                    r,
+                    obj.keys().collect::<Vec<_>>()
+                );
+            }
+        }
+        if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
+            for (k, prop_schema) in props {
+                if let Some(prop_val) = obj.get(k) {
+                    assert_matches_output_schema(&format!("{}.{}", ctx, k), prop_schema, prop_val);
+                }
+            }
+        }
+    }
+    if let (Some(arr), Some(item_schema)) = (value.as_array(), schema.get("items")) {
+        for (idx, item) in arr.iter().enumerate() {
+            assert_matches_output_schema(&format!("{}[{}]", ctx, idx), item_schema, item);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_mcp_all_tools_output_schema_contract_and_error_handling() {
+    use rustlatex::bibtex::parse_arxiv_atom;
+
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({
+            "title": "MCP Schema Contract Paper",
+            "owner_name": "Alice",
+            "template": "neurips"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+    let mcp_url = srv.url(&format!("/api/projects/{}/mcp", project_id));
+
+    let write_tok: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/mcp/tokens", project_id)))
+        .json(&json!({ "label": "Contract Bot", "scope": "write" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let write_secret = write_tok["secret"].as_str().unwrap().to_string();
+
+    let read_tok: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/mcp/tokens", project_id)))
+        .json(&json!({ "label": "Read Bot", "scope": "read" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let read_secret = read_tok["secret"].as_str().unwrap().to_string();
+
+    let http = Client::new();
+
+    // GET on Streamable HTTP endpoint returns spec-compliant 405 with Allow: POST + MCP-Protocol-Version
+    let get_resp = http
+        .get(&mcp_url)
+        .bearer_auth(&write_secret)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        get_resp.headers().get("allow").and_then(|v| v.to_str().ok()),
+        Some("POST")
+    );
+    assert_eq!(
+        get_resp
+            .headers()
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("2026-07-28")
+    );
+
+    // Generic notifications/* returns 202 Accepted
+    let generic_notif = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/roots/list_changed" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(generic_notif.status(), StatusCode::ACCEPTED);
+
+    // initialize advertises 18 tools and tasks extension
+    let init: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "init-contract",
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        init["result"]["serverInfo"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("18 annotated tools")
+    );
+    assert!(
+        init["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"].is_object()
+    );
+
+    // Fetch tools/list and verify all 18 tool definitions
+    let tools_list: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({ "jsonrpc": "2.0", "id": "tl", "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tools_arr = tools_list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools_arr.len(), 18);
+
+    let mut schemas: HashMap<String, Value> = HashMap::new();
+    for t in tools_arr {
+        let name = t["name"].as_str().unwrap().to_string();
+        assert!(t["title"].is_string(), "missing title on {}", name);
+        assert!(t["description"].is_string(), "missing description on {}", name);
+        assert!(t["inputSchema"].is_object(), "missing inputSchema on {}", name);
+        assert!(t["outputSchema"].is_object(), "missing outputSchema on {}", name);
+        for hint in ["title", "readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+            assert!(t["annotations"].get(hint).is_some(), "missing annotation {} on {}", hint, name);
+        }
+        schemas.insert(name, t["outputSchema"].clone());
+    }
+    let compile_def = tools_arr.iter().find(|t| t["name"] == "compile_pdf").unwrap();
+    assert!(
+        compile_def["inputSchema"]["properties"].get("engine").is_some(),
+        "compile_pdf inputSchema must expose engine parameter"
+    );
+
+    // Helper for calling a tool and validating its structuredContent against its outputSchema
+    let call_checked = |name: &'static str, args: Value| {
+        let http = http.clone();
+        let mcp_url = mcp_url.clone();
+        let write_secret = write_secret.clone();
+        let schema = schemas.get(name).cloned().unwrap();
+        async move {
+            let resp = http
+                .post(&mcp_url)
+                .bearer_auth(&write_secret)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("call-{}", name),
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "non-200 on {}", name);
+            let body: Value = resp.json().await.unwrap();
+            assert!(body.get("error").is_none(), "JSON-RPC error on {}: {:?}", name, body);
+            assert_eq!(body["result"]["isError"], false, "tool error on {}: {:?}", name, body);
+            let sc = &body["result"]["structuredContent"];
+            assert!(sc.is_object(), "missing structuredContent on {}", name);
+            assert_matches_output_schema(name, &schema, sc);
+            body["result"].clone()
+        }
+    };
+
+    call_checked("list_files", json!({})).await;
+    call_checked("read_file", json!({ "path": "main.tex", "start_line": 1, "end_line": 8 })).await;
+    call_checked(
+        "write_file",
+        json!({
+            "path": "sections/contract.tex",
+            "content": "\\section{Contract}\\label{sec:contract}\nChecking \\ref{sec:missing} and \\cite{missing_ref}.\n",
+            "summary": "Add contract test file"
+        }),
+    )
+    .await;
+    call_checked(
+        "patch_file",
+        json!({
+            "path": "sections/contract.tex",
+            "old_text": "Checking",
+            "new_text": "Verified",
+            "summary": "Patch contract file"
+        }),
+    )
+    .await;
+    call_checked("search_project", json!({ "query": "Verified" })).await;
+    let outline = call_checked("get_outline_and_labels", json!({})).await;
+    assert!(
+        outline["structuredContent"]["defined_labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "sec:contract")
+    );
+    assert!(
+        outline["structuredContent"]["broken_refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "sec:missing")
+    );
+    assert!(
+        outline["structuredContent"]["undefined_citations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "missing_ref")
+    );
+
+    let snap = call_checked("create_snapshot", json!({ "label": "Contract Checkpoint" })).await;
+    let snap_id = snap["structuredContent"]["id"].as_str().unwrap().to_string();
+
+    let prop = call_checked(
+        "propose_edit",
+        json!({
+            "path": "sections/contract.tex",
+            "title": "Contract Proposal",
+            "rationale": "Schema verification",
+            "proposed_content": "\\section{Contract}\nUpdated.\n"
+        }),
+    )
+    .await;
+    assert_eq!(prop["structuredContent"]["status"], "pending");
+    call_checked("list_proposals", json!({})).await;
+
+    call_checked("compile_pdf", json!({ "engine": "builtin" })).await;
+    call_checked("get_diagnostics", json!({})).await;
+    call_checked("audit_manuscript_readiness", json!({ "venue": "neurips" })).await;
+    call_checked(
+        "export_arxiv_package",
+        json!({ "flatten": true, "strip_comments": true, "format": "tar.gz" }),
+    )
+    .await;
+    call_checked(
+        "add_review_comment",
+        json!({ "file_path": "main.tex", "line_number": 2, "body": "Looks solid." }),
+    )
+    .await;
+    call_checked("post_team_chat", json!({ "body": "Contract suite passed." })).await;
+    call_checked("restore_snapshot", json!({ "snapshot_id": snap_id })).await;
+
+    // Offline schema validation for network-backed citation tools + read-only/empty-query guards
+    let sample_cite = parse_arxiv_atom(
+        "1706.03762",
+        "<feed><entry><title>Attention Is All You Need</title><author><name>Ashish Vaswani</name></author><published>2017-06-12T00:00:00Z</published></entry></feed>",
+    )
+    .unwrap();
+    assert_matches_output_schema(
+        "fetch_citation",
+        schemas.get("fetch_citation").unwrap(),
+        &serde_json::to_value(&sample_cite).unwrap(),
+    );
+    assert_matches_output_schema(
+        "search_literature",
+        schemas.get("search_literature").unwrap(),
+        &json!({ "query": "attention", "source": "openalex", "count": 1, "results": [sample_cite] }),
+    );
+    let ro_cite: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&read_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "ro-cite",
+            "method": "tools/call",
+            "params": { "name": "fetch_citation", "arguments": { "query": "1706.03762", "append_to_bib": true } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ro_cite["result"]["isError"], true);
+
+    // Invalid engine on compile_pdf & invalid format on export_arxiv_package return clean JSON-RPC tool errors
+    let bad_eng_resp = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "bad-eng",
+            "method": "tools/call",
+            "params": { "name": "compile_pdf", "arguments": { "engine": "does_not_exist" } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_eng_resp.status(), StatusCode::OK);
+    let bad_eng: Value = bad_eng_resp.json().await.unwrap();
+    assert_eq!(bad_eng["jsonrpc"], "2.0");
+    assert_eq!(bad_eng["result"]["isError"], true);
+
+    // Verify export_arxiv_package across all supported formats (`zip`, `tex`) matches outputSchema
+    let zip_pkg = call_checked(
+        "export_arxiv_package",
+        json!({ "flatten": true, "strip_comments": true, "format": "zip" }),
+    )
+    .await;
+    assert_eq!(zip_pkg["structuredContent"]["format"], "zip");
+    let tex_pkg = call_checked(
+        "export_arxiv_package",
+        json!({ "flatten": true, "strip_comments": true, "format": "tex" }),
+    )
+    .await;
+    assert_eq!(tex_pkg["structuredContent"]["format"], "tex");
+
+    // MRTR tasks/update structuredContent matches propose_edit outputSchema (including path) + tasks/cancel returns summary
+    let mrtr_c: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "mrtr-c",
+            "method": "tools/call",
+            "params": {
+                "name": "propose_edit",
+                "arguments": {
+                    "path": "sections/mrtr_contract.tex",
+                    "title": "MRTR Schema Check",
+                    "proposed_content": "\\section{MRTR}\nOK.\n",
+                    "await_approval": true
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tid = mrtr_c["result"]["task"]["taskId"].as_str().unwrap().to_string();
+    let mrtr_g: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({ "jsonrpc": "2.0", "id": "mrtr-g", "method": "tasks/get", "params": { "taskId": tid } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let req_key = mrtr_g["result"]["inputRequests"].as_object().unwrap().keys().next().unwrap().clone();
+    let mrtr_u: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "mrtr-u",
+            "method": "tasks/update",
+            "params": {
+                "taskId": tid,
+                "inputResponses": { req_key: { "action": "accept", "content": { "decision": "accept" } } }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mrtr_u["result"]["status"], "completed");
+    assert_matches_output_schema(
+        "tasks/update(propose_edit)",
+        schemas.get("propose_edit").unwrap(),
+        &mrtr_u["result"]["result"]["structuredContent"],
+    );
+    assert_eq!(
+        mrtr_u["result"]["result"]["structuredContent"]["path"],
+        "sections/mrtr_contract.tex"
+    );
+
+    // Human UI REST approval syncs an input_required task to completed on tasks/get
+    let mrtr_ui: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "mrtr-ui",
+            "method": "tools/call",
+            "params": {
+                "name": "propose_edit",
+                "arguments": {
+                    "path": "sections/mrtr_ui.tex",
+                    "title": "Human UI Accept Sync",
+                    "proposed_content": "\\section{UI}\nAccepted by human.\n",
+                    "await_approval": true
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ui_tid = mrtr_ui["result"]["task"]["taskId"].as_str().unwrap().to_string();
+    let ui_pid = mrtr_ui["result"]["proposal_id"].as_str().unwrap().to_string();
+    let ui_acc = owner
+        .post(srv.url(&format!("/api/projects/{}/proposals/{}/accept", project_id, ui_pid)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ui_acc.status(), StatusCode::OK);
+    let synced_task: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({ "jsonrpc": "2.0", "id": "mrtr-ui-get", "method": "tasks/get", "params": { "taskId": ui_tid } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(synced_task["result"]["status"], "completed");
+    assert_matches_output_schema(
+        "tasks/get(human_accept)",
+        schemas.get("propose_edit").unwrap(),
+        &synced_task["result"]["result"]["structuredContent"],
+    );
+
+    // tasks/cancel returns cancelled task summary
+    let cancel_c: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "cancel-c",
+            "method": "tools/call",
+            "params": {
+                "name": "propose_edit",
+                "arguments": {
+                    "path": "sections/cancel_contract.tex",
+                    "title": "Cancel Check",
+                    "proposed_content": "cancel",
+                    "await_approval": true
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cancel_tid = cancel_c["result"]["task"]["taskId"].as_str().unwrap().to_string();
+    let cancel_resp: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({ "jsonrpc": "2.0", "id": "cancel-go", "method": "tasks/cancel", "params": { "taskId": cancel_tid } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp["result"]["taskId"], cancel_tid);
+    assert_eq!(cancel_resp["result"]["status"], "cancelled");
+
+    // SSE subscription receives notification when a subscribed file is deleted
+    let file_to_del: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "sections/temp_del.tex", "content": "% temp\n" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_file_id = file_to_del["file"]["id"].as_str().unwrap().to_string();
+
+    let mut sub_resp = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .header("Accept", "text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "sub-del-1",
+            "method": "subscriptions/listen",
+            "params": {
+                "resourcesListChanged": true,
+                "resourceSubscriptions": ["rustlatex://project/files/sections/temp_del.tex"]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_resp.status(), StatusCode::OK);
+    let _ack = tokio::time::timeout(Duration::from_secs(5), sub_resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let del_resp = owner
+        .delete(srv.url(&format!("/api/projects/{}/files/{}", project_id, del_file_id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    let del_chunk = tokio::time::timeout(Duration::from_secs(5), sub_resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let del_text = String::from_utf8_lossy(&del_chunk);
+    let del_data = del_text
+        .lines()
+        .find_map(|l| l.strip_prefix("data:"))
+        .expect("expected SSE event on delete")
+        .trim();
+    let del_ev: Value = serde_json::from_str(del_data).unwrap();
+    assert_eq!(del_ev["method"], "notifications/resources/updated");
+    assert_eq!(
+        del_ev["params"]["uri"],
+        "rustlatex://project/files/sections/temp_del.tex"
+    );
+}
+
+#[tokio::test]
+async fn test_mcp_stdio_bridge_end_to_end() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::process::Command;
+
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({
+            "title": "Stdio Bridge Paper",
+            "owner_name": "Alice",
+            "template": "article"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+    let mcp_url = srv.url(&format!("/api/projects/{}/mcp", project_id));
+
+    let tok: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/mcp/tokens", project_id)))
+        .json(&json!({ "label": "Stdio Agent", "scope": "write" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret = tok["secret"].as_str().unwrap().to_string();
+
+    let bin = env!("CARGO_BIN_EXE_rustlatex");
+    let mut child = Command::new(bin)
+        .args(["--mcp-stdio", "--url", &mcp_url, "--token", &secret])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("failed to spawn rustlatex --mcp-stdio");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+
+    async fn send_line(stdin: &mut tokio::process::ChildStdin, v: Value) {
+        let s = format!("{}\n", v);
+        stdin.write_all(s.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+    }
+    async fn next_json(
+        lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    ) -> Value {
+        let raw = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .expect("stdio response timeout")
+            .unwrap()
+            .expect("unexpected stdio EOF");
+        serde_json::from_str::<Value>(&raw).expect("invalid JSON from stdio bridge")
+    }
+
+    // 1. Stateless server/discover
+    send_line(&mut stdin, json!({ "jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {} })).await;
+    let disc = next_json(&mut lines).await;
+    assert_eq!(disc["id"], 1);
+    assert_eq!(disc["result"]["supportedVersions"][0], "2026-07-28");
+
+    // 2. Unsupported protocol version forwarded verbatim as -32022
+    send_line(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": "1999-01-01" } }
+        }),
+    )
+    .await;
+    let bad_ver = next_json(&mut lines).await;
+    assert_eq!(bad_ver["id"], 2);
+    assert_eq!(bad_ver["error"]["code"], -32022);
+
+    // 3. Dual-era initialize + notifications/initialized + ping
+    send_line(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        }),
+    )
+    .await;
+    let init = next_json(&mut lines).await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+
+    send_line(&mut stdin, json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await;
+    send_line(&mut stdin, json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" })).await;
+    let ping = next_json(&mut lines).await;
+    assert_eq!(ping["id"], 4);
+    assert_eq!(ping["result"], json!({}));
+
+    // 4. tools/list & tools/call(get_outline_and_labels)
+    send_line(&mut stdin, json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {} })).await;
+    let tl = next_json(&mut lines).await;
+    assert_eq!(tl["result"]["tools"].as_array().unwrap().len(), 18);
+
+    send_line(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "get_outline_and_labels", "arguments": {} }
+        }),
+    )
+    .await;
+    let outline = next_json(&mut lines).await;
+    assert_eq!(outline["result"]["isError"], false);
+    assert!(outline["result"]["structuredContent"]["defined_labels"].is_array());
+    assert!(outline["result"]["structuredContent"]["undefined_citations"].is_array());
+
+    // 5. subscriptions/listen SSE over stdio + live update + notifications/cancelled
+    send_line(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": "stdio-sub-1",
+            "method": "subscriptions/listen",
+            "params": {
+                "resourcesListChanged": true,
+                "resourceSubscriptions": ["rustlatex://project/files/main.tex"]
+            }
+        }),
+    )
+    .await;
+    let ack = next_json(&mut lines).await;
+    assert_eq!(ack["method"], "notifications/subscriptions/acknowledged");
+
+    let http = Client::new();
+    let patch_resp = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "http-patch",
+            "method": "tools/call",
+            "params": {
+                "name": "patch_file",
+                "arguments": {
+                    "path": "main.tex",
+                    "old_text": "\\end{document}",
+                    "new_text": "% STDIO_TEST_EVENT\n\\end{document}"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+
+    let upd = next_json(&mut lines).await;
+    assert_eq!(upd["method"], "notifications/resources/updated");
+    assert_eq!(upd["params"]["uri"], "rustlatex://project/files/main.tex");
+
+    send_line(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": "stdio-sub-1" }
+        }),
+    )
+    .await;
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("stdio bridge exit timeout")
+        .unwrap();
+    assert!(status.success(), "stdio bridge exited with {:?}", status);
+}

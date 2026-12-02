@@ -199,7 +199,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/projects/{project_id}/search",
             get(mcp::search_project_files),
         )
-        .route("/api/projects/{project_id}/mcp", post(mcp::mcp_endpoint))
+        .route(
+            "/api/projects/{project_id}/mcp",
+            post(mcp::mcp_endpoint).get(mcp::mcp_method_not_allowed),
+        )
         .route(
             "/api/projects/{project_id}/mcp/tokens",
             get(mcp::list_mcp_tokens).post(mcp::create_mcp_token),

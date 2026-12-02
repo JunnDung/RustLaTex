@@ -61,49 +61,90 @@ Open **⚡ MCP & Git** in the top toolbar (or the **🤖 AI & MCP** sidebar) to 
   - Every tool declares JSON Schema Draft `2020-12` **`outputSchema`** and **`annotations`** (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), returning both human-readable `content` (plus `resource_link`) and typed **`structuredContent`**.
   - **Read & Navigate**: `list_files`, `read_file` (with line pagination), `search_project`, `get_outline_and_labels`, `get_diagnostics`.
   - **Safe Editing & Human-in-the-Loop Diffs**: `propose_edit` (with optional `await_approval` MRTR task), `list_proposals`, `patch_file`, `write_file`.
-  - **Build, Literature & Publication**: `compile_pdf` (with optional `async_task`), `search_literature` (free OpenAlex 250M+ paper search), `fetch_citation` (verified DOI / arXiv / OpenAlex fallback), `audit_manuscript_readiness` (venue & arXiv pre-flight score), `export_arxiv_package` (flattened, comment-stripped `.tar.gz`/`.zip`).
+  - **Build, Literature & Publication**: `compile_pdf` (with optional `engine` override and `async_task`), `search_literature` (free OpenAlex 250M+ paper search), `fetch_citation` (verified DOI / arXiv / OpenAlex fallback), `audit_manuscript_readiness` (venue & arXiv pre-flight score), `export_arxiv_package` (flattened, comment-stripped `.tar.gz`/`.zip`).
   - **Collaboration & History**: `add_review_comment`, `post_team_chat`, `create_snapshot`, `restore_snapshot`.
-- **6+ MCP Resources, URI Template & Argument Autocomplete (`completion/complete`)**:
-  - `rustlatex://project/summary`, `rustlatex://project/diagnostics`, `rustlatex://project/bibliography`, `rustlatex://project/comments`, `rustlatex://project/readiness`, and `rustlatex://project/files/{path}`.
+- **5 Built-in Resources + Project File Template & Argument Autocomplete (`completion/complete`)**:
+  - `rustlatex://project/summary`, `rustlatex://project/diagnostics`, `rustlatex://project/bibliography`, `rustlatex://project/comments`, `rustlatex://project/readiness`, plus `rustlatex://project/files/{path}` (enumerating every non-binary file in the project).
 - **7 Academic MCP Prompts**:
   - `fix_latex_errors`, `peer_review_manuscript`, `polish_academic_writing`, `verify_citations_and_refs`, `summarize_abstract`, `translate_academic_paper`, `prepare_arxiv_submission`.
 
-### Connecting Your AI Client (1-Click Config in MCP Studio)
+### Running the MCP Server & Connecting a Client
 
-1. **Claude Code (Streamable HTTP)**:
+1. **Start the RustLaTex server** (embeds the Streamable HTTP MCP server on the same port):
    ```sh
-   claude mcp add --transport http rustlatex "http://127.0.0.1:3000/api/projects/<PROJECT_ID>/mcp" \
-     --header "Authorization: Bearer rlt_mcp_<YOUR_AGENT_KEY>"
+   RUSTLATEX_ADDR=127.0.0.1:3000 RUSTLATEX_DB_PATH=data/rustlatex.db cargo run --release --locked
+   # Or run the compiled binary directly:
+   ./target/release/rustlatex
    ```
 
-2. **Cursor / VS Code / Windsurf (Streamable HTTP)**:
-   ```json
-   {
-     "mcpServers": {
-       "rustlatex": {
-         "url": "http://127.0.0.1:3000/api/projects/<PROJECT_ID>/mcp",
-         "headers": { "Authorization": "Bearer rlt_mcp_<YOUR_AGENT_KEY>" }
-       }
-     }
-   }
-   ```
+2. **Create a project and mint a scoped MCP token (`rlt_mcp_*`)**:
+   - **Via UI**: Open `http://127.0.0.1:3000`, create/open a project, click **⚡ MCP & Git**, pick scope (`write` for direct edits + proposals + compile, or `read` for read-only + safe diff proposals), and click **Create MCP Key** (copies ready-to-use client configs).
+   - **Via REST API** (for headless/automated setups):
+     ```sh
+     # 1) Create a project (returns project.id and member_token)
+     curl -sS -X POST http://127.0.0.1:3000/api/projects \
+       -H "Content-Type: application/json" \
+       -d '{"title":"My Paper","owner_name":"Alice","template":"neurips"}'
 
-3. **Claude Desktop & Local Stdio Clients (Built-in `--mcp-stdio` Bridge)**:
-   ```json
-   {
-     "mcpServers": {
-       "rustlatex": {
-         "command": "rustlatex",
-         "args": [
-           "--mcp-stdio",
-           "--url", "http://127.0.0.1:3000/api/projects/<PROJECT_ID>/mcp",
-           "--token", "rlt_mcp_<YOUR_AGENT_KEY>"
-         ]
+     # 2) Mint a scoped MCP agent token (returns secret: "rlt_mcp_...")
+     curl -sS -X POST http://127.0.0.1:3000/api/projects/<PROJECT_ID>/mcp/tokens \
+       -H "Authorization: Bearer <MEMBER_TOKEN>" \
+       -H "Content-Type: application/json" \
+       -d '{"label":"Claude Code","scope":"write","expires_in_seconds":604800}'
+     ```
+
+3. **Streamable HTTP Endpoint & Headers**:
+   - **Endpoint**: `POST http://127.0.0.1:3000/api/projects/<PROJECT_ID>/mcp` (`GET` returns HTTP `405 Method Not Allowed` with `Allow: POST` per the Streamable HTTP spec).
+   - **Headers**:
+
+     | Header | Required | Purpose |
+     |---|---|---|
+     | `Authorization` | Yes | `Bearer rlt_mcp_<YOUR_AGENT_KEY>` (or a project member token) |
+     | `Content-Type` | Yes | `application/json` (JSON-RPC 2.0 request payload) |
+     | `Accept` | Recommended | `application/json, text/event-stream` (`text/event-stream` for `subscriptions/listen` SSE) |
+     | `MCP-Protocol-Version` | Optional | Defaults to `2026-07-28`; supports `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` (unknown versions return HTTP `400` / JSON-RPC `-32022`) |
+     | `Mcp-Method` / `Mcp-Name` | Optional | Stateless routing headers (sent automatically by `--mcp-stdio`) |
+     | `traceparent` | Optional | W3C OpenTelemetry trace context (echoed in response `_meta.traceparent` and audit logs) |
+
+4. **Connect Your AI Client (1-Click Config in MCP Studio)**:
+   - **Claude Code (Streamable HTTP)**:
+     ```sh
+     claude mcp add --transport http rustlatex "http://127.0.0.1:3000/api/projects/<PROJECT_ID>/mcp" \
+       --header "Authorization: Bearer rlt_mcp_<YOUR_AGENT_KEY>"
+     ```
+   - **Cursor / VS Code / Windsurf (Streamable HTTP)**:
+     ```json
+     {
+       "mcpServers": {
+         "rustlatex": {
+           "url": "http://127.0.0.1:3000/api/projects/<PROJECT_ID>/mcp",
+           "headers": { "Authorization": "Bearer rlt_mcp_<YOUR_AGENT_KEY>" }
+         }
        }
      }
-   }
-   ```
-   *(Or pass `RUSTLATEX_MCP_URL` and `RUSTLATEX_MCP_TOKEN` via environment variables.)*
+     ```
+   - **Claude Desktop & Local Stdio Clients (Built-in `--mcp-stdio` Bridge)**:
+     ```json
+     {
+       "mcpServers": {
+         "rustlatex": {
+           "command": "rustlatex",
+           "args": [
+             "--mcp-stdio",
+             "--url", "http://127.0.0.1:3000/api/projects/<PROJECT_ID>/mcp",
+             "--token", "rlt_mcp_<YOUR_AGENT_KEY>"
+           ]
+         }
+       }
+     }
+     ```
+     Or launch the bridge directly with environment variables:
+     ```sh
+     RUSTLATEX_MCP_URL="http://127.0.0.1:3000/api/projects/<PROJECT_ID>/mcp" \
+     RUSTLATEX_MCP_TOKEN="rlt_mcp_<YOUR_AGENT_KEY>" \
+     rustlatex --mcp-stdio
+     ```
+   - **MCP Inspector (`@modelcontextprotocol/inspector`)**: Select **Streamable HTTP**, set URL to `http://127.0.0.1:3000/api/projects/<PROJECT_ID>/mcp`, and add header `Authorization: Bearer rlt_mcp_<YOUR_AGENT_KEY>` (or select **STDIO** with command `rustlatex` and args `--mcp-stdio --url ... --token ...`).
 
 ### Privacy-First Streaming AI Copilot & Image-to-LaTeX Vision OCR
 

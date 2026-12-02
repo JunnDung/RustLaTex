@@ -2106,10 +2106,18 @@ impl Database {
             {
                 return Ok(None);
             }
-            let _ = conn.execute(
-                "UPDATE mcp_tokens SET last_used_at = ?1 WHERE id = ?2",
-                params![now_iso(), tok.id],
-            );
+            let should_touch = match tok.last_used_at.as_deref() {
+                None => true,
+                Some(ts) => DateTime::parse_from_rfc3339(ts)
+                    .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds() >= 60)
+                    .unwrap_or(true),
+            };
+            if should_touch {
+                let _ = conn.execute(
+                    "UPDATE mcp_tokens SET last_used_at = ?1 WHERE id = ?2",
+                    params![now_iso(), tok.id],
+                );
+            }
             return Ok(Some(tok));
         }
         Ok(None)

@@ -215,7 +215,17 @@ async fn run_mcp_stdio_bridge(args: &[String]) -> io::Result<()> {
                 if status == reqwest::StatusCode::ACCEPTED || text.trim().is_empty() {
                     continue;
                 }
+                let is_notification = json_body.get("id").is_none();
                 if !status.is_success() {
+                    if is_notification {
+                        eprintln!(
+                            "[rustlatex-mcp-stdio] Notification '{}' failed with HTTP {}: {}",
+                            method,
+                            status.as_u16(),
+                            text.trim()
+                        );
+                        continue;
+                    }
                     // Forward valid JSON-RPC protocol errors (e.g., -32022 UnsupportedProtocolVersionError) verbatim!
                     let is_jsonrpc_err = serde_json::from_str::<serde_json::Value>(text.trim())
                         .ok()
@@ -238,12 +248,18 @@ async fn run_mcp_stdio_bridge(args: &[String]) -> io::Result<()> {
                         }
                         out.flush()?;
                     }
-                } else if let Ok(mut out) = stdout.lock() {
+                } else if !is_notification
+                    && let Ok(mut out) = stdout.lock()
+                {
                     writeln!(out, "{}", text.trim())?;
                     out.flush()?;
                 }
             }
             Err(err) => {
+                if json_body.get("id").is_none() {
+                    eprintln!("[rustlatex-mcp-stdio] Notification '{}' error: {err}", method);
+                    continue;
+                }
                 let id = json_body.get("id").cloned().unwrap_or(serde_json::Value::Null);
                 let err_rpc = serde_json::json!({
                     "jsonrpc": "2.0",

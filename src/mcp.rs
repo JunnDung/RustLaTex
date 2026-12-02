@@ -908,8 +908,26 @@ async fn log_and_broadcast_audit(
 }
 
 /// Full-Spec Streamable HTTP MCP 2026-07-28 (Stateless Core + Dual-Era 2025 Backward Compatibility)
-/// Supports `server/discover`, `subscriptions/listen` (SSE), `completion/complete`, 15 Annotated Tools
-/// with `outputSchema` & `structuredContent`, 5+ Resources, and 6 Academic Prompts.
+/// Supports `server/discover`, `subscriptions/listen` (SSE), `completion/complete`, 18 Annotated Tools
+/// with `outputSchema` & `structuredContent`, 5+ Resources, and 7 Academic Prompts.
+pub async fn mcp_method_not_allowed() -> Response {
+    let mut resp = (
+        StatusCode::METHOD_NOT_ALLOWED,
+        Json(json!({
+            "error": "method_not_allowed",
+            "message": "Use HTTP POST with JSON-RPC 2.0 on /api/projects/{project_id}/mcp (including subscriptions/listen for SSE)."
+        })),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert("Allow", HeaderValue::from_static("POST"));
+    resp.headers_mut().insert(
+        "MCP-Protocol-Version",
+        HeaderValue::from_static(LATEST_MCP_VERSION),
+    );
+    resp
+}
+
 pub async fn mcp_endpoint(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -944,8 +962,8 @@ pub async fn mcp_endpoint(
     let tp_ref = traceparent.as_deref();
 
     match req.method.as_str() {
-        // Legacy Streamable HTTP notification acknowledgement (2025-xx clients)
-        "notifications/initialized" | "notifications/cancelled" => {
+        // JSON-RPC / Streamable HTTP notifications (2025-xx and 2026-07-28 clients)
+        m if m.starts_with("notifications/") => {
             let mut resp = StatusCode::ACCEPTED.into_response();
             resp.headers_mut()
                 .insert("MCP-Protocol-Version", protocol_header_value(&negotiated_ver));
@@ -1086,69 +1104,122 @@ pub async fn mcp_endpoint(
                 }
             }
             if let Some(ref pid) = task.linked_proposal_id {
-                if decision == "accept" {
-                    if !actor.can_write {
-                        return Ok(rpc_err_response(
-                            req.id,
-                            &negotiated_ver,
-                            -32003,
-                            "Read-only token cannot accept a proposal via tasks/update",
-                        ));
-                    }
-                    if let Some(prop) = state.db.get_ai_proposal(&project_id, pid)?
-                        && prop.status == "pending"
-                    {
-                        let _ = state.db.create_snapshot(
-                            &project_id,
-                            &format!("Before accepting AI edit (MCP task): {}", prop.title),
-                            &actor.name,
-                        );
-                        let (_, mime) =
-                            detect_file_type(&prop.file_path, prop.proposed_content.as_bytes());
-                        let (file, rev) = state.db.upsert_file(
-                            &project_id,
-                            &prop.file_path,
-                            prop.proposed_content.into_bytes(),
-                            false,
-                            &mime,
-                            actor.member.as_ref().map(|m| m.id.as_str()),
-                        )?;
-                        state.sync.invalidate_file(&project_id, &file.id).await;
-                        let _ = state.db.resolve_ai_proposal(
-                            &project_id,
-                            pid,
-                            "accepted",
-                            &actor.name,
-                        )?;
-                        state
-                            .sync
-                            .broadcast_project_event(
+                let existing_prop = state.db.get_ai_proposal(&project_id, pid)?;
+                let file_path = existing_prop
+                    .as_ref()
+                    .map(|p| p.file_path.clone())
+                    .unwrap_or_default();
+                let (final_status, resolved_by, msg) = match existing_prop {
+                    Some(prop) if prop.status != "pending" => (
+                        prop.status.clone(),
+                        prop.resolved_by.unwrap_or_else(|| actor.name.clone()),
+                        format!("Proposal already {} by human reviewer.", prop.status),
+                    ),
+                    Some(prop) => {
+                        if decision == "accept" {
+                            if !actor.can_write {
+                                return Ok(rpc_err_response(
+                                    req.id,
+                                    &negotiated_ver,
+                                    -32003,
+                                    "Read-only token cannot accept a proposal via tasks/update",
+                                ));
+                            }
+                            let _ = state.db.create_snapshot(
                                 &project_id,
-                                json!({
-                                    "type": "file_changed",
-                                    "action": "upsert",
-                                    "file": file,
-                                    "revision": rev,
-                                }),
+                                &format!("Before accepting AI edit (MCP task): {}", prop.title),
+                                &actor.name,
+                            );
+                            let (_, mime) =
+                                detect_file_type(&prop.file_path, prop.proposed_content.as_bytes());
+                            let (file, rev) = state.db.upsert_file(
+                                &project_id,
+                                &prop.file_path,
+                                prop.proposed_content.into_bytes(),
+                                false,
+                                &mime,
+                                actor.member.as_ref().map(|m| m.id.as_str()),
+                            )?;
+                            state.sync.invalidate_file(&project_id, &file.id).await;
+                            let resolved_prop = state.db.resolve_ai_proposal(
+                                &project_id,
+                                pid,
+                                "accepted",
+                                &actor.name,
+                            )?;
+                            state
+                                .sync
+                                .broadcast_project_event(
+                                    &project_id,
+                                    json!({
+                                        "type": "file_changed",
+                                        "action": "upsert",
+                                        "file": file,
+                                        "revision": rev,
+                                    }),
+                                )
+                                .await;
+                            if let Some(updated_prop) = resolved_prop {
+                                state
+                                    .sync
+                                    .broadcast_project_event(
+                                        &project_id,
+                                        json!({
+                                            "type": "proposal_updated",
+                                            "proposal": updated_prop,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                            (
+                                "accepted".to_string(),
+                                actor.name.clone(),
+                                "Proposal accepted via MCP tasks/update (MRTR).".to_string(),
                             )
-                            .await;
+                        } else {
+                            if let Some(updated_prop) = state.db.resolve_ai_proposal(
+                                &project_id,
+                                pid,
+                                "rejected",
+                                &actor.name,
+                            )? {
+                                state
+                                    .sync
+                                    .broadcast_project_event(
+                                        &project_id,
+                                        json!({
+                                            "type": "proposal_updated",
+                                            "proposal": updated_prop,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                            (
+                                "rejected".to_string(),
+                                actor.name.clone(),
+                                "Proposal rejected via MCP tasks/update (MRTR).".to_string(),
+                            )
+                        }
                     }
-                } else {
-                    let _ = state
-                        .db
-                        .resolve_ai_proposal(&project_id, pid, "rejected", &actor.name)?;
-                }
-                let final_status = if decision == "accept" { "accepted" } else { "rejected" };
+                    None => (
+                        if decision == "accept" { "accepted" } else { "rejected" }.to_string(),
+                        actor.name.clone(),
+                        "Proposal resolved via MCP tasks/update (MRTR).".to_string(),
+                    ),
+                };
                 let structured = json!({
                     "proposal_id": pid,
                     "status": final_status,
-                    "resolved_by": actor.name,
-                    "message": format!("Proposal {} via MCP tasks/update (MRTR).", final_status),
+                    "path": file_path,
+                    "resolved_by": resolved_by,
+                    "message": msg,
                 });
+                let file_uri = (!file_path.is_empty())
+                    .then(|| format!("rustlatex://project/files/{}", file_path));
                 let tool_res = tool_structured_result(
                     serde_json::to_string_pretty(&structured).unwrap_or_default(),
                     structured,
-                    None,
+                    file_uri.as_deref().map(|u| (u, file_path.as_str())),
                     false,
                 );
                 state
@@ -1187,14 +1258,14 @@ pub async fn mcp_endpoint(
             if task_id.is_empty() {
                 return Ok(rpc_err_response(req.id, &negotiated_ver, -32602, "Missing 'taskId'"));
             }
-            if state.tasks.cancel(&project_id, task_id).await.is_none() {
+            let Some(cancelled) = state.tasks.cancel(&project_id, task_id).await else {
                 return Ok(rpc_err_response(
                     req.id,
                     &negotiated_ver,
                     -32004,
                     format!("Task '{}' not found", task_id),
                 ));
-            }
+            };
             log_and_broadcast_audit(
                 &state,
                 &project_id,
@@ -1206,7 +1277,12 @@ pub async fn mcp_endpoint(
                 started,
             )
             .await;
-            Ok(rpc_ok_response(req.id, &negotiated_ver, json!({}), tp_ref))
+            Ok(rpc_ok_response(
+                req.id,
+                &negotiated_ver,
+                cancelled.to_wire_summary(),
+                tp_ref,
+            ))
         }
 
         // ---------------- Legacy 2025-xx Handshake (Dual-Era Backward Compatibility) ----------------
@@ -1230,12 +1306,19 @@ pub async fn mcp_endpoint(
                         "resources": { "subscribe": true, "listChanged": true },
                         "prompts": { "listChanged": false },
                         "completions": {},
+                        "extensions": {
+                            "io.modelcontextprotocol/tasks": {
+                                "version": "2026-07-28",
+                                "methods": ["tasks/get", "tasks/update", "tasks/cancel"],
+                                "mrtrInputRequired": true,
+                            }
+                        }
                     },
                     "serverInfo": {
                         "name": "rustlatex-mcp",
                         "version": env!("CARGO_PKG_VERSION"),
                         "title": "RustLaTex Collaborative LaTeX MCP Server",
-                        "description": "RustLaTex AI-native collaborative LaTeX MCP server (MCP 2026-07-28 stateless + 2025-11-25 compat) with 15 annotated tools, structured outputs, live subscriptions, resources, academic prompts, and human-in-the-loop diff proposals."
+                        "description": "RustLaTex AI-native collaborative LaTeX MCP server (MCP 2026-07-28 stateless + 2025-11-25 compat) with 18 annotated tools, official io.modelcontextprotocol/tasks MRTR, structured outputs, live SSE subscriptions, resources, academic prompts, and human-in-the-loop diff proposals."
                     },
                     "instructions": format!(
                         "Prefer `propose_edit` when making substantive prose or translation changes to '{}' so human co-authors can review visual diffs. Use `patch_file` for surgical syntax fixes and always verify with `compile_pdf`.",
@@ -1314,14 +1397,24 @@ pub async fn mcp_endpoint(
                                 let mut out_notif: Option<Value> = None;
                                 match ev_type {
                                     "file_changed" => {
-                                        let path = evt["file"]["path"].as_str().unwrap_or("");
+                                        let path = evt["file"]["path"]
+                                            .as_str()
+                                            .or_else(|| evt["path"].as_str())
+                                            .unwrap_or("");
+                                        let old_path = evt["old_path"].as_str().unwrap_or("");
                                         let file_uri = format!("rustlatex://project/files/{}", path);
-                                        if sub_set.contains(&file_uri) || sub_set.contains("rustlatex://project/summary") {
-                                            let uri = if sub_set.contains(&file_uri) {
-                                                file_uri
-                                            } else {
-                                                "rustlatex://project/summary".to_string()
-                                            };
+                                        let old_uri = (!old_path.is_empty())
+                                            .then(|| format!("rustlatex://project/files/{}", old_path));
+                                        let matched_uri = if !path.is_empty() && sub_set.contains(&file_uri) {
+                                            Some(file_uri)
+                                        } else if let Some(ou) = old_uri.filter(|u| sub_set.contains(u)) {
+                                            Some(ou)
+                                        } else if sub_set.contains("rustlatex://project/summary") {
+                                            Some("rustlatex://project/summary".to_string())
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(uri) = matched_uri {
                                             out_notif = Some(json!({
                                                 "jsonrpc": "2.0",
                                                 "method": "notifications/resources/updated",
@@ -1573,65 +1666,7 @@ pub async fn mcp_endpoint(
         "prompts/list" => Ok(rpc_ok_response(
             req.id,
             &negotiated_ver,
-            json!({
-                "prompts": [
-                    {
-                        "name": "fix_latex_errors",
-                        "title": "Fix LaTeX Errors",
-                        "description": "Analyze latest LaTeX compilation errors and fix them surgically with patch_file + compile_pdf verification.",
-                        "arguments": []
-                    },
-                    {
-                        "name": "peer_review_manuscript",
-                        "title": "Academic Peer Review",
-                        "description": "Perform a rigorous academic peer review and post constructive line-anchored comments via add_review_comment.",
-                        "arguments": [
-                            { "name": "venue", "description": "Target venue (e.g., NeurIPS, IEEE, Thesis)", "required": false }
-                        ]
-                    },
-                    {
-                        "name": "polish_academic_writing",
-                        "title": "Polish Academic Prose",
-                        "description": "Improve clarity, conciseness, and academic tone while preserving all math and citations via a reviewable propose_edit diff.",
-                        "arguments": [
-                            { "name": "file_path", "description": "Target .tex file path (defaults to main_file)", "required": false }
-                        ]
-                    },
-                    {
-                        "name": "verify_citations_and_refs",
-                        "title": "Verify Citations & Cross-Refs",
-                        "description": "Audit every \\cite and \\ref across all files, fix broken labels, and fetch authentic BibTeX via fetch_citation (never hallucinate citations).",
-                        "arguments": []
-                    },
-                    {
-                        "name": "summarize_abstract",
-                        "title": "Draft / Tighten Abstract",
-                        "description": "Draft or tighten an academic abstract based on the manuscript outline and content.",
-                        "arguments": [
-                            { "name": "max_words", "description": "Maximum word count (default 180)", "required": false }
-                        ]
-                    },
-                    {
-                        "name": "translate_academic_paper",
-                        "title": "Translate Academic Paper",
-                        "description": "Translate a LaTeX file between languages (e.g. Vietnamese <-> English) preserving every command, equation, label, and citation via propose_edit.",
-                        "arguments": [
-                            { "name": "file_path", "description": "Target .tex file", "required": false },
-                            { "name": "target_language", "description": "Target language (e.g. English, Vietnamese)", "required": true }
-                        ]
-                    },
-                    {
-                        "name": "prepare_arxiv_submission",
-                        "title": "Prepare arXiv / Camera-Ready Submission",
-                        "description": "Audit manuscript readiness, fix broken refs/citations/TODOs, verify compilation, and package a clean flattened arXiv bundle.",
-                        "arguments": [
-                            { "name": "venue", "description": "Target venue (NeurIPS, ICML, ICLR, IEEE, ACM, Thesis)", "required": false }
-                        ]
-                    }
-                ],
-                "ttlMs": 300000,
-                "cacheScope": "public",
-            }),
+            MCP_PROMPTS_LIST_RESULT.clone(),
             tp_ref,
         )),
         "prompts/get" => {
@@ -1660,11 +1695,7 @@ pub async fn mcp_endpoint(
         "tools/list" => Ok(rpc_ok_response(
             req.id,
             &negotiated_ver,
-            json!({
-                "tools": mcp_tool_definitions(),
-                "ttlMs": 300000,
-                "cacheScope": "public",
-            }),
+            MCP_TOOLS_LIST_RESULT.clone(),
             tp_ref,
         )),
         "tools/call" => {
@@ -2138,7 +2169,77 @@ fn build_mcp_prompt(
     }))
 }
 
-fn mcp_tool_definitions() -> Value {
+static MCP_PROMPTS_LIST_RESULT: LazyLock<Value> = LazyLock::new(|| {
+    json!({
+        "prompts": [
+            {
+                "name": "fix_latex_errors",
+                "title": "Fix LaTeX Errors",
+                "description": "Analyze latest LaTeX compilation errors and fix them surgically with patch_file + compile_pdf verification.",
+                "arguments": []
+            },
+            {
+                "name": "peer_review_manuscript",
+                "title": "Academic Peer Review",
+                "description": "Perform a rigorous academic peer review and post constructive line-anchored comments via add_review_comment.",
+                "arguments": [
+                    { "name": "venue", "description": "Target venue (e.g., NeurIPS, IEEE, Thesis)", "required": false }
+                ]
+            },
+            {
+                "name": "polish_academic_writing",
+                "title": "Polish Academic Prose",
+                "description": "Improve clarity, conciseness, and academic tone while preserving all math and citations via a reviewable propose_edit diff.",
+                "arguments": [
+                    { "name": "file_path", "description": "Target .tex file path (defaults to main_file)", "required": false }
+                ]
+            },
+            {
+                "name": "verify_citations_and_refs",
+                "title": "Verify Citations & Cross-Refs",
+                "description": "Audit every \\cite and \\ref across all files, fix broken labels, and fetch authentic BibTeX via fetch_citation (never hallucinate citations).",
+                "arguments": []
+            },
+            {
+                "name": "summarize_abstract",
+                "title": "Draft / Tighten Abstract",
+                "description": "Draft or tighten an academic abstract based on the manuscript outline and content.",
+                "arguments": [
+                    { "name": "max_words", "description": "Maximum word count (default 180)", "required": false }
+                ]
+            },
+            {
+                "name": "translate_academic_paper",
+                "title": "Translate Academic Paper",
+                "description": "Translate a LaTeX file between languages (e.g. Vietnamese <-> English) preserving every command, equation, label, and citation via propose_edit.",
+                "arguments": [
+                    { "name": "file_path", "description": "Target .tex file", "required": false },
+                    { "name": "target_language", "description": "Target language (e.g. English, Vietnamese)", "required": true }
+                ]
+            },
+            {
+                "name": "prepare_arxiv_submission",
+                "title": "Prepare arXiv / Camera-Ready Submission",
+                "description": "Audit manuscript readiness, fix broken refs/citations/TODOs, verify compilation, and package a clean flattened arXiv bundle.",
+                "arguments": [
+                    { "name": "venue", "description": "Target venue (NeurIPS, ICML, ICLR, IEEE, ACM, Thesis)", "required": false }
+                ]
+            }
+        ],
+        "ttlMs": 300000,
+        "cacheScope": "public",
+    })
+});
+
+static MCP_TOOLS_LIST_RESULT: LazyLock<Value> = LazyLock::new(|| {
+    json!({
+        "tools": build_mcp_tool_definitions(),
+        "ttlMs": 300000,
+        "cacheScope": "public",
+    })
+});
+
+fn build_mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "list_files",
@@ -2309,10 +2410,14 @@ fn mcp_tool_definitions() -> Value {
         {
             "name": "compile_pdf",
             "title": "Compile LaTeX to PDF",
-            "description": "Compile the project and return build status, duration, page count, SyncTeX availability, and clickable diagnostics with hints and quick fixes. Supports MCP 2026-07-28 async_task mode.",
+            "description": "Compile the project and return build status, duration, page count, SyncTeX availability, and clickable diagnostics with hints and quick fixes. Supports engine override (auto, tectonic, xelatex, pdflatex, lualatex, builtin) and MCP 2026-07-28 async_task mode.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "engine": {
+                        "type": "string",
+                        "description": "Optional compiler engine override (auto, tectonic, xelatex, pdflatex, lualatex, or builtin). Defaults to the project compiler."
+                    },
                     "async_task": { "type": "boolean", "description": "If true, returns a CreateTaskResult handle immediately for polling via tasks/get." }
                 }
             },
@@ -2322,7 +2427,11 @@ fn mcp_tool_definitions() -> Value {
                     "id": { "type": "string" },
                     "status": { "type": "string" },
                     "engine": { "type": "string" },
+                    "source_revision": { "type": "integer" },
                     "duration_ms": { "type": ["integer", "null"] },
+                    "has_pdf": { "type": "boolean" },
+                    "page_count": { "type": "integer" },
+                    "has_synctex": { "type": "boolean" },
                     "diagnostics": { "type": "array", "items": { "type": "object" } }
                 },
                 "required": ["id", "status", "diagnostics"]
@@ -2389,13 +2498,13 @@ fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "outline": { "type": "array", "items": { "type": "object" } },
-                    "labels": { "type": "array", "items": { "type": "string" } },
+                    "defined_labels": { "type": "array", "items": { "type": "string" } },
                     "broken_refs": { "type": "array", "items": { "type": "string" } },
                     "bib_keys": { "type": "array", "items": { "type": "string" } },
-                    "undefined_cites": { "type": "array", "items": { "type": "string" } },
+                    "undefined_citations": { "type": "array", "items": { "type": "string" } },
                     "total_words": { "type": "integer" }
                 },
-                "required": ["outline", "broken_refs", "undefined_cites", "total_words"]
+                "required": ["outline", "defined_labels", "broken_refs", "bib_keys", "undefined_citations", "total_words"]
             },
             "annotations": {
                 "title": "Analyze Outline & Citations",
@@ -2566,7 +2675,7 @@ fn mcp_tool_definitions() -> Value {
             },
             "annotations": {
                 "title": "Search Academic Literature",
-                "readOnlyHint": true,
+                "readOnlyHint": false,
                 "destructiveHint": false,
                 "idempotentHint": true,
                 "openWorldHint": true
@@ -2947,7 +3056,15 @@ async fn execute_mcp_tool(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| project.compiler.clone());
-            let engine = resolve_engine(&requested_engine)?;
+            let engine = match resolve_engine(&requested_engine) {
+                Ok(e) => e,
+                Err(e) => {
+                    return Ok((
+                        tool_text_result(e.message, true),
+                        format!("Invalid engine '{}'", requested_engine),
+                    ));
+                }
+            };
             let files = state.db.list_files_with_content(project_id)?;
             let map: HashMap<String, Vec<u8>> =
                 files.into_iter().map(|f| (f.meta.path, f.content)).collect();
@@ -3247,7 +3364,11 @@ async fn execute_mcp_tool(
             let Some(sid) = args["snapshot_id"].as_str() else {
                 return Ok((tool_text_result("Missing 'snapshot_id'".to_string(), true), "Missing snapshot_id".to_string()));
             };
-            let Some(rev) = state.db.restore_snapshot(project_id, sid, "mcp-agent")? else {
+            let Some(rev) = state.db.restore_snapshot(
+                project_id,
+                sid,
+                actor.member.as_ref().map(|m| m.id.as_str()).unwrap_or("mcp-agent"),
+            )? else {
                 return Ok((tool_text_result("Snapshot not found".to_string(), true), "Snapshot not found".to_string()));
             };
             state.sync.invalidate_project_docs(project_id).await;
@@ -3342,7 +3463,15 @@ async fn execute_mcp_tool(
             let flatten = args["flatten"].as_bool().unwrap_or(true);
             let strip_comments = args["strip_comments"].as_bool().unwrap_or(true);
             let format = args["format"].as_str().unwrap_or("tar.gz");
-            let pkg = build_arxiv_package(state, project_id, flatten, strip_comments, format)?;
+            let pkg = match build_arxiv_package(state, project_id, flatten, strip_comments, format) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok((
+                        tool_text_result(e.message, true),
+                        format!("Export failed ({})", format),
+                    ));
+                }
+            };
             let included_files: Vec<String> = pkg.files.iter().map(|(p, _)| p.clone()).collect();
             let download_url = format!(
                 "/api/projects/{}/export/arxiv?format={}&flatten={}&strip_comments={}",
