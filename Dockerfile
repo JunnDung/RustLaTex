@@ -15,26 +15,26 @@ COPY src ./src
 COPY examples ./examples
 COPY web/index.html ./web/index.html
 COPY --from=frontend-builder /build/web/dist ./web/dist
-RUN cargo build --release --locked
+RUN cargo build --release --locked \
+    && strip /build/target/release/rustlatex
 
-# Stage 3: Lean runtime image with isolated Tectonic TeX compiler
+# Stage 3: Lean runtime image with static Tectonic TeX compiler
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     git \
-    libfontconfig1 \
-    libfreetype6 \
-    libgraphite2-3 \
-    libharfbuzz0b \
-    libicu72 \
-    libssl3 \
-    zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
-# Install prebuilt Tectonic engine (isolated Rust XeTeX engine)
+# Install prebuilt static musl Tectonic engine (isolated Rust XeTeX engine, amd64/arm64)
 ARG TECTONIC_VERSION=0.17.0
-RUN curl -fsSL "https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%40${TECTONIC_VERSION}/tectonic-${TECTONIC_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+ARG TARGETARCH=amd64
+RUN case "${TARGETARCH}" in \
+        amd64) TECTONIC_TARGET="x86_64-unknown-linux-musl" ;; \
+        arm64) TECTONIC_TARGET="aarch64-unknown-linux-musl" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%40${TECTONIC_VERSION}/tectonic-${TECTONIC_VERSION}-${TECTONIC_TARGET}.tar.gz" \
     | tar -xz -C /usr/local/bin \
     && chmod +x /usr/local/bin/tectonic \
     && tectonic --version
@@ -50,7 +50,8 @@ USER rustlatex
 WORKDIR /data
 ENV RUSTLATEX_ADDR=0.0.0.0:3000 \
     RUSTLATEX_DB_PATH=/data/rustlatex.db \
-    RUSTLATEX_BUILD_TIMEOUT_SECS=45 \
+    RUSTLATEX_BUILD_TIMEOUT_SECS=300 \
+    RUSTLATEX_AI_TIMEOUT_SECS=180 \
     XDG_CACHE_HOME=/var/cache/tectonic
 
 EXPOSE 3000

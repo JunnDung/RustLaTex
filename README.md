@@ -232,11 +232,36 @@ All frontend assets (CodeMirror 6, Yjs, KaTeX 0.19 + fonts) are embedded directl
 
 ### Option 2: Self-Host with Docker + Tectonic (Recommended for Teams)
 
-The included [`Dockerfile`](Dockerfile) (Node 24 LTS + Rust + Tectonic 0.17.0) and [`docker-compose.yml`](docker-compose.yml) bundle RustLaTex with **Tectonic** for full isolated XeTeX PDF compilation:
+The included [`Dockerfile`](Dockerfile) (Node 24 LTS + Rust + static musl **Tectonic 0.17.0** for `amd64`/`arm64`, **310 MB** lean runtime image, unprivileged user, graceful `SIGTERM` shutdown) and [`docker-compose.yml`](docker-compose.yml) bundle RustLaTex with **Tectonic** for full isolated XeTeX PDF compilation + SyncTeX, persistent SQLite storage (`/data`), and a persistent Tectonic bundle cache (`/var/cache/tectonic`):
 
 ```sh
+# Build and start in the background on http://127.0.0.1:3000
 docker compose up --build -d
+
+# Or bind a custom host port if 3000 is already in use:
+RUSTLATEX_PORT=3080 docker compose up --build -d
+
+# Verify health and resolved TeX engine ("resolved_auto_engine": "tectonic")
+curl -fsS http://127.0.0.1:3000/api/health
+curl -fsS http://127.0.0.1:3000/api/capabilities
 ```
+
+#### Verified Docker Operations & Notes
+
+- **First-run Tectonic cache warm-up**: On a fresh `tectonic_cache` volume, the very first TeX compilation downloads the LaTeX format and requested packages into `/var/cache/tectonic` (~44 MB, ~2–4 minutes depending on network speed). `docker-compose.yml` defaults `RUSTLATEX_BUILD_TIMEOUT_SECS=300` so the first build succeeds out of the box; all subsequent warm builds complete in **~1.6–2.5 s** (virtually identical to native Tectonic).
+- **Air-gapped offline builds**: Once the cache volume is warm, restart with `RUSTLATEX_TECTONIC_OFFLINE=1 docker compose up -d` to pass `--only-cached` and block outbound network access during compiles.
+- **Data & cache persistence**: SQLite WAL state (`rustlatex_data` → `/data`) and TeX packages (`tectonic_cache` → `/var/cache/tectonic`) survive both `docker compose restart` and `docker compose down && docker compose up -d`. `rustlatex` handles Unix `SIGTERM` cleanly (`ExitCode=0` in `<1 s`) so SQLite flushes on shutdown.
+- **Connecting containerized Copilot & Vision OCR to host Ollama**: `docker-compose.yml` maps `host.docker.internal:host-gateway`, so set the Copilot/OCR Base URL to `http://host.docker.internal:11434/v1` when Ollama runs on the Docker host.
+- **Automated Docker smoke check & E2E verification**:
+  ```sh
+  # Verify health, Tectonic capabilities, PDF + SyncTeX, graceful SIGTERM (ExitCode=0), and persistence across down+up:
+  node scripts/docker-smoke.mjs --project rustlatex-smoke --port 3080
+
+  # Run the full 9-spec Playwright E2E suite against the running container:
+  RUSTLATEX_E2E_BASE_URL=http://127.0.0.1:3080 \
+  RUSTLATEX_E2E_MOCK_HOST=host.docker.internal \
+  npm --prefix frontend run test:e2e
+  ```
 
 ### External TeX Engine Setup (Windows & Native Hosts)
 
@@ -317,7 +342,7 @@ The Chromium E2E suite automatically builds stale frontend assets (via `npm run 
 - `frontend/e2e/ai-copilot-ocr.spec.ts` — Zero-Key AI Context Bundle, provider presets, `🔍 Models` auto-detection chips, live selection-aware SSE streaming rewrite → Human-in-the-Loop Diff Modal accept, Vision OCR upload → live KaTeX render → Insert at Cursor, and zero API key persistence (`localStorage` / `sessionStorage`).
 - `frontend/e2e/publication-export.spec.ts` — BibTeX sidebar (OpenAlex search cards, `+ Import`, comment-aware missing/unused audit badges, 1-click `.bib` formatter), Readiness & Export modal (venue budgets, document-order section word counts, clickable TODO jump), and real byte verification of all 6 export formats (arXiv `.tar.gz`/`.zip`/flattened `.tex`, GFM `.md`, standalone printable `.html`, and `git clone`-verified `.bundle`).
 
-Optional environment variables: `RUSTLATEX_E2E_PORT` (default `3133`), `RUSTLATEX_E2E_BASE_URL` (attach to an already-running server), `RUSTLATEX_E2E_FORCE_FRONTEND_BUILD=1` (force a fresh Vite build before launch).
+Optional environment variables: `RUSTLATEX_E2E_PORT` (default `3133`), `RUSTLATEX_E2E_BASE_URL` (attach to an already-running native or Docker server), `RUSTLATEX_E2E_MOCK_HOST` (e.g. `host.docker.internal` when running Flow 7 against Docker), `RUSTLATEX_E2E_FORCE_FRONTEND_BUILD=1` (force a fresh Vite build before launch).
 
 ---
 

@@ -3,16 +3,22 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: rustlatex
     restart: unless-stopped
+    stop_grace_period: 10s
     ports:
-      - "3000:3000"
+      - "${RUSTLATEX_PORT:-3000}:3000"
     environment:
       RUSTLATEX_ADDR: "0.0.0.0:3000"
       RUSTLATEX_DB_PATH: "/data/rustlatex.db"
-      RUSTLATEX_BUILD_TIMEOUT_SECS: "45"
+      # 300s allows first-run Tectonic format & package download into /var/cache/tectonic;
+      # subsequent cached builds complete in ~1.6-2.5s.
+      RUSTLATEX_BUILD_TIMEOUT_SECS: "${RUSTLATEX_BUILD_TIMEOUT_SECS:-300}"
       # Set to "1" after warming the local Tectonic bundle cache for 100% air-gapped offline builds:
-      RUSTLATEX_TECTONIC_OFFLINE: "0"
+      RUSTLATEX_TECTONIC_OFFLINE: "${RUSTLATEX_TECTONIC_OFFLINE:-0}"
+      RUSTLATEX_AI_TIMEOUT_SECS: "${RUSTLATEX_AI_TIMEOUT_SECS:-180}"
+    extra_hosts:
+      # Allows Copilot & Vision OCR inside Docker to reach a host Ollama server at http://host.docker.internal:11434/v1
+      - "host.docker.internal:host-gateway"
     volumes:
       - rustlatex_data:/data
       - tectonic_cache:/var/cache/tectonic

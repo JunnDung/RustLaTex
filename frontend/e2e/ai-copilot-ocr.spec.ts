@@ -115,10 +115,13 @@ async function startMockAiProvider(): Promise<MockAiServer> {
     res.end('not found');
   });
 
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const mockHost = process.env.RUSTLATEX_E2E_MOCK_HOST?.trim();
+  const bindHost = mockHost ? '0.0.0.0' : '127.0.0.1';
+  const publicHost = mockHost || '127.0.0.1';
+  await new Promise<void>((resolve) => server.listen(0, bindHost, resolve));
   const addr = server.address() as AddressInfo;
   return {
-    baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+    baseUrl: `http://${publicHost}:${addr.port}/v1`,
     seenAuthHeaders,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };

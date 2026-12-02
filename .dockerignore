@@ -1,5 +1,13 @@
 target/
 frontend/node_modules/
+frontend/e2e/
+frontend/test-results/
+frontend/playwright-report/
+frontend/playwright.config.ts
+web/dist/
+docs/
+tests/
+scripts/
 data/
 *.db
 *.db-wal
