@@ -1,0 +1,1770 @@
+use chrono::Utc;
+use regex::Regex;
+use std::collections::{HashMap, HashSet};
+
+use crate::db::Diagnostic;
+
+pub struct BuiltinCompileOutput {
+    pub succeeded: bool,
+    pub pdf: Option<Vec<u8>>,
+    pub log: String,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone)]
+struct SourceLine {
+    file: String,
+    line_num: usize,
+    text: String,
+}
+
+#[derive(Debug, Clone)]
+struct BibEntry {
+    author: String,
+    title: String,
+    venue: String,
+    year: String,
+}
+
+#[derive(Debug, Clone)]
+enum Block {
+    Title {
+        title: String,
+        author: String,
+        date: String,
+    },
+    Abstract(String),
+    Heading {
+        level: u8, // 1=section, 2=subsection, 3=subsubsection
+        number: String,
+        text: String,
+    },
+    Paragraph(String),
+    ListItem {
+        bullet: String,
+        text: String,
+    },
+    DisplayMath {
+        content: String,
+        number: Option<usize>,
+    },
+    Verbatim(Vec<String>),
+    Quote(String),
+    Table {
+        caption: Option<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Figure {
+        caption: Option<String>,
+        path: String,
+        jpeg_bytes: Option<(Vec<u8>, u32, u32)>,
+    },
+}
+
+/// Compiles a multi-file LaTeX project in pure Rust without external TeX binaries.
+/// Validates structural LaTeX syntax, resolves \input/\include, \label/\ref, \cite/.bib,
+/// and produces a spec-compliant multi-page PDF 1.4 document.
+pub fn compile_latex_builtin(
+    files: &HashMap<String, Vec<u8>>,
+    main_file: &str,
+) -> BuiltinCompileOutput {
+    let mut diagnostics = Vec::new();
+    let mut log_lines = vec![
+        format!("RustLaTex Built-in Fast-PDF Engine v{}", env!("CARGO_PKG_VERSION")),
+        format!("Compiling main file: {}", main_file),
+    ];
+
+    let Some(main_bytes) = files.get(main_file) else {
+        diagnostics.push(Diagnostic {
+            file: main_file.to_string(),
+            line: Some(1),
+            severity: "error".to_string(),
+            message: format!("Main file '{}' not found in project", main_file),
+            context: None,
+        });
+        log_lines.push(format!("! Main file '{}' not found.", main_file));
+        return BuiltinCompileOutput {
+            succeeded: false,
+            pdf: None,
+            log: log_lines.join("\n"),
+            diagnostics,
+        };
+    };
+
+    let main_text = String::from_utf8_lossy(main_bytes).to_string();
+
+    // 1. Expand \input and \include recursively while preserving (file, line) provenance
+    let mut expanded_lines = Vec::new();
+    let mut include_stack = vec![main_file.to_string()];
+    expand_file_lines(
+        main_file,
+        &main_text,
+        files,
+        &mut include_stack,
+        &mut expanded_lines,
+        &mut diagnostics,
+    );
+
+    // 2. Validate structural LaTeX syntax across expanded lines
+    validate_latex_structure(&expanded_lines, files, &mut diagnostics);
+
+    let has_errors = diagnostics.iter().any(|d| d.severity == "error");
+    if has_errors {
+        for d in &diagnostics {
+            log_lines.push(format!(
+                "{}:{}: {}: {}",
+                d.file,
+                d.line.unwrap_or(1),
+                d.severity,
+                d.message
+            ));
+        }
+        log_lines.push("Compilation aborted due to LaTeX errors.".to_string());
+        return BuiltinCompileOutput {
+            succeeded: false,
+            pdf: None,
+            log: log_lines.join("\n"),
+            diagnostics,
+        };
+    }
+
+    // 3. Parse bibliography files (.bib)
+    let bib_entries = parse_all_bib_files(files);
+
+    // 4. Parse document AST & resolve labels/references/citations
+    let blocks = parse_document_blocks(&expanded_lines, files, &bib_entries, &mut diagnostics);
+
+    for d in &diagnostics {
+        log_lines.push(format!(
+            "{}:{}: {}: {}",
+            d.file,
+            d.line.unwrap_or(1),
+            d.severity,
+            d.message
+        ));
+    }
+
+    // 5. Render blocks into a multi-page PDF 1.4 byte stream
+    let (pdf_bytes, page_count) = render_blocks_to_pdf(&blocks);
+    log_lines.push(format!(
+        "Output written: {} pages, {} bytes (Built-in Rust Fast-PDF Engine).",
+        page_count,
+        pdf_bytes.len()
+    ));
+
+    BuiltinCompileOutput {
+        succeeded: true,
+        pdf: Some(pdf_bytes),
+        log: log_lines.join("\n"),
+        diagnostics,
+    }
+}
+
+fn strip_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            // Check if escaped with odd number of backslashes
+            let mut bs = 0;
+            let mut j = i;
+            while j > 0 && bytes[j - 1] == b'\\' {
+                bs += 1;
+                j -= 1;
+            }
+            if bs % 2 == 0 {
+                return &line[..i];
+            }
+        }
+        i += 1;
+    }
+    line
+}
+
+fn expand_file_lines(
+    current_file: &str,
+    text: &str,
+    files: &HashMap<String, Vec<u8>>,
+    stack: &mut Vec<String>,
+    out: &mut Vec<SourceLine>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let re_input = Regex::new(r"\\(?:input|include)\{([^}]+)\}").unwrap();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_num = idx + 1;
+        let active = strip_comment(raw_line);
+        if let Some(cap) = re_input.captures(active) {
+            let target_raw = cap[1].trim().replace('\\', "/");
+            let candidate = if files.contains_key(&target_raw) {
+                Some(target_raw.clone())
+            } else {
+                let with_tex = format!("{}.tex", target_raw);
+                if files.contains_key(&with_tex) {
+                    Some(with_tex)
+                } else {
+                    None
+                }
+            };
+            if let Some(resolved) = candidate {
+                if stack.contains(&resolved) {
+                    diagnostics.push(Diagnostic {
+                        file: current_file.to_string(),
+                        line: Some(line_num),
+                        severity: "error".to_string(),
+                        message: format!("Circular \\input detected for '{}'", resolved),
+                        context: Some(raw_line.trim().to_string()),
+                    });
+                } else if let Some(bytes) = files.get(&resolved) {
+                    let sub_text = String::from_utf8_lossy(bytes);
+                    stack.push(resolved.clone());
+                    expand_file_lines(&resolved, &sub_text, files, stack, out, diagnostics);
+                    stack.pop();
+                }
+            } else {
+                diagnostics.push(Diagnostic {
+                    file: current_file.to_string(),
+                    line: Some(line_num),
+                    severity: "error".to_string(),
+                    message: format!("File '{}' not found for \\input/\\include", target_raw),
+                    context: Some(raw_line.trim().to_string()),
+                });
+            }
+        } else {
+            out.push(SourceLine {
+                file: current_file.to_string(),
+                line_num,
+                text: raw_line.to_string(),
+            });
+        }
+    }
+}
+
+fn validate_latex_structure(
+    lines: &[SourceLine],
+    files: &HashMap<String, Vec<u8>>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let re_begin = Regex::new(r"\\begin\{([^}]+)\}").unwrap();
+    let re_end = Regex::new(r"\\end\{([^}]+)\}").unwrap();
+    let re_err_cmd =
+        Regex::new(r"\\(undefined\w*|errmessage|PackageError|ClassError|invalidcommand)\b").unwrap();
+    let re_img = Regex::new(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}").unwrap();
+
+    let mut has_begin_doc = false;
+    let mut has_end_doc = false;
+    let mut env_stack: Vec<(String, String, usize)> = Vec::new();
+    let mut brace_stack: Vec<(String, usize)> = Vec::new();
+    let mut in_verbatim = false;
+
+    for sl in lines {
+        let active = strip_comment(&sl.text);
+
+        if in_verbatim {
+            if active.contains("\\end{verbatim}") || active.contains("\\end{lstlisting}") {
+                in_verbatim = false;
+                if let Some((top_env, _, _)) = env_stack.last()
+                    && (top_env == "verbatim" || top_env == "lstlisting")
+                {
+                    env_stack.pop();
+                }
+            }
+            continue;
+        }
+
+        // Check explicit error control sequences
+        if let Some(m) = re_err_cmd.captures(active) {
+            diagnostics.push(Diagnostic {
+                file: sl.file.clone(),
+                line: Some(sl.line_num),
+                severity: "error".to_string(),
+                message: format!("Undefined control sequence \\{}", &m[1]),
+                context: Some(sl.text.trim().to_string()),
+            });
+        }
+
+        // Check missing images (warning)
+        for cap in re_img.captures_iter(active) {
+            let p = cap[1].trim();
+            if resolve_image_path(p, files).is_none() {
+                diagnostics.push(Diagnostic {
+                    file: sl.file.clone(),
+                    line: Some(sl.line_num),
+                    severity: "warning".to_string(),
+                    message: format!("Image file '{}' not found in project", p),
+                    context: Some(sl.text.trim().to_string()),
+                });
+            }
+        }
+
+        // Check brace balance
+        let chars: Vec<char> = active.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '\\' {
+                i += 2;
+                continue;
+            }
+            if chars[i] == '{' {
+                brace_stack.push((sl.file.clone(), sl.line_num));
+            } else if chars[i] == '}' && brace_stack.pop().is_none() {
+                diagnostics.push(Diagnostic {
+                    file: sl.file.clone(),
+                    line: Some(sl.line_num),
+                    severity: "error".to_string(),
+                    message: "Extra closing brace '}' without matching '{'".to_string(),
+                    context: Some(sl.text.trim().to_string()),
+                });
+            }
+            i += 1;
+        }
+
+        // Collect all \begin and \end occurrences in order on the line
+        let mut tokens: Vec<(usize, bool, String)> = Vec::new();
+        for cap in re_begin.captures_iter(active) {
+            let m = cap.get(0).unwrap();
+            tokens.push((m.start(), true, cap[1].trim().to_string()));
+        }
+        for cap in re_end.captures_iter(active) {
+            let m = cap.get(0).unwrap();
+            tokens.push((m.start(), false, cap[1].trim().to_string()));
+        }
+        tokens.sort_by_key(|t| t.0);
+
+        for (_, is_begin, env) in tokens {
+            if is_begin {
+                if env == "document" {
+                    has_begin_doc = true;
+                }
+                if env == "verbatim" || env == "lstlisting" {
+                    in_verbatim = true;
+                }
+                env_stack.push((env, sl.file.clone(), sl.line_num));
+            } else {
+                if env == "document" {
+                    has_end_doc = true;
+                }
+                match env_stack.pop() {
+                    Some((open_env, _, _)) if open_env == env => {}
+                    Some((open_env, open_file, open_line)) => {
+                        diagnostics.push(Diagnostic {
+                            file: sl.file.clone(),
+                            line: Some(sl.line_num),
+                            severity: "error".to_string(),
+                            message: format!(
+                                "\\end{{{}}} does not match open \\begin{{{}}} (opened at {}:{})",
+                                env, open_env, open_file, open_line
+                            ),
+                            context: Some(sl.text.trim().to_string()),
+                        });
+                    }
+                    None => {
+                        diagnostics.push(Diagnostic {
+                            file: sl.file.clone(),
+                            line: Some(sl.line_num),
+                            severity: "error".to_string(),
+                            message: format!("Unexpected \\end{{{}}} without matching \\begin", env),
+                            context: Some(sl.text.trim().to_string()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_begin_doc {
+        diagnostics.push(Diagnostic {
+            file: lines
+                .first()
+                .map(|l| l.file.clone())
+                .unwrap_or_else(|| "main.tex".to_string()),
+            line: Some(1),
+            severity: "error".to_string(),
+            message: "Missing \\begin{document}".to_string(),
+            context: None,
+        });
+    } else if !has_end_doc {
+        let last = lines.last();
+        diagnostics.push(Diagnostic {
+            file: last
+                .map(|l| l.file.clone())
+                .unwrap_or_else(|| "main.tex".to_string()),
+            line: Some(last.map(|l| l.line_num).unwrap_or(1)),
+            severity: "error".to_string(),
+            message: "Missing \\end{document}".to_string(),
+            context: None,
+        });
+    }
+
+    for (env, file, line) in env_stack {
+        if env == "document" && has_end_doc {
+            continue;
+        }
+        diagnostics.push(Diagnostic {
+            file,
+            line: Some(line),
+            severity: "error".to_string(),
+            message: format!("Unclosed environment \\begin{{{}}}", env),
+            context: None,
+        });
+    }
+
+    if let Some((file, line)) = brace_stack.last() {
+        diagnostics.push(Diagnostic {
+            file: file.clone(),
+            line: Some(*line),
+            severity: "error".to_string(),
+            message: "Unclosed brace '{' — missing matching '}'".to_string(),
+            context: None,
+        });
+    }
+}
+
+fn resolve_image_path(raw: &str, files: &HashMap<String, Vec<u8>>) -> Option<String> {
+    let norm = raw.trim().replace('\\', "/");
+    if files.contains_key(&norm) {
+        return Some(norm);
+    }
+    for ext in ["png", "jpg", "jpeg", "pdf", "svg", "eps"] {
+        let cand = format!("{}.{}", norm, ext);
+        if files.contains_key(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn parse_all_bib_files(files: &HashMap<String, Vec<u8>>) -> HashMap<String, BibEntry> {
+    let mut map = HashMap::new();
+    let re_entry = Regex::new(r"(?s)@\w+\s*\{\s*([^,\s]+)\s*,(.*?)\n\s*\}").unwrap();
+    let re_field = Regex::new(r#"(?is)(\w+)\s*=\s*(?:\{((?:[^{}]|\{[^{}]*\})*)\}|"([^"]*)")"#).unwrap();
+
+    for (path, bytes) in files {
+        if !path.to_ascii_lowercase().ends_with(".bib") {
+            continue;
+        }
+        let text = String::from_utf8_lossy(bytes);
+        for cap in re_entry.captures_iter(&text) {
+            let key = cap[1].trim().to_string();
+            let body = &cap[2];
+            let mut author = String::new();
+            let mut title = String::new();
+            let mut venue = String::new();
+            let mut year = String::new();
+
+            for fcap in re_field.captures_iter(body) {
+                let fname = fcap[1].to_ascii_lowercase();
+                let fval = fcap
+                    .get(2)
+                    .or_else(|| fcap.get(3))
+                    .map(|m| m.as_str().trim().replace('\n', " "))
+                    .unwrap_or_default();
+                let cleaned = clean_inline_tex(&fval);
+                match fname.as_str() {
+                    "author" => author = cleaned,
+                    "title" => title = cleaned,
+                    "journal" | "booktitle" | "publisher" => {
+                        if venue.is_empty() {
+                            venue = cleaned;
+                        }
+                    }
+                    "year" => year = cleaned,
+                    _ => {}
+                }
+            }
+            map.insert(
+                key,
+                BibEntry {
+                    author,
+                    title,
+                    venue,
+                    year,
+                },
+            );
+        }
+    }
+    map
+}
+
+fn extract_braced_arg(s: &str, cmd: &str) -> Option<String> {
+    let idx = s.find(cmd)?;
+    let rest = &s[idx + cmd.len()..];
+    let rest = rest.trim_start();
+    // Skip optional [...]
+    let rest = if let Some(after_open) = rest.strip_prefix('[') {
+        if let Some(close) = after_open.find(']') {
+            after_open[close + 1..].trim_start()
+        } else {
+            rest
+        }
+    } else {
+        rest
+    };
+    let mut chars = rest.chars();
+    if chars.next()? != '{' {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut out = String::new();
+    for ch in chars {
+        match ch {
+            '{' => {
+                depth += 1;
+                out.push(ch);
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(out);
+                }
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    None
+}
+
+fn parse_document_blocks(
+    lines: &[SourceLine],
+    files: &HashMap<String, Vec<u8>>,
+    bib_entries: &HashMap<String, BibEntry>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<Block> {
+    let mut title = String::new();
+    let mut author = String::new();
+    let mut date = Utc::now().format("%B %e, %Y").to_string();
+
+    // First pass: metadata + label numbering
+    let mut labels: HashMap<String, String> = HashMap::new();
+    let mut sec_num = 0usize;
+    let mut subsec_num = 0usize;
+    let mut subsub_num = 0usize;
+    let mut eq_num = 0usize;
+    let mut tab_num = 0usize;
+    let mut fig_num = 0usize;
+    let mut current_anchor = "1".to_string();
+    let mut in_doc = false;
+
+    let re_label = Regex::new(r"\\label\{([^}]+)\}").unwrap();
+    for sl in lines {
+        let active = strip_comment(&sl.text).trim();
+        if active.contains("\\begin{document}") {
+            in_doc = true;
+            continue;
+        }
+        if active.contains("\\end{document}") {
+            break;
+        }
+        if !in_doc {
+            if let Some(t) = extract_braced_arg(active, "\\title") {
+                title = clean_inline_tex(&t);
+            }
+            if let Some(a) = extract_braced_arg(active, "\\author") {
+                author = clean_inline_tex(&a);
+            }
+            if let Some(d) = extract_braced_arg(active, "\\date") {
+                let cleaned = clean_inline_tex(&d);
+                date = cleaned;
+            }
+            continue;
+        }
+
+        if active.contains("\\section{") || active.contains("\\chapter{") {
+            sec_num += 1;
+            subsec_num = 0;
+            subsub_num = 0;
+            current_anchor = format!("{}", sec_num);
+        } else if active.contains("\\subsection{") {
+            subsec_num += 1;
+            subsub_num = 0;
+            current_anchor = format!("{}.{}", sec_num, subsec_num);
+        } else if active.contains("\\subsubsection{") {
+            subsub_num += 1;
+            current_anchor = format!("{}.{}.{}", sec_num, subsec_num, subsub_num);
+        } else if active.contains("\\begin{equation}") || active.contains("\\begin{align}") {
+            eq_num += 1;
+            current_anchor = format!("{}", eq_num);
+        } else if active.contains("\\begin{table}") {
+            tab_num += 1;
+            current_anchor = format!("{}", tab_num);
+        } else if active.contains("\\begin{figure}") {
+            fig_num += 1;
+            current_anchor = format!("{}", fig_num);
+        }
+
+        for cap in re_label.captures_iter(active) {
+            labels.insert(cap[1].trim().to_string(), current_anchor.clone());
+        }
+    }
+
+    // Second pass: build blocks and collect citations
+    let mut cited_order: Vec<String> = Vec::new();
+    let mut cited_set: HashSet<String> = HashSet::new();
+    let mut blocks = Vec::new();
+
+    let mut sec = 0usize;
+    let mut subsec = 0usize;
+    let mut subsub = 0usize;
+    let mut eq = 0usize;
+    let mut tab = 0usize;
+    let mut fig = 0usize;
+
+    let re_img = Regex::new(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}").unwrap();
+    let mut in_body = false;
+    let mut para_buf = String::new();
+    let mut i = 0usize;
+
+    let flush_para = |buf: &mut String, blocks: &mut Vec<Block>| {
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            blocks.push(Block::Paragraph(trimmed.to_string()));
+        }
+        buf.clear();
+    };
+
+    while i < lines.len() {
+        let sl = &lines[i];
+        let active = strip_comment(&sl.text);
+        let trimmed = active.trim();
+
+        if trimmed.contains("\\begin{document}") {
+            in_body = true;
+            i += 1;
+            continue;
+        }
+        if trimmed.contains("\\end{document}") {
+            flush_para(&mut para_buf, &mut blocks);
+            break;
+        }
+        if !in_body {
+            i += 1;
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            flush_para(&mut para_buf, &mut blocks);
+            i += 1;
+            continue;
+        }
+
+        if trimmed.contains("\\maketitle") {
+            flush_para(&mut para_buf, &mut blocks);
+            if !title.is_empty() {
+                blocks.push(Block::Title {
+                    title: title.clone(),
+                    author: author.clone(),
+                    date: date.clone(),
+                });
+            }
+            i += 1;
+            continue;
+        }
+
+        // Abstract environment
+        if trimmed.contains("\\begin{abstract}") {
+            flush_para(&mut para_buf, &mut blocks);
+            let mut abs_lines = Vec::new();
+            i += 1;
+            while i < lines.len() {
+                let l = strip_comment(&lines[i].text).trim();
+                if l.contains("\\end{abstract}") {
+                    break;
+                }
+                if !l.is_empty() {
+                    abs_lines.push(resolve_inline_refs(
+                        l,
+                        &lines[i],
+                        &labels,
+                        bib_entries,
+                        &mut cited_order,
+                        &mut cited_set,
+                        diagnostics,
+                    ));
+                }
+                i += 1;
+            }
+            blocks.push(Block::Abstract(abs_lines.join(" ")));
+            i += 1;
+            continue;
+        }
+
+        // Verbatim / lstlisting
+        if trimmed.contains("\\begin{verbatim}") || trimmed.contains("\\begin{lstlisting}") {
+            flush_para(&mut para_buf, &mut blocks);
+            let end_marker = if trimmed.contains("lstlisting") {
+                "\\end{lstlisting}"
+            } else {
+                "\\end{verbatim}"
+            };
+            let mut code_lines = Vec::new();
+            i += 1;
+            while i < lines.len() {
+                if lines[i].text.contains(end_marker) {
+                    break;
+                }
+                code_lines.push(lines[i].text.clone());
+                i += 1;
+            }
+            blocks.push(Block::Verbatim(code_lines));
+            i += 1;
+            continue;
+        }
+
+        // Display math environments
+        if trimmed.contains("\\begin{equation}")
+            || trimmed.contains("\\begin{equation*}")
+            || trimmed.contains("\\begin{align}")
+            || trimmed.contains("\\begin{align*}")
+            || trimmed.starts_with("\\[")
+            || trimmed.starts_with("$$")
+        {
+            flush_para(&mut para_buf, &mut blocks);
+            let numbered = trimmed.contains("\\begin{equation}") || trimmed.contains("\\begin{align}");
+            let end_tag = if trimmed.contains("\\begin{equation*}") {
+                "\\end{equation*}"
+            } else if trimmed.contains("\\begin{equation}") {
+                "\\end{equation}"
+            } else if trimmed.contains("\\begin{align*}") {
+                "\\end{align*}"
+            } else if trimmed.contains("\\begin{align}") {
+                "\\end{align}"
+            } else if trimmed.starts_with("\\[") {
+                "\\]"
+            } else {
+                "$$"
+            };
+            let mut math_buf = Vec::new();
+            let same_line_single = (end_tag == "$$" && trimmed.len() > 2 && trimmed[2..].contains("$$"))
+                || (end_tag == "\\]" && trimmed.contains("\\]"));
+            if same_line_single {
+                let inner = trimmed
+                    .trim_start_matches("$$")
+                    .trim_end_matches("$$")
+                    .trim_start_matches("\\[")
+                    .trim_end_matches("\\]");
+                math_buf.push(inner.trim().to_string());
+            } else {
+                i += 1;
+                while i < lines.len() {
+                    let l = strip_comment(&lines[i].text).trim();
+                    if l.contains(end_tag) {
+                        break;
+                    }
+                    if !l.starts_with("\\label{") && !l.is_empty() {
+                        math_buf.push(l.to_string());
+                    }
+                    i += 1;
+                }
+            }
+            let num = if numbered {
+                eq += 1;
+                Some(eq)
+            } else {
+                None
+            };
+            blocks.push(Block::DisplayMath {
+                content: format_math_readable(&math_buf.join(" ")),
+                number: num,
+            });
+            i += 1;
+            continue;
+        }
+
+        // Lists: itemize / enumerate
+        if trimmed.contains("\\begin{itemize}") || trimmed.contains("\\begin{enumerate}") {
+            flush_para(&mut para_buf, &mut blocks);
+            let is_enum = trimmed.contains("enumerate");
+            let end_tag = if is_enum {
+                "\\end{enumerate}"
+            } else {
+                "\\end{itemize}"
+            };
+            let mut item_idx = 0usize;
+            let mut cur_item = String::new();
+            i += 1;
+            while i < lines.len() {
+                let l = strip_comment(&lines[i].text).trim();
+                if l.contains(end_tag) {
+                    if !cur_item.is_empty() {
+                        let bullet = if is_enum {
+                            format!("{}.", item_idx)
+                        } else {
+                            "-".to_string()
+                        };
+                        blocks.push(Block::ListItem {
+                            bullet,
+                            text: cur_item.trim().to_string(),
+                        });
+                    }
+                    break;
+                }
+                if let Some(after_item) = l.strip_prefix("\\item") {
+                    if !cur_item.is_empty() {
+                        let bullet = if is_enum {
+                            format!("{}.", item_idx)
+                        } else {
+                            "-".to_string()
+                        };
+                        blocks.push(Block::ListItem {
+                            bullet,
+                            text: cur_item.trim().to_string(),
+                        });
+                        cur_item.clear();
+                    }
+                    item_idx += 1;
+                    let text_part = after_item
+                        .trim()
+                        .trim_start_matches('[')
+                        .trim();
+                    let resolved = resolve_inline_refs(
+                        text_part,
+                        &lines[i],
+                        &labels,
+                        bib_entries,
+                        &mut cited_order,
+                        &mut cited_set,
+                        diagnostics,
+                    );
+                    cur_item.push_str(&resolved);
+                } else if !l.is_empty() {
+                    if !cur_item.is_empty() {
+                        cur_item.push(' ');
+                    }
+                    cur_item.push_str(&resolve_inline_refs(
+                        l,
+                        &lines[i],
+                        &labels,
+                        bib_entries,
+                        &mut cited_order,
+                        &mut cited_set,
+                        diagnostics,
+                    ));
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Quote environment
+        if trimmed.contains("\\begin{quote}") {
+            flush_para(&mut para_buf, &mut blocks);
+            let mut qbuf = Vec::new();
+            i += 1;
+            while i < lines.len() {
+                let l = strip_comment(&lines[i].text).trim();
+                if l.contains("\\end{quote}") {
+                    break;
+                }
+                if !l.is_empty() {
+                    qbuf.push(resolve_inline_refs(
+                        l,
+                        &lines[i],
+                        &labels,
+                        bib_entries,
+                        &mut cited_order,
+                        &mut cited_set,
+                        diagnostics,
+                    ));
+                }
+                i += 1;
+            }
+            blocks.push(Block::Quote(qbuf.join(" ")));
+            i += 1;
+            continue;
+        }
+
+        // Table / tabular
+        if trimmed.contains("\\begin{table}") || trimmed.contains("\\begin{tabular}") {
+            flush_para(&mut para_buf, &mut blocks);
+            let is_table_env = trimmed.contains("\\begin{table}");
+            let end_tag = if is_table_env {
+                "\\end{table}"
+            } else {
+                "\\end{tabular}"
+            };
+            let mut caption: Option<String> = None;
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            let mut in_tabular = trimmed.contains("\\begin{tabular}");
+            if is_table_env {
+                tab += 1;
+            }
+            i += 1;
+            while i < lines.len() {
+                let l = strip_comment(&lines[i].text).trim();
+                if l.contains(end_tag) {
+                    break;
+                }
+                if let Some(c) = extract_braced_arg(l, "\\caption") {
+                    caption = Some(format!("Table {}: {}", tab.max(1), clean_inline_tex(&c)));
+                }
+                if l.contains("\\begin{tabular}") {
+                    in_tabular = true;
+                    i += 1;
+                    continue;
+                }
+                if l.contains("\\end{tabular}") {
+                    in_tabular = false;
+                    i += 1;
+                    continue;
+                }
+                if in_tabular
+                    && !l.is_empty()
+                    && !l.starts_with("\\toprule")
+                    && !l.starts_with("\\midrule")
+                    && !l.starts_with("\\bottomrule")
+                    && !l.starts_with("\\hline")
+                {
+                    let row_str = l.trim_end_matches("\\\\").trim();
+                    if !row_str.is_empty() {
+                        let cells: Vec<String> = row_str
+                            .split('&')
+                            .map(|c| clean_inline_tex(c.trim()))
+                            .collect();
+                        rows.push(cells);
+                    }
+                }
+                i += 1;
+            }
+            blocks.push(Block::Table { caption, rows });
+            i += 1;
+            continue;
+        }
+
+        // Figure environment
+        if trimmed.contains("\\begin{figure}") {
+            flush_para(&mut para_buf, &mut blocks);
+            fig += 1;
+            let mut caption = None;
+            let mut img_path = String::new();
+            i += 1;
+            while i < lines.len() {
+                let l = strip_comment(&lines[i].text).trim();
+                if l.contains("\\end{figure}") {
+                    break;
+                }
+                if let Some(c) = extract_braced_arg(l, "\\caption") {
+                    caption = Some(format!("Figure {}: {}", fig, clean_inline_tex(&c)));
+                }
+                if let Some(cap) = re_img.captures(l) {
+                    img_path = cap[1].trim().to_string();
+                }
+                i += 1;
+            }
+            let jpeg_bytes = resolve_image_path(&img_path, files)
+                .and_then(|resolved| files.get(&resolved))
+                .and_then(|bytes| parse_jpeg_dimensions(bytes).map(|(w, h)| (bytes.clone(), w, h)));
+            blocks.push(Block::Figure {
+                caption,
+                path: img_path,
+                jpeg_bytes,
+            });
+            i += 1;
+            continue;
+        }
+
+        // Headings
+        if let Some(h) = extract_braced_arg(trimmed, "\\section*")
+            .or_else(|| extract_braced_arg(trimmed, "\\chapter*"))
+        {
+            flush_para(&mut para_buf, &mut blocks);
+            blocks.push(Block::Heading {
+                level: 1,
+                number: String::new(),
+                text: clean_inline_tex(&h),
+            });
+            i += 1;
+            continue;
+        }
+        if let Some(h) = extract_braced_arg(trimmed, "\\section")
+            .or_else(|| extract_braced_arg(trimmed, "\\chapter"))
+        {
+            flush_para(&mut para_buf, &mut blocks);
+            sec += 1;
+            subsec = 0;
+            subsub = 0;
+            blocks.push(Block::Heading {
+                level: 1,
+                number: format!("{}.", sec),
+                text: clean_inline_tex(&h),
+            });
+            i += 1;
+            continue;
+        }
+        if let Some(h) = extract_braced_arg(trimmed, "\\subsection*") {
+            flush_para(&mut para_buf, &mut blocks);
+            blocks.push(Block::Heading {
+                level: 2,
+                number: String::new(),
+                text: clean_inline_tex(&h),
+            });
+            i += 1;
+            continue;
+        }
+        if let Some(h) = extract_braced_arg(trimmed, "\\subsection") {
+            flush_para(&mut para_buf, &mut blocks);
+            subsec += 1;
+            subsub = 0;
+            blocks.push(Block::Heading {
+                level: 2,
+                number: format!("{}.{}", sec, subsec),
+                text: clean_inline_tex(&h),
+            });
+            i += 1;
+            continue;
+        }
+        if let Some(h) = extract_braced_arg(trimmed, "\\subsubsection*") {
+            flush_para(&mut para_buf, &mut blocks);
+            blocks.push(Block::Heading {
+                level: 3,
+                number: String::new(),
+                text: clean_inline_tex(&h),
+            });
+            i += 1;
+            continue;
+        }
+        if let Some(h) = extract_braced_arg(trimmed, "\\subsubsection") {
+            flush_para(&mut para_buf, &mut blocks);
+            subsub += 1;
+            blocks.push(Block::Heading {
+                level: 3,
+                number: format!("{}.{}.{}", sec, subsec, subsub),
+                text: clean_inline_tex(&h),
+            });
+            i += 1;
+            continue;
+        }
+
+        // Skip standalone structural directives
+        if trimmed.starts_with("\\label{")
+            || trimmed.starts_with("\\bibliographystyle{")
+            || trimmed.starts_with("\\bibliography{")
+            || trimmed.starts_with("\\tableofcontents")
+            || trimmed.starts_with("\\newpage")
+            || trimmed.starts_with("\\clearpage")
+            || trimmed.starts_with("\\centering")
+        {
+            i += 1;
+            continue;
+        }
+
+        let resolved = resolve_inline_refs(
+            trimmed,
+            sl,
+            &labels,
+            bib_entries,
+            &mut cited_order,
+            &mut cited_set,
+            diagnostics,
+        );
+        if !resolved.is_empty() {
+            if !para_buf.is_empty() {
+                para_buf.push(' ');
+            }
+            para_buf.push_str(&resolved);
+        }
+        i += 1;
+    }
+
+    flush_para(&mut para_buf, &mut blocks);
+
+    // Append References section if any citations were used
+    if !cited_order.is_empty() {
+        blocks.push(Block::Heading {
+            level: 1,
+            number: String::new(),
+            text: "References".to_string(),
+        });
+        for (idx, key) in cited_order.iter().enumerate() {
+            let entry_text = if let Some(b) = bib_entries.get(key) {
+                let mut parts = Vec::new();
+                if !b.author.is_empty() {
+                    parts.push(b.author.clone());
+                }
+                if !b.title.is_empty() {
+                    parts.push(format!("\"{}\"", b.title));
+                }
+                if !b.venue.is_empty() {
+                    parts.push(b.venue.clone());
+                }
+                if !b.year.is_empty() {
+                    parts.push(format!("({})", b.year));
+                }
+                parts.join(", ")
+            } else {
+                format!("Undefined citation key: {}", key)
+            };
+            blocks.push(Block::ListItem {
+                bullet: format!("[{}]", idx + 1),
+                text: entry_text,
+            });
+        }
+    }
+
+    blocks
+}
+
+fn resolve_inline_refs(
+    raw: &str,
+    sl: &SourceLine,
+    labels: &HashMap<String, String>,
+    bib_entries: &HashMap<String, BibEntry>,
+    cited_order: &mut Vec<String>,
+    cited_set: &mut HashSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> String {
+    let re_cite = Regex::new(r"\\cite(?:\[[^\]]*\])?\{([^}]+)\}").unwrap();
+    let re_eqref = Regex::new(r"\\eqref\{([^}]+)\}").unwrap();
+    let re_ref = Regex::new(r"\\ref\{([^}]+)\}").unwrap();
+
+    let s = re_cite
+        .replace_all(raw, |caps: &regex::Captures| {
+            let keys: Vec<&str> = caps[1].split(',').map(str::trim).filter(|k| !k.is_empty()).collect();
+            let mut nums = Vec::new();
+            for k in keys {
+                if !cited_set.contains(k) {
+                    cited_set.insert(k.to_string());
+                    cited_order.push(k.to_string());
+                }
+                if !bib_entries.contains_key(k) {
+                    diagnostics.push(Diagnostic {
+                        file: sl.file.clone(),
+                        line: Some(sl.line_num),
+                        severity: "warning".to_string(),
+                        message: format!("Citation '{}' is undefined in .bib files", k),
+                        context: Some(sl.text.trim().to_string()),
+                    });
+                }
+                let pos = cited_order.iter().position(|x| x == k).unwrap_or(0) + 1;
+                nums.push(pos.to_string());
+            }
+            format!("[{}]", nums.join(", "))
+        })
+        .to_string();
+
+    let s = re_eqref
+        .replace_all(&s, |caps: &regex::Captures| {
+            let k = caps[1].trim();
+            match labels.get(k) {
+                Some(n) => format!("({})", n),
+                None => {
+                    diagnostics.push(Diagnostic {
+                        file: sl.file.clone(),
+                        line: Some(sl.line_num),
+                        severity: "warning".to_string(),
+                        message: format!("Reference '{}' is undefined", k),
+                        context: Some(sl.text.trim().to_string()),
+                    });
+                    "(??)".to_string()
+                }
+            }
+        })
+        .to_string();
+
+    let s = re_ref
+        .replace_all(&s, |caps: &regex::Captures| {
+            let k = caps[1].trim();
+            match labels.get(k) {
+                Some(n) => n.clone(),
+                None => {
+                    diagnostics.push(Diagnostic {
+                        file: sl.file.clone(),
+                        line: Some(sl.line_num),
+                        severity: "warning".to_string(),
+                        message: format!("Reference '{}' is undefined", k),
+                        context: Some(sl.text.trim().to_string()),
+                    });
+                    "??".to_string()
+                }
+            }
+        })
+        .to_string();
+
+    clean_inline_tex(&s)
+}
+
+fn clean_inline_tex(input: &str) -> String {
+    let mut s = input
+        .replace("\\today", &Utc::now().format("%B %e, %Y").to_string())
+        .replace("\\\\", "  ")
+        .replace("\\quad", "  ")
+        .replace("\\qquad", "    ")
+        .replace("~", " ")
+        .replace("\\%", "%")
+        .replace("\\&", "&")
+        .replace("\\$", "$")
+        .replace("\\_", "_")
+        .replace("\\#", "#")
+        .replace("---", " - ")
+        .replace("--", "-");
+
+    // Unwrap common formatting commands recursively
+    let re_fmt = Regex::new(
+        r"\\(?:textbf|textit|texttt|emph|underline|text|mathrm|mathbf|mathcal|mathbb|url)\{([^{}]*)\}",
+    )
+    .unwrap();
+    for _ in 0..4 {
+        let next = re_fmt.replace_all(&s, "$1").to_string();
+        if next == s {
+            break;
+        }
+        s = next;
+    }
+    let re_href = Regex::new(r"\\href\{[^}]*\}\{([^{}]*)\}").unwrap();
+    s = re_href.replace_all(&s, "$1").to_string();
+
+    let re_label = Regex::new(r"\\label\{[^}]*\}").unwrap();
+    s = re_label.replace_all(&s, "").to_string();
+
+    // Format inline math $...$
+    let re_inline_math = Regex::new(r"\$([^$]+)\$").unwrap();
+    s = re_inline_math
+        .replace_all(&s, |caps: &regex::Captures| format_math_readable(&caps[1]))
+        .to_string();
+
+    // Clean stray LaTeX spacing/accents
+    let re_accent = Regex::new(r#"\\['`^"~c]\{?([a-zA-Z])\}?"#).unwrap();
+    s = re_accent.replace_all(&s, "$1").to_string();
+
+    let re_spaces = Regex::new(r"\s{2,}").unwrap();
+    re_spaces.replace_all(s.trim(), " ").to_string()
+}
+
+fn format_math_readable(expr: &str) -> String {
+    let mut s = expr.to_string();
+    let re_frac = Regex::new(r"\\frac\{([^{}]*)\}\{([^{}]*)\}").unwrap();
+    for _ in 0..3 {
+        let next = re_frac.replace_all(&s, "($1)/($2)").to_string();
+        if next == s {
+            break;
+        }
+        s = next;
+    }
+    let re_text = Regex::new(r"\\(?:text|mathrm|mathbf|mathcal|mathbb)\{([^{}]*)\}").unwrap();
+    s = re_text.replace_all(&s, "$1").to_string();
+
+    let replacements = [
+        ("\\left", ""),
+        ("\\right", ""),
+        ("\\sum", "Sum"),
+        ("\\int", "Int"),
+        ("\\prod", "Prod"),
+        ("\\infty", "inf"),
+        ("\\alpha", "alpha"),
+        ("\\beta", "beta"),
+        ("\\gamma", "gamma"),
+        ("\\delta", "delta"),
+        ("\\epsilon", "eps"),
+        ("\\lambda", "lambda"),
+        ("\\theta", "theta"),
+        ("\\tau", "tau"),
+        ("\\sigma", "sigma"),
+        ("\\omega", "omega"),
+        ("\\pi", "pi"),
+        ("\\ell", "l"),
+        ("\\circ", " o "),
+        ("\\cup", " U "),
+        ("\\cap", " n "),
+        ("\\equiv", " == "),
+        ("\\neq", " != "),
+        ("\\leq", " <= "),
+        ("\\geq", " >= "),
+        ("\\rightarrow", " -> "),
+        ("\\leftarrow", " <- "),
+        ("\\Rightarrow", " => "),
+        ("\\cdot", " * "),
+        ("\\times", " x "),
+        ("\\|", "||"),
+        ("\\hat", "^"),
+        ("\\tilde", "~"),
+        ("\\_", "_"),
+        ("{", ""),
+        ("}", ""),
+    ];
+    for (from, to) in replacements {
+        s = s.replace(from, to);
+    }
+    let re_spaces = Regex::new(r"\s+").unwrap();
+    re_spaces.replace_all(s.trim(), " ").to_string()
+}
+
+/// Parse JPEG width & height from SOF0/SOF2 markers for real PDF image embedding.
+fn parse_jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 9 < data.len() {
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = data[i + 1];
+        if marker == 0xC0 || marker == 0xC1 || marker == 0xC2 {
+            let h = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+            let w = u16::from_be_bytes([data[i + 7], data[i + 8]]) as u32;
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+            return None;
+        }
+        if i + 3 >= data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+        if seg_len < 2 {
+            break;
+        }
+        i += 2 + seg_len;
+    }
+    None
+}
+
+// ---------------- Minimal Spec-Compliant Multi-Page PDF 1.4 Writer ----------------
+
+const PAGE_W: f32 = 595.28; // A4 width in pt
+const PAGE_H: f32 = 841.89; // A4 height in pt
+const MARGIN_X: f32 = 64.0;
+const MARGIN_TOP: f32 = 68.0;
+const MARGIN_BOTTOM: f32 = 64.0;
+const CONTENT_W: f32 = PAGE_W - 2.0 * MARGIN_X;
+
+struct PdfImageObj {
+    name: String,
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+struct PdfBuilder {
+    pages: Vec<String>,
+    current: String,
+    y: f32,
+    images: Vec<PdfImageObj>,
+}
+
+impl PdfBuilder {
+    fn new() -> Self {
+        Self {
+            pages: Vec::new(),
+            current: String::new(),
+            y: PAGE_H - MARGIN_TOP,
+            images: Vec::new(),
+        }
+    }
+
+    fn ensure_space(&mut self, needed: f32) {
+        if self.y - needed < MARGIN_BOTTOM {
+            self.new_page();
+        }
+    }
+
+    fn new_page(&mut self) {
+        if !self.current.is_empty() {
+            let finished = std::mem::take(&mut self.current);
+            self.pages.push(finished);
+        }
+        self.y = PAGE_H - MARGIN_TOP;
+    }
+
+    fn draw_text_line(&mut self, font: &str, size: f32, x: f32, y: f32, text: &str) {
+        let escaped = pdf_escape_string(&to_pdf_safe_ascii(text));
+        self.current.push_str(&format!(
+            "BT /{} {:.1} Tf 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET\n",
+            font, size, x, y, escaped
+        ));
+    }
+
+    fn draw_centered_text(&mut self, font: &str, size: f32, text: &str, leading: f32) {
+        let max_chars = ((CONTENT_W / (size * 0.50)) as usize).max(20);
+        for line in wrap_text(text, max_chars) {
+            self.ensure_space(leading);
+            let approx_w = line.len() as f32 * size * 0.48;
+            let x = (PAGE_W - approx_w).max(MARGIN_X) / 2.0;
+            self.draw_text_line(font, size, x, self.y, &line);
+            self.y -= leading;
+        }
+    }
+
+    fn draw_wrapped(&mut self, font: &str, size: f32, indent: f32, text: &str, leading: f32) {
+        let avail = (CONTENT_W - indent).max(120.0);
+        let char_factor = if font == "F4" { 0.60 } else { 0.48 };
+        let max_chars = ((avail / (size * char_factor)) as usize).max(20);
+        for line in wrap_text(text, max_chars) {
+            self.ensure_space(leading);
+            self.draw_text_line(font, size, MARGIN_X + indent, self.y, &line);
+            self.y -= leading;
+        }
+    }
+
+    fn draw_hrule(&mut self, y: f32, x1: f32, x2: f32, width: f32) {
+        self.current.push_str(&format!(
+            "q 0.45 0.48 0.52 RG {:.2} w {:.2} {:.2} m {:.2} {:.2} l S Q\n",
+            width, x1, y, x2, y
+        ));
+    }
+
+    fn finalize(mut self) -> (Vec<u8>, usize) {
+        if !self.current.is_empty() || self.pages.is_empty() {
+            let last = std::mem::take(&mut self.current);
+            self.pages.push(last);
+        }
+
+        let page_count = self.pages.len();
+        // Add subtle page numbers to each page
+        for (idx, stream) in self.pages.iter_mut().enumerate() {
+            let label = format!("{}", idx + 1);
+            let x = PAGE_W / 2.0 - (label.len() as f32 * 2.5);
+            stream.push_str(&format!(
+                "BT /F1 9.5 Tf 0.4 0.4 0.4 rg 1 0 0 1 {:.2} 34.00 Tm ({}) Tj 0 0 0 rg ET\n",
+                x, label
+            ));
+        }
+
+        // Object layout:
+        // 1: Catalog
+        // 2: Pages
+        // 3: F1 Times-Roman
+        // 4: F2 Times-Bold
+        // 5: F3 Times-Italic
+        // 6: F4 Courier
+        // 7..7+img_count: Image XObjects
+        // Next: pairs of (Page obj, Content stream obj)
+        let mut objects: Vec<Vec<u8>> = Vec::new();
+        let img_start_id = 7usize;
+        let first_page_obj_id = img_start_id + self.images.len();
+
+        let page_ids: Vec<usize> = (0..page_count).map(|i| first_page_obj_id + i * 2).collect();
+        let kids_str = page_ids
+            .iter()
+            .map(|id| format!("{} 0 R", id))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+        objects.push(format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids_str, page_count).into_bytes());
+        objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /WinAnsiEncoding >>".to_vec());
+        objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold /Encoding /WinAnsiEncoding >>".to_vec());
+        objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Italic /Encoding /WinAnsiEncoding >>".to_vec());
+        objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>".to_vec());
+
+        // Image XObjects
+        let mut xobj_entries = Vec::new();
+        for (idx, img) in self.images.iter().enumerate() {
+            let obj_id = img_start_id + idx;
+            xobj_entries.push(format!("/{} {} 0 R", img.name, obj_id));
+            let mut obj = format!(
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+                img.width,
+                img.height,
+                img.bytes.len()
+            )
+            .into_bytes();
+            obj.extend_from_slice(&img.bytes);
+            obj.extend_from_slice(b"\nendstream");
+            objects.push(obj);
+        }
+
+        let xobj_dict = if xobj_entries.is_empty() {
+            String::new()
+        } else {
+            format!(" /XObject << {} >>", xobj_entries.join(" "))
+        };
+
+        for (i, stream) in self.pages.iter().enumerate() {
+            let content_id = first_page_obj_id + i * 2 + 1;
+            let page_dict = format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >>{} >> /Contents {} 0 R >>",
+                PAGE_W, PAGE_H, xobj_dict, content_id
+            );
+            objects.push(page_dict.into_bytes());
+            let stream_bytes = stream.as_bytes();
+            let mut content_obj = format!("<< /Length {} >>\nstream\n", stream_bytes.len()).into_bytes();
+            content_obj.extend_from_slice(stream_bytes);
+            content_obj.extend_from_slice(b"\nendstream");
+            objects.push(content_obj);
+        }
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        let mut offsets = vec![0usize];
+
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+                objects.len() + 1,
+                xref_offset
+            )
+            .as_bytes(),
+        );
+        (pdf, page_count)
+    }
+}
+
+fn render_blocks_to_pdf(blocks: &[Block]) -> (Vec<u8>, usize) {
+    let mut b = PdfBuilder::new();
+    for block in blocks {
+        match block {
+            Block::Title {
+                title,
+                author,
+                date,
+            } => {
+                b.draw_centered_text("F2", 18.0, title, 23.0);
+                b.y -= 4.0;
+                if !author.is_empty() {
+                    b.draw_centered_text("F1", 11.5, author, 15.0);
+                }
+                if !date.is_empty() {
+                    b.draw_centered_text("F3", 10.5, date, 14.0);
+                }
+                b.y -= 6.0;
+                b.draw_hrule(b.y, MARGIN_X, PAGE_W - MARGIN_X, 0.6);
+                b.y -= 18.0;
+            }
+            Block::Abstract(text) => {
+                b.ensure_space(48.0);
+                b.draw_centered_text("F2", 11.0, "Abstract", 15.0);
+                b.draw_wrapped("F3", 10.2, 24.0, text, 14.0);
+                b.y -= 12.0;
+            }
+            Block::Heading {
+                level,
+                number,
+                text,
+            } => {
+                let (size, gap_before, gap_after) = match level {
+                    1 => (14.0, 14.0, 6.0),
+                    2 => (12.0, 11.0, 4.0),
+                    _ => (11.0, 9.0, 3.0),
+                };
+                b.y -= gap_before;
+                b.ensure_space(size + gap_after + 24.0);
+                let label = if number.is_empty() {
+                    text.clone()
+                } else {
+                    format!("{}  {}", number, text)
+                };
+                b.draw_wrapped("F2", size, 0.0, &label, size + 4.0);
+                b.y -= gap_after;
+            }
+            Block::Paragraph(text) => {
+                b.draw_wrapped("F1", 11.0, 0.0, text, 15.0);
+                b.y -= 7.0;
+            }
+            Block::ListItem { bullet, text } => {
+                b.ensure_space(16.0);
+                b.draw_text_line("F2", 10.5, MARGIN_X + 10.0, b.y, bullet);
+                b.draw_wrapped("F1", 10.8, 30.0, text, 14.5);
+                b.y -= 3.0;
+            }
+            Block::DisplayMath { content, number } => {
+                b.y -= 4.0;
+                b.ensure_space(28.0);
+                let approx_w = (content.len() as f32 * 5.2).min(CONTENT_W - 60.0);
+                let x = (PAGE_W - approx_w) / 2.0;
+                b.draw_text_line("F3", 11.0, x.max(MARGIN_X + 12.0), b.y, content);
+                if let Some(n) = number {
+                    let tag = format!("({})", n);
+                    b.draw_text_line("F1", 10.5, PAGE_W - MARGIN_X - 24.0, b.y, &tag);
+                }
+                b.y -= 20.0;
+            }
+            Block::Verbatim(lines) => {
+                b.y -= 4.0;
+                for l in lines {
+                    b.ensure_space(13.0);
+                    b.draw_text_line("F4", 9.0, MARGIN_X + 10.0, b.y, l);
+                    b.y -= 12.5;
+                }
+                b.y -= 6.0;
+            }
+            Block::Quote(text) => {
+                b.draw_wrapped("F3", 10.5, 22.0, text, 14.5);
+                b.y -= 8.0;
+            }
+            Block::Table { caption, rows } => {
+                b.y -= 6.0;
+                if let Some(cap) = caption {
+                    b.draw_centered_text("F2", 10.0, cap, 14.0);
+                    b.y -= 2.0;
+                }
+                if !rows.is_empty() {
+                    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+                    let col_w = CONTENT_W / cols as f32;
+                    b.ensure_space(20.0);
+                    b.draw_hrule(b.y + 8.0, MARGIN_X, PAGE_W - MARGIN_X, 0.9);
+                    for (ridx, row) in rows.iter().enumerate() {
+                        b.ensure_space(16.0);
+                        let font = if ridx == 0 { "F2" } else { "F1" };
+                        for (cidx, cell) in row.iter().enumerate() {
+                            let x = MARGIN_X + (cidx as f32) * col_w + 4.0;
+                            let max_c = ((col_w / 5.5) as usize).max(6);
+                            let truncated = if cell.len() > max_c {
+                                format!("{}...", &cell[..max_c.saturating_sub(3)])
+                            } else {
+                                cell.clone()
+                            };
+                            b.draw_text_line(font, 9.8, x, b.y, &truncated);
+                        }
+                        b.y -= 15.0;
+                        if ridx == 0 {
+                            b.draw_hrule(b.y + 9.0, MARGIN_X, PAGE_W - MARGIN_X, 0.5);
+                        }
+                    }
+                    b.draw_hrule(b.y + 9.0, MARGIN_X, PAGE_W - MARGIN_X, 0.9);
+                    b.y -= 10.0;
+                }
+            }
+            Block::Figure {
+                caption,
+                path,
+                jpeg_bytes,
+            } => {
+                b.y -= 6.0;
+                if let Some((bytes, w, h)) = jpeg_bytes {
+                    let max_w = CONTENT_W * 0.78;
+                    let max_h = 220.0;
+                    let scale = (max_w / *w as f32).min(max_h / *h as f32).min(1.0);
+                    let dw = *w as f32 * scale;
+                    let dh = *h as f32 * scale;
+                    b.ensure_space(dh + 28.0);
+                    let img_name = format!("Im{}", b.images.len() + 1);
+                    b.images.push(PdfImageObj {
+                        name: img_name.clone(),
+                        bytes: bytes.clone(),
+                        width: *w,
+                        height: *h,
+                    });
+                    let x = (PAGE_W - dw) / 2.0;
+                    let y_bottom = b.y - dh;
+                    b.current.push_str(&format!(
+                        "q {:.2} 0 0 {:.2} {:.2} {:.2} cm /{} Do Q\n",
+                        dw, dh, x, y_bottom, img_name
+                    ));
+                    b.y = y_bottom - 14.0;
+                } else {
+                    b.ensure_space(54.0);
+                    let box_h = 34.0;
+                    b.current.push_str(&format!(
+                        "q 0.94 0.96 0.98 rg {:.2} {:.2} {:.2} {:.2} re f 0.7 0.75 0.8 RG 0.6 w {:.2} {:.2} {:.2} {:.2} re S Q\n",
+                        MARGIN_X + 40.0,
+                        b.y - box_h + 10.0,
+                        CONTENT_W - 80.0,
+                        box_h,
+                        MARGIN_X + 40.0,
+                        b.y - box_h + 10.0,
+                        CONTENT_W - 80.0,
+                        box_h
+                    ));
+                    b.draw_centered_text(
+                        "F3",
+                        9.5,
+                        &format!("[Figure Asset: {}]", if path.is_empty() { "image" } else { path }),
+                        16.0,
+                    );
+                    b.y -= 14.0;
+                }
+                if let Some(cap) = caption {
+                    b.draw_centered_text("F3", 9.8, cap, 14.0);
+                }
+                b.y -= 8.0;
+            }
+        }
+    }
+    b.finalize()
+}
+
+fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if current.is_empty() {
+            current.push_str(word);
+        } else if current.len() + 1 + word.len() <= max_chars {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn pdf_escape_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            c if c.is_ascii() && (c as u8) >= 0x20 && (c as u8) <= 0x7E => out.push(c),
+            _ => out.push(' '),
+        }
+    }
+    out
+}
+
+/// Maps extended Unicode (including Vietnamese & European diacritics and typographic quotes)
+/// to clean ASCII for PDF Type1 standard fonts when external XeTeX/Tectonic is not installed.
+fn to_pdf_safe_ascii(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+            continue;
+        }
+        let mapped: &str = match ch {
+            'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
+            | 'ặ' | 'ẳ' | 'ẵ' | 'ä' | 'å' => "a",
+            'À' | 'Á' | 'Ạ' | 'Ả' | 'Ã' | 'Â' | 'Ầ' | 'Ấ' | 'Ậ' | 'Ẩ' | 'Ẫ' | 'Ă' | 'Ằ' | 'Ắ'
+            | 'Ặ' | 'Ẳ' | 'Ẵ' | 'Ä' | 'Å' => "A",
+            'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' | 'ë' => "e",
+            'È' | 'É' | 'Ẹ' | 'Ẻ' | 'Ẽ' | 'Ê' | 'Ề' | 'Ế' | 'Ệ' | 'Ể' | 'Ễ' | 'Ë' => "E",
+            'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' | 'î' | 'ï' => "i",
+            'Ì' | 'Í' | 'Ị' | 'Ỉ' | 'Ĩ' | 'Î' | 'Ï' => "I",
+            'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ợ' | 'ở' | 'ỡ' | 'ö' => "o",
+            'Ò' | 'Ó' | 'Ọ' | 'Ỏ' | 'Õ' | 'Ô' | 'Ồ' | 'Ố' | 'Ộ' | 'Ổ' | 'Ỗ' | 'Ơ' | 'Ờ' | 'Ớ'
+            | 'Ợ' | 'Ở' | 'Ỡ' | 'Ö' => "O",
+            'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' | 'û' | 'ü' => "u",
+            'Ù' | 'Ú' | 'Ụ' | 'Ủ' | 'Ũ' | 'Ư' | 'Ừ' | 'Ứ' | 'Ự' | 'Ử' | 'Ữ' | 'Û' | 'Ü' => "U",
+            'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' | 'ÿ' => "y",
+            'Ỳ' | 'Ý' | 'Ỵ' | 'Ỷ' | 'Ỹ' => "Y",
+            'đ' => "d",
+            'Đ' => "D",
+            'ç' => "c",
+            'Ç' => "C",
+            'ñ' => "n",
+            'Ñ' => "N",
+            '—' | '–' => "-",
+            '“' | '”' => "\"",
+            '‘' | '’' => "'",
+            '•' => "-",
+            '…' => "...",
+            _ => "?",
+        };
+        out.push_str(mapped);
+    }
+    out
+}

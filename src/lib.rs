@@ -1,0 +1,145 @@
+pub mod archive;
+pub mod auth;
+pub mod build;
+pub mod comments;
+pub mod db;
+pub mod files;
+pub mod history;
+pub mod latex_pdf;
+pub mod projects;
+pub mod sync;
+pub mod templates;
+pub mod web;
+
+use axum::{
+    Router,
+    extract::DefaultBodyLimit,
+    routing::{delete, get, patch, post},
+};
+use tower_http::trace::TraceLayer;
+
+use crate::{build::BuildCoordinator, db::Database, sync::SyncHub};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Database,
+    pub sync: SyncHub,
+    pub builds: BuildCoordinator,
+}
+
+impl AppState {
+    pub fn new(db: Database) -> Self {
+        Self {
+            db,
+            sync: SyncHub::new(),
+            builds: BuildCoordinator::new(),
+        }
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        // Health & metadata
+        .route("/api/health", get(|| async { "ok" }))
+        .route("/api/capabilities", get(projects::get_capabilities))
+        .route("/api/session", get(projects::get_session_info))
+        // Legacy example route kept for backwards compatibility
+        .route(
+            "/example.tex",
+            get(|| async { include_str!("../examples/article/main.tex") }),
+        )
+        // Projects & ZIP import
+        .route(
+            "/api/projects",
+            get(projects::list_projects).post(projects::create_project),
+        )
+        .route(
+            "/api/projects/import-zip",
+            post(archive::import_zip_project)
+                .layer(DefaultBodyLimit::max(archive::MAX_ZIP_UPLOAD_BYTES + 1024 * 1024)),
+        )
+        .route(
+            "/api/projects/{project_id}",
+            get(projects::get_project)
+                .patch(projects::update_project)
+                .delete(projects::delete_project),
+        )
+        // Invitations & members
+        .route(
+            "/api/projects/{project_id}/invites",
+            get(projects::list_invites).post(projects::create_invite),
+        )
+        .route(
+            "/api/projects/{project_id}/invites/{invite_id}",
+            delete(projects::revoke_invite),
+        )
+        .route("/api/invites/{token}", get(projects::inspect_invite))
+        .route("/api/invites/{token}/redeem", post(projects::redeem_invite))
+        .route(
+            "/api/projects/{project_id}/members",
+            get(projects::list_members),
+        )
+        .route(
+            "/api/projects/{project_id}/members/{member_id}",
+            delete(projects::revoke_member),
+        )
+        // Project files & binary uploads
+        .route(
+            "/api/projects/{project_id}/files",
+            get(files::list_files).post(files::create_text_file),
+        )
+        .route(
+            "/api/projects/{project_id}/files/upload",
+            post(files::upload_files)
+                .layer(DefaultBodyLimit::max(archive::MAX_ZIP_UPLOAD_BYTES)),
+        )
+        .route(
+            "/api/projects/{project_id}/files/{file_id}",
+            get(files::get_file_content)
+                .patch(files::rename_file)
+                .delete(files::delete_file),
+        )
+        .route(
+            "/api/projects/{project_id}/files/{file_id}/raw",
+            get(files::get_file_raw),
+        )
+        // ZIP export
+        .route(
+            "/api/projects/{project_id}/export.zip",
+            get(archive::export_project_zip),
+        )
+        // PDF compilation & artifact
+        .route(
+            "/api/projects/{project_id}/builds",
+            get(build::get_builds).post(build::trigger_build),
+        )
+        .route("/api/projects/{project_id}/pdf", get(build::get_latest_pdf))
+        // Version History (Snapshots & Diffs)
+        .route(
+            "/api/projects/{project_id}/snapshots",
+            get(history::list_snapshots).post(history::create_snapshot),
+        )
+        .route(
+            "/api/projects/{project_id}/snapshots/{snapshot_id}/diff",
+            get(history::diff_snapshot),
+        )
+        .route(
+            "/api/projects/{project_id}/snapshots/{snapshot_id}/restore",
+            post(history::restore_snapshot),
+        )
+        // Collaborative Review Comments
+        .route(
+            "/api/projects/{project_id}/comments",
+            get(comments::list_comments).post(comments::create_comment),
+        )
+        .route(
+            "/api/projects/{project_id}/comments/{comment_id}",
+            patch(comments::update_comment).delete(comments::delete_comment),
+        )
+        // Real-time Yrs CRDT WebSocket
+        .route("/ws/projects/{project_id}", get(sync::ws_project_handler))
+        // Embedded Frontend SPA
+        .fallback(web::serve_static_or_spa)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}

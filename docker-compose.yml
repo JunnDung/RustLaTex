@@ -1,0 +1,25 @@
+services:
+  rustlatex:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rustlatex
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      RUSTLATEX_ADDR: "0.0.0.0:3000"
+      RUSTLATEX_DB_PATH: "/data/rustlatex.db"
+      RUSTLATEX_BUILD_TIMEOUT_SECS: "45"
+      # Set to "1" after warming the local Tectonic bundle cache for 100% air-gapped offline builds:
+      RUSTLATEX_TECTONIC_OFFLINE: "0"
+    volumes:
+      - rustlatex_data:/data
+      - tectonic_cache:/var/cache/tectonic
+    # Resource bounds for safe multi-user operation
+    mem_limit: 1g
+    cpus: "2.0"
+
+volumes:
+  rustlatex_data:
+  tectonic_cache:

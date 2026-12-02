@@ -1,0 +1,896 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{Client, StatusCode, multipart};
+use rustlatex::{
+    AppState,
+    archive::build_project_zip,
+    build::parse_tex_log,
+    build_router,
+    db::Database,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Cursor,
+    net::SocketAddr,
+    time::Duration,
+};
+use tempfile::NamedTempFile;
+use tokio::{net::TcpListener, task::JoinHandle};
+use tokio_tungstenite::{connect_async, tungstenite::Message as WsMsg};
+use yrs::{
+    Doc, GetString, ReadTxn, StateVector, Text, Transact, Update,
+    updates::{decoder::Decode, encoder::Encode},
+};
+use zip::ZipArchive;
+
+struct TestServer {
+    addr: SocketAddr,
+    handle: JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start_with_db(db: Database) -> Self {
+        let state = AppState::new(db);
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self { addr, handle }
+    }
+
+    async fn start_in_memory() -> Self {
+        let db = Database::open_in_memory().unwrap();
+        Self::start_with_db(db).await
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{}", self.addr, path)
+    }
+
+    fn ws_url(&self, path: &str) -> String {
+        format!("ws://{}{}", self.addr, path)
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+fn client_with_cookies() -> Client {
+    Client::builder().cookie_store(true).build().unwrap()
+}
+
+#[tokio::test]
+async fn test_projects_invites_expiry_revocation_and_cross_project_isolation() {
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+    let guest1 = client_with_cookies();
+    let guest2 = client_with_cookies();
+
+    // 1. Owner creates Project A and Project B
+    let proj_a: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({ "title": "Project Alpha", "owner_name": "Alice", "template": "article" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let proj_a_id = proj_a["project"]["id"].as_str().unwrap().to_string();
+
+    let proj_b: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({ "title": "Project Beta", "owner_name": "Alice", "template": "blank" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let proj_b_id = proj_b["project"]["id"].as_str().unwrap().to_string();
+
+    // 2. Expiring invitation token (1 second)
+    let exp_inv: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/invites", proj_a_id)))
+        .json(&json!({ "label": "Short lived", "expires_in_seconds": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let exp_token = exp_inv["token"].as_str().unwrap();
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+
+    let exp_res = guest1
+        .post(srv.url(&format!("/api/invites/{}/redeem", exp_token)))
+        .json(&json!({ "display_name": "Bob" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp_res.status(), StatusCode::GONE);
+
+    // 3. Revoked invitation link
+    let rev_inv: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/invites", proj_a_id)))
+        .json(&json!({ "label": "Will revoke", "expires_in_seconds": 3600 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev_inv_id = rev_inv["invite"]["id"].as_str().unwrap();
+    let rev_token = rev_inv["token"].as_str().unwrap();
+
+    let del_inv = owner
+        .delete(srv.url(&format!("/api/projects/{}/invites/{}", proj_a_id, rev_inv_id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_inv.status(), StatusCode::OK);
+
+    let rev_redeem = guest1
+        .post(srv.url(&format!("/api/invites/{}/redeem", rev_token)))
+        .json(&json!({ "display_name": "Bob" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_redeem.status(), StatusCode::GONE);
+
+    // 4. Valid single-use invite redeemed by Guest 1, rejected for Guest 2
+    let good_inv: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/invites", proj_a_id)))
+        .json(&json!({ "label": "One seat", "expires_in_seconds": 3600, "max_uses": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let good_token = good_inv["token"].as_str().unwrap();
+
+    let join1 = guest1
+        .post(srv.url(&format!("/api/invites/{}/redeem", good_token)))
+        .json(&json!({ "display_name": "Bob" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(join1.status(), StatusCode::OK);
+    let join1_json: Value = join1.json().await.unwrap();
+    let bob_member_id = join1_json["member"]["id"].as_str().unwrap().to_string();
+
+    let join2 = guest2
+        .post(srv.url(&format!("/api/invites/{}/redeem", good_token)))
+        .json(&json!({ "display_name": "Charlie" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(join2.status(), StatusCode::GONE);
+
+    // 5. Guest 1 can access Project A, CANNOT access Project B (cross-project isolation)
+    let ok_a = guest1
+        .get(srv.url(&format!("/api/projects/{}", proj_a_id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_a.status(), StatusCode::OK);
+
+    for forbidden_path in [
+        format!("/api/projects/{}", proj_b_id),
+        format!("/api/projects/{}/files", proj_b_id),
+        format!("/api/projects/{}/export.zip", proj_b_id),
+        format!("/api/projects/{}/pdf", proj_b_id),
+    ] {
+        let r = guest1.get(srv.url(&forbidden_path)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "expected 403 on {}", forbidden_path);
+    }
+
+    // Editor cannot create invites
+    let ed_inv = guest1
+        .post(srv.url(&format!("/api/projects/{}/invites", proj_a_id)))
+        .json(&json!({ "label": "Sneaky" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ed_inv.status(), StatusCode::FORBIDDEN);
+
+    // 6. Owner revokes Bob -> Bob immediately loses access to API, ZIP, PDF
+    let revoke = owner
+        .delete(srv.url(&format!("/api/projects/{}/members/{}", proj_a_id, bob_member_id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke.status(), StatusCode::OK);
+
+    for blocked in [
+        format!("/api/projects/{}", proj_a_id),
+        format!("/api/projects/{}/export.zip", proj_a_id),
+        format!("/api/projects/{}/pdf", proj_a_id),
+    ] {
+        let r = guest1.get(srv.url(&blocked)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "expected revoked 403 on {}", blocked);
+    }
+}
+
+#[tokio::test]
+async fn test_yrs_crdt_convergence_after_disconnect_and_server_restart() {
+    let tmp_db = NamedTempFile::new().unwrap();
+    let db_path = tmp_db.path().to_path_buf();
+
+    // Start Server Instance 1
+    let db1 = Database::open(&db_path).unwrap();
+    let srv1 = TestServer::start_with_db(db1).await;
+    let owner = client_with_cookies();
+    let guest = client_with_cookies();
+
+    let created: Value = owner
+        .post(srv1.url("/api/projects"))
+        .json(&json!({ "title": "CRDT Test", "owner_name": "Alice", "template": "blank" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+    let owner_token = created["member_token"].as_str().unwrap().to_string();
+
+    let inv: Value = owner
+        .post(srv1.url(&format!("/api/projects/{}/invites", project_id)))
+        .json(&json!({ "label": "Peer", "expires_in_seconds": 3600 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let joined: Value = guest
+        .post(srv1.url(&format!("/api/invites/{}/redeem", inv["token"].as_str().unwrap())))
+        .json(&json!({ "display_name": "Bob" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_token = joined["member_token"].as_str().unwrap().to_string();
+
+    let files_resp: Value = owner
+        .get(srv1.url(&format!("/api/projects/{}/files", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let file_id = files_resp["files"][0]["id"].as_str().unwrap().to_string();
+
+    // Connect both Alice and Bob over WebSocket
+    let (mut ws_alice, _) = connect_async(srv1.ws_url(&format!(
+        "/ws/projects/{}?token={}",
+        project_id, owner_token
+    )))
+    .await
+    .unwrap();
+    let (mut ws_bob, _) = connect_async(srv1.ws_url(&format!(
+        "/ws/projects/{}?token={}",
+        project_id, bob_token
+    )))
+    .await
+    .unwrap();
+
+    let doc_alice = Doc::with_client_id(1001);
+    let doc_bob = Doc::with_client_id(2002);
+    let _ = doc_alice.get_or_insert_text("content");
+    let _ = doc_bob.get_or_insert_text("content");
+
+    // Helper to subscribe and apply sync_state
+    async fn subscribe_doc(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        doc: &Doc,
+        file_id: &str,
+    ) -> StateVector {
+        let sv = doc.transact().state_vector().encode_v1();
+        ws.send(WsMsg::Text(
+            json!({
+                "type": "subscribe_file",
+                "file_id": file_id,
+                "state_vector_b64": B64.encode(sv),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let WsMsg::Text(txt) = msg {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "sync_state" && v["file_id"] == file_id {
+                    let diff = B64.decode(v["update_b64"].as_str().unwrap()).unwrap();
+                    let u = Update::decode_v1(&diff).unwrap();
+                    doc.transact_mut().apply_update(u).unwrap();
+                    let server_sv_bytes = B64.decode(v["server_sv_b64"].as_str().unwrap()).unwrap();
+                    return StateVector::decode_v1(&server_sv_bytes).unwrap();
+                }
+            }
+        }
+    }
+
+    subscribe_doc(&mut ws_alice, &doc_alice, &file_id).await;
+    subscribe_doc(&mut ws_bob, &doc_bob, &file_id).await;
+
+    let initial_text = doc_alice.get_or_insert_text("content").get_string(&doc_alice.transact());
+    assert_eq!(
+        initial_text,
+        doc_bob.get_or_insert_text("content").get_string(&doc_bob.transact())
+    );
+
+    // Bob goes OFFLINE!
+    ws_bob.close(None).await.unwrap();
+    drop(ws_bob);
+
+    // Find target line index inside the same paragraph line
+    let target_pos = initial_text.find("Write your first paragraph here.").unwrap() as u32;
+
+    // Alice edits the line while online and waits for SQLite persist-before-ack
+    let sv_before_alice = doc_alice.transact().state_vector();
+    {
+        let ytext = doc_alice.get_or_insert_text("content");
+        let mut txn = doc_alice.transact_mut();
+        ytext.insert(&mut txn, target_pos, "[ALICE-EDIT] ");
+    }
+    let alice_update = doc_alice.transact().encode_state_as_update_v1(&sv_before_alice);
+    ws_alice
+        .send(WsMsg::Text(
+            json!({
+                "type": "doc_update",
+                "file_id": file_id,
+                "update_b64": B64.encode(&alice_update),
+                "client_msg_id": "alice-1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    // Wait for explicit ack
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws_alice.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let WsMsg::Text(txt) = msg {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "ack" && v["client_msg_id"] == "alice-1" {
+                assert!(v["revision"].as_i64().unwrap() >= 2);
+                break;
+            }
+        }
+    }
+
+    // Bob edits the EXACT SAME line OFFLINE (simulating local IndexedDB edit)
+    {
+        let ytext = doc_bob.get_or_insert_text("content");
+        let mut txn = doc_bob.transact_mut();
+        ytext.insert(&mut txn, target_pos + 32, " [BOB-OFFLINE-EDIT]");
+    }
+
+    // Bob reconnects, syncs server state, and pushes offline CRDT delta!
+    let (mut ws_bob2, _) = connect_async(srv1.ws_url(&format!(
+        "/ws/projects/{}?token={}",
+        project_id, bob_token
+    )))
+    .await
+    .unwrap();
+    let server_sv = subscribe_doc(&mut ws_bob2, &doc_bob, &file_id).await;
+    let bob_missing = doc_bob.transact().encode_state_as_update_v1(&server_sv);
+    assert!(bob_missing.len() > 2);
+
+    ws_bob2
+        .send(WsMsg::Text(
+            json!({
+                "type": "doc_update",
+                "file_id": file_id,
+                "update_b64": B64.encode(&bob_missing),
+                "client_msg_id": "bob-offline-1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    // Wait for Bob's ack
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws_bob2.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let WsMsg::Text(txt) = msg {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "ack" && v["client_msg_id"] == "bob-offline-1" {
+                break;
+            }
+        }
+    }
+
+    // Alice receives Bob's broadcast doc_update and applies it
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws_alice.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let WsMsg::Text(txt) = msg {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "doc_update" && v["file_id"] == file_id {
+                let bytes = B64.decode(v["update_b64"].as_str().unwrap()).unwrap();
+                let u = Update::decode_v1(&bytes).unwrap();
+                doc_alice.transact_mut().apply_update(u).unwrap();
+                break;
+            }
+        }
+    }
+
+    let alice_final = doc_alice.get_or_insert_text("content").get_string(&doc_alice.transact());
+    let bob_final = doc_bob.get_or_insert_text("content").get_string(&doc_bob.transact());
+    assert_eq!(alice_final, bob_final);
+    assert!(alice_final.contains("[ALICE-EDIT]"));
+    assert!(alice_final.contains("[BOB-OFFLINE-EDIT]"));
+
+    // Shut down Server 1 and restart Server 2 on the SAME SQLite file!
+    drop(ws_alice);
+    drop(ws_bob2);
+    drop(srv1);
+
+    let db2 = Database::open(&db_path).unwrap();
+    let srv2 = TestServer::start_with_db(db2).await;
+
+    let file_after_restart: Value = Client::new()
+        .get(srv2.url(&format!("/api/projects/{}/files/{}", project_id, file_id)))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(file_after_restart["content"].as_str().unwrap(), alice_final);
+
+    // Also verify a fresh WebSocket client gets the exact converged CRDT state after restart
+    let (mut ws_fresh, _) = connect_async(srv2.ws_url(&format!(
+        "/ws/projects/{}?token={}",
+        project_id, owner_token
+    )))
+    .await
+    .unwrap();
+    let doc_fresh = Doc::with_client_id(3003);
+    let _ = doc_fresh.get_or_insert_text("content");
+    subscribe_doc(&mut ws_fresh, &doc_fresh, &file_id).await;
+    assert_eq!(
+        doc_fresh.get_or_insert_text("content").get_string(&doc_fresh.transact()),
+        alice_final
+    );
+}
+
+#[tokio::test]
+async fn test_revoked_member_live_websocket_closes_immediately() {
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+    let guest = client_with_cookies();
+
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({ "title": "Kick Test", "owner_name": "Alice" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+    let inv: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/invites", project_id)))
+        .json(&json!({ "expires_in_seconds": 3600 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let joined: Value = guest
+        .post(srv.url(&format!("/api/invites/{}/redeem", inv["token"].as_str().unwrap())))
+        .json(&json!({ "display_name": "Eve" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let eve_id = joined["member"]["id"].as_str().unwrap().to_string();
+    let eve_token = joined["member_token"].as_str().unwrap().to_string();
+
+    let (mut ws_eve, _) = connect_async(srv.ws_url(&format!(
+        "/ws/projects/{}?token={}",
+        project_id, eve_token
+    )))
+    .await
+    .unwrap();
+
+    // Wait for initial welcome frame
+    let first = tokio::time::timeout(Duration::from_secs(3), ws_eve.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first, WsMsg::Text(_)));
+
+    // Owner revokes Eve while her WebSocket is open
+    let rev = owner
+        .delete(srv.url(&format!("/api/projects/{}/members/{}", project_id, eve_id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev.status(), StatusCode::OK);
+
+    // Assert Eve receives revoked notice and her live WS closes with 4003
+    let mut saw_revoked = false;
+    let mut saw_close_4003 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(2), ws_eve.next()).await {
+            Ok(Some(Ok(WsMsg::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "revoked" {
+                    saw_revoked = true;
+                }
+            }
+            Ok(Some(Ok(WsMsg::Close(frame)))) => {
+                if let Some(cf) = frame
+                    && cf.code == tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(4003)
+                {
+                    saw_close_4003 = true;
+                }
+                break;
+            }
+            Ok(None) => break,
+            _ => break,
+        }
+    }
+    assert!(saw_revoked, "expected revoked JSON event before WS close");
+    assert!(saw_close_4003, "expected WS close code 4003 on member revocation");
+
+    // Reconnecting WS must be rejected with HTTP 403
+    let reconnect = connect_async(srv.ws_url(&format!(
+        "/ws/projects/{}?token={}",
+        project_id, eve_token
+    )))
+    .await;
+    assert!(reconnect.is_err());
+}
+
+#[tokio::test]
+async fn test_zip_round_trip_byte_for_byte_and_security_validation() {
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+
+    // Realistic binary PNG header + random non-UTF8 payload
+    let fake_png: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF, 0xFE, 0x42, 0x99, 0x11,
+    ];
+    let originals: Vec<(String, Vec<u8>)> = vec![
+        (
+            "paper.tex".to_string(),
+            b"\\documentclass{article}\n\\begin{document}\n\\input{sections/intro}\n\\end{document}\n".to_vec(),
+        ),
+        (
+            "sections/intro.tex".to_string(),
+            b"\\section{Intro}\nHello binary asset!\n".to_vec(),
+        ),
+        (
+            "refs/bib.bib".to_string(),
+            b"@book{k, title={T}, author={A}, year={2026}}\n".to_vec(),
+        ),
+        ("figures/plot.png".to_string(), fake_png.clone()),
+    ];
+
+    let zip_bytes = build_project_zip(&originals).unwrap();
+    let form = multipart::Form::new()
+        .text("title", "ZIP Roundtrip")
+        .text("owner_name", "Alice")
+        .part(
+            "file",
+            multipart::Part::bytes(zip_bytes)
+                .file_name("roundtrip.zip")
+                .mime_str("application/zip")
+                .unwrap(),
+        );
+
+    let import_resp = owner
+        .post(srv.url("/api/projects/import-zip"))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(import_resp.status(), StatusCode::CREATED);
+    let imported: Value = import_resp.json().await.unwrap();
+    let project_id = imported["project"]["id"].as_str().unwrap();
+    // Auto-detected main file should be paper.tex
+    assert_eq!(imported["project"]["main_file"].as_str().unwrap(), "paper.tex");
+
+    // Export ZIP and verify byte-for-byte identity for EVERY entry
+    let export_bytes = owner
+        .get(srv.url(&format!("/api/projects/{}/export.zip", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+
+    let mut archive = ZipArchive::new(Cursor::new(export_bytes)).unwrap();
+    assert_eq!(archive.len(), originals.len());
+    let mut exported_map: HashMap<String, Vec<u8>> = HashMap::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut buf).unwrap();
+        exported_map.insert(name, buf);
+    }
+    for (path, orig_bytes) in &originals {
+        assert_eq!(
+            exported_map.get(path).expect("missing exported entry"),
+            orig_bytes,
+            "byte mismatch on {}",
+            path
+        );
+    }
+
+    // Security check: path traversal ZIP must be rejected with 400
+    let evil_zip = build_project_zip(&[("../escape.tex".to_string(), b"bad".to_vec())]).unwrap();
+    let evil_form = multipart::Form::new().part(
+        "file",
+        multipart::Part::bytes(evil_zip)
+            .file_name("evil.zip")
+            .mime_str("application/zip")
+            .unwrap(),
+    );
+    let evil_resp = owner
+        .post(srv.url("/api/projects/import-zip"))
+        .multipart(evil_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_pdf_compilation_last_good_pdf_stale_revision_and_clickable_errors() {
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({ "title": "Build Pipeline", "owner_name": "Alice", "template": "article" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+    // 1. Initial successful build (using deterministic builtin engine)
+    let build1: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/builds", project_id)))
+        .json(&json!({ "engine": "builtin" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(build1["build"]["status"], "succeeded");
+    assert_eq!(build1["build"]["source_revision"], 1);
+    assert_eq!(build1["project"]["last_good_revision"], 1);
+
+    let pdf_resp1 = owner
+        .get(srv.url(&format!("/api/projects/{}/pdf", project_id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf_resp1.status(), StatusCode::OK);
+    assert_eq!(pdf_resp1.headers()["x-rustlatex-build-revision"], "1");
+    assert_eq!(pdf_resp1.headers()["x-rustlatex-current-revision"], "1");
+    let pdf1_bytes = pdf_resp1.bytes().await.unwrap();
+    assert!(pdf1_bytes.starts_with(b"%PDF-1.4"));
+    assert!(pdf1_bytes.ends_with(b"%%EOF\n"));
+
+    // 2. Edit main.tex to introduce an intentional syntax error on line 5
+    let broken_tex = "\\documentclass{article}\n\\begin{document}\n\\section{Broken}\n\\begin{itemize}\n  \\item Missing end itemize!\n\\end{document}\n";
+    let upd = owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "main.tex", "content": broken_tex }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upd.status(), StatusCode::CREATED);
+
+    // Before compiling, PDF headers should reflect stale revision (build=1, current=2)
+    let stale_pdf = owner
+        .get(srv.url(&format!("/api/projects/{}/pdf", project_id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_pdf.headers()["x-rustlatex-build-revision"], "1");
+    assert_eq!(stale_pdf.headers()["x-rustlatex-current-revision"], "2");
+
+    // 3. Compile broken document -> fails with clickable file:line diagnostic, KEEPS last-good PDF!
+    let build2: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/builds", project_id)))
+        .json(&json!({ "engine": "builtin" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(build2["build"]["status"], "failed");
+    assert_eq!(build2["build"]["source_revision"], 2);
+    assert_eq!(build2["project"]["last_good_revision"], 1);
+    let diags = build2["build"]["diagnostics"].as_array().unwrap();
+    assert!(!diags.is_empty());
+    assert!(diags.iter().any(|d| d["file"] == "main.tex" && d["line"].as_u64().is_some()));
+
+    // Last-good PDF from rev #1 is still served intact!
+    let pdf_after_fail = owner
+        .get(srv.url(&format!("/api/projects/{}/pdf", project_id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf_after_fail.status(), StatusCode::OK);
+    assert_eq!(pdf_after_fail.headers()["x-rustlatex-build-revision"], "1");
+    assert_eq!(pdf_after_fail.bytes().await.unwrap(), pdf1_bytes);
+
+    // 4. Verify external TeX/Tectonic log parser extracts file:line and engine incompatibility hints
+    let sample_log = "\
+error: ./sections/intro.tex:18: Undefined control sequence \\foo
+! Missing $ inserted.
+l.42 \\alpha + beta
+LaTeX Warning: Reference `sec:missing' on page 1 undefined on input line 55.
+Fatal Package fontspec Error: The fontspec package requires either XeTeX or LuaTeX.
+";
+    let known: HashSet<String> = ["main.tex", "sections/intro.tex"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let parsed = parse_tex_log(sample_log, "main.tex", &known);
+    assert!(parsed.iter().any(|d| d.file == "sections/intro.tex" && d.line == Some(18)));
+    assert!(parsed.iter().any(|d| d.line == Some(42) && d.message.contains("Missing $")));
+    assert!(parsed.iter().any(|d| d.severity == "warning" && d.line == Some(55)));
+    assert!(parsed.iter().any(|d| d.message.contains("Engine incompatibility")));
+}
+
+#[tokio::test]
+async fn test_snapshots_diff_restore_and_comments() {
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({ "title": "History Test", "owner_name": "Alice", "template": "blank" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+    // Create named snapshot
+    let snap: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/snapshots", project_id)))
+        .json(&json!({ "label": "Milestone v1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let snap_id = snap["snapshot"]["id"].as_str().unwrap().to_string();
+
+    // Edit main.tex
+    let edited = "\\documentclass{article}\n\\begin{document}\nUpdated paragraph!\n\\end{document}\n";
+    owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "main.tex", "content": edited }))
+        .send()
+        .await
+        .unwrap();
+
+    // Diff snapshot against current workspace
+    let diff: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/snapshots/{}/diff", project_id, snap_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let diff_files = diff["files"].as_array().unwrap();
+    assert_eq!(diff_files.len(), 1);
+    assert_eq!(diff_files[0]["path"], "main.tex");
+    assert!(diff_files[0]["additions"].as_u64().unwrap() >= 1);
+
+    // Restore snapshot
+    let rest: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/snapshots/{}/restore", project_id, snap_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rest["restored"], true);
+
+    // Verify diff is now empty (exact match with restored snapshot)
+    let diff_after: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/snapshots/{}/diff", project_id, snap_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diff_after["files"].as_array().unwrap().len(), 0);
+
+    // Collaborative comments CRUD
+    let c: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/comments", project_id)))
+        .json(&json!({ "file_path": "main.tex", "line_number": 6, "body": "Please expand intro" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cid = c["comment"]["id"].as_str().unwrap();
+
+    let resolved: Value = owner
+        .patch(srv.url(&format!("/api/projects/{}/comments/{}", project_id, cid)))
+        .json(&json!({ "resolved": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resolved["comment"]["resolved"], true);
+
+    let del = owner
+        .delete(srv.url(&format!("/api/projects/{}/comments/{}", project_id, cid)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+}

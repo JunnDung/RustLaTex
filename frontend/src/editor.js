@@ -1,0 +1,820 @@
+import { EditorState } from '@codemirror/state';
+import {
+  EditorView,
+  keymap,
+  lineNumbers,
+  highlightActiveLineGutter,
+  highlightActiveLine,
+  drawSelection,
+  dropCursor,
+  rectangularSelection,
+  crosshairCursor,
+} from '@codemirror/view';
+import { defaultKeymap, indentWithTab } from '@codemirror/commands';
+import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
+import {
+  StreamLanguage,
+  HighlightStyle,
+  syntaxHighlighting,
+  bracketMatching,
+  foldGutter,
+  indentOnInput,
+} from '@codemirror/language';
+import { tags } from '@lezer/highlight';
+import { autocompletion, snippetCompletion } from '@codemirror/autocomplete';
+import { linter, lintGutter } from '@codemirror/lint';
+import * as Y from 'yjs';
+import { IndexeddbPersistence } from 'y-indexeddb';
+import * as awarenessProtocol from 'y-protocols/awareness';
+import { yCollab, yUndoManagerKeymap } from 'y-codemirror.next';
+
+// ---------------- Base64 helpers for Yjs binary updates ----------------
+
+export function uint8ToBase64(bytes) {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+export function base64ToUint8(b64) {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+// ---------------- Lightweight LaTeX Syntax Highlighter ----------------
+
+const latexStreamMode = StreamLanguage.define({
+  startState() {
+    return { inMath: false };
+  },
+  token(stream, state) {
+    if (stream.peek() === '%') {
+      stream.skipToEnd();
+      return 'comment';
+    }
+    if (stream.match('$$')) {
+      state.inMath = !state.inMath;
+      return 'string';
+    }
+    if (stream.peek() === '$') {
+      stream.next();
+      state.inMath = !state.inMath;
+      return 'string';
+    }
+    if (stream.match(/\\(?:begin|end)\{[^}]*\}/)) {
+      return 'keyword';
+    }
+    if (stream.match(/\\(?:part|chapter|section|subsection|subsubsection|paragraph)\*?/)) {
+      return 'heading';
+    }
+    if (stream.match(/\\[a-zA-Z@]+\*?/) || stream.match(/\\[^a-zA-Z\s]/)) {
+      return state.inMath ? 'string' : 'tagName';
+    }
+    if (stream.peek() === '{' || stream.peek() === '}' || stream.peek() === '[' || stream.peek() === ']') {
+      stream.next();
+      return 'bracket';
+    }
+    stream.next();
+    return state.inMath ? 'string' : null;
+  },
+});
+
+const latexHighlightStyle = HighlightStyle.define([
+  { tag: tags.comment, class: 'tok-tex-comment' },
+  { tag: tags.keyword, class: 'tok-tex-env' },
+  { tag: tags.heading, class: 'tok-tex-section' },
+  { tag: tags.tagName, class: 'tok-tex-cmd' },
+  { tag: tags.string, class: 'tok-tex-math' },
+  { tag: tags.bracket, class: 'tok-tex-brace' },
+]);
+
+// ---------------- Rich LaTeX Snippets & Project-Wide Autocomplete ----------------
+
+const LATEX_SNIPPETS = [
+  snippetCompletion('\\section{${Title}}\n\\label{sec:${label}}\n${}', { label: '\\section', detail: 'Numbered section', type: 'keyword' }),
+  snippetCompletion('\\subsection{${Title}}\n${}', { label: '\\subsection', detail: 'Numbered subsection', type: 'keyword' }),
+  snippetCompletion('\\subsubsection{${Title}}\n${}', { label: '\\subsubsection', detail: 'Sub-subsection', type: 'keyword' }),
+  snippetCompletion('\\begin{equation}\n\\label{eq:${label}}\n  ${E = mc^2}\n\\end{equation}', { label: '\\begin{equation}', detail: 'Numbered equation', type: 'keyword' }),
+  snippetCompletion('\\begin{align}\n  ${a} &= ${b} \\\\\n  ${c} &= ${d}\n\\end{align}', { label: '\\begin{align}', detail: 'Aligned equations', type: 'keyword' }),
+  snippetCompletion('\\begin{itemize}\n  \\item ${First item}\n  \\item ${Second item}\n\\end{itemize}', { label: '\\begin{itemize}', detail: 'Bulleted list', type: 'keyword' }),
+  snippetCompletion('\\begin{enumerate}\n  \\item ${First item}\n  \\item ${Second item}\n\\end{enumerate}', { label: '\\begin{enumerate}', detail: 'Numbered list', type: 'keyword' }),
+  snippetCompletion('\\begin{figure}[h]\n\\centering\n\\includegraphics[width=0.8\\linewidth]{${image}}\n\\caption{${Caption}}\n\\label{fig:${label}}\n\\end{figure}', { label: '\\begin{figure}', detail: 'Figure with caption', type: 'keyword' }),
+  snippetCompletion('\\begin{table}[h]\n\\centering\n\\caption{${Caption}}\n\\label{tab:${label}}\n\\begin{tabular}{lcc}\n\\toprule\n${Col 1} & ${Col 2} & ${Col 3} \\\\\n\\midrule\n${A} & ${1} & ${2} \\\\\n\\bottomrule\n\\end{tabular}\n\\end{table}', { label: '\\begin{table}', detail: 'Booktabs table', type: 'keyword' }),
+  snippetCompletion('\\begin{abstract}\n${Summary text}\n\\end{abstract}', { label: '\\begin{abstract}', detail: 'Abstract block', type: 'keyword' }),
+  snippetCompletion('\\begin{verbatim}\n${code}\n\\end{verbatim}', { label: '\\begin{verbatim}', detail: 'Code / verbatim', type: 'keyword' }),
+  snippetCompletion('\\begin{quote}\n${Quoted text}\n\\end{quote}', { label: '\\begin{quote}', detail: 'Block quote', type: 'keyword' }),
+  snippetCompletion('\\textbf{${text}}', { label: '\\textbf', detail: 'Bold text', type: 'function' }),
+  snippetCompletion('\\textit{${text}}', { label: '\\textit', detail: 'Italic text', type: 'function' }),
+  snippetCompletion('\\texttt{${code}}', { label: '\\texttt', detail: 'Monospace text', type: 'function' }),
+  snippetCompletion('\\emph{${text}}', { label: '\\emph', detail: 'Emphasized text', type: 'function' }),
+  snippetCompletion('\\underline{${text}}', { label: '\\underline', detail: 'Underlined text', type: 'function' }),
+  snippetCompletion('\\href{${https://}}{${label}}', { label: '\\href', detail: 'Hyperlink', type: 'function' }),
+  snippetCompletion('\\frac{${num}}{${den}}', { label: '\\frac', detail: 'Fraction', type: 'function' }),
+  snippetCompletion('\\sqrt{${x}}', { label: '\\sqrt', detail: 'Square root', type: 'function' }),
+  snippetCompletion('\\sum_{${i=1}}^{${n}} ${}', { label: '\\sum', detail: 'Summation', type: 'function' }),
+  snippetCompletion('\\int_{${a}}^{${b}} ${} \\, dx', { label: '\\int', detail: 'Integral', type: 'function' }),
+  snippetCompletion('\\lim_{${x \\to \\infty}} ${}', { label: '\\lim', detail: 'Limit', type: 'function' }),
+  snippetCompletion('\\cite{${key}}', { label: '\\cite', detail: 'Citation from .bib', type: 'function' }),
+  snippetCompletion('\\ref{${label}}', { label: '\\ref', detail: 'Cross-reference', type: 'function' }),
+  snippetCompletion('\\eqref{${eq:label}}', { label: '\\eqref', detail: 'Equation reference', type: 'function' }),
+  snippetCompletion('\\label{${key}}', { label: '\\label', detail: 'Define anchor label', type: 'function' }),
+  snippetCompletion('\\input{${sections/file}}', { label: '\\input', detail: 'Include .tex file', type: 'function' }),
+  snippetCompletion('\\includegraphics[width=0.8\\linewidth]{${file}}', { label: '\\includegraphics', detail: 'Insert image', type: 'function' }),
+  snippetCompletion('\\usepackage{${package}}', { label: '\\usepackage', detail: 'Import LaTeX package', type: 'keyword' }),
+  snippetCompletion('\\newcommand{\\${cmd}}[1]{${definition}}', { label: '\\newcommand', detail: 'Custom macro', type: 'keyword' }),
+  snippetCompletion('\\alpha', { label: '\\alpha', detail: 'α', type: 'constant' }),
+  snippetCompletion('\\beta', { label: '\\beta', detail: 'β', type: 'constant' }),
+  snippetCompletion('\\gamma', { label: '\\gamma', detail: 'γ', type: 'constant' }),
+  snippetCompletion('\\delta', { label: '\\delta', detail: 'δ', type: 'constant' }),
+  snippetCompletion('\\epsilon', { label: '\\epsilon', detail: 'ε', type: 'constant' }),
+  snippetCompletion('\\theta', { label: '\\theta', detail: 'θ', type: 'constant' }),
+  snippetCompletion('\\lambda', { label: '\\lambda', detail: 'λ', type: 'constant' }),
+  snippetCompletion('\\mu', { label: '\\mu', detail: 'μ', type: 'constant' }),
+  snippetCompletion('\\pi', { label: '\\pi', detail: 'π', type: 'constant' }),
+  snippetCompletion('\\sigma', { label: '\\sigma', detail: 'σ', type: 'constant' }),
+  snippetCompletion('\\omega', { label: '\\omega', detail: 'ω', type: 'constant' }),
+  snippetCompletion('\\infty', { label: '\\infty', detail: '∞', type: 'constant' }),
+  snippetCompletion('\\partial', { label: '\\partial', detail: '∂', type: 'constant' }),
+  snippetCompletion('\\nabla', { label: '\\nabla', detail: '∇', type: 'constant' }),
+  snippetCompletion('\\forall', { label: '\\forall', detail: '∀', type: 'constant' }),
+  snippetCompletion('\\exists', { label: '\\exists', detail: '∃', type: 'constant' }),
+  snippetCompletion('\\in', { label: '\\in', detail: '∈', type: 'constant' }),
+  snippetCompletion('\\subset', { label: '\\subset', detail: '⊂', type: 'constant' }),
+  snippetCompletion('\\leq', { label: '\\leq', detail: '≤', type: 'constant' }),
+  snippetCompletion('\\geq', { label: '\\geq', detail: '≥', type: 'constant' }),
+  snippetCompletion('\\neq', { label: '\\neq', detail: '≠', type: 'constant' }),
+  snippetCompletion('\\approx', { label: '\\approx', detail: '≈', type: 'constant' }),
+  snippetCompletion('\\rightarrow', { label: '\\rightarrow', detail: '→', type: 'constant' }),
+  snippetCompletion('\\Rightarrow', { label: '\\Rightarrow', detail: '⇒', type: 'constant' }),
+];
+
+function createLatexCompleter(getProjectMeta) {
+  return (context) => {
+    const meta = getProjectMeta();
+
+    // 1. Inside \cite{...}
+    const citeMatch = context.matchBefore(/\\cite(?:\[[^\]]*\])?\{[^}]*$/);
+    if (citeMatch) {
+      const lastComma = citeMatch.text.lastIndexOf(',');
+      const braceIdx = citeMatch.text.lastIndexOf('{');
+      const startOffset = Math.max(lastComma, braceIdx) + 1;
+      const from = citeMatch.from + startOffset;
+      const options = meta.citations.map((c) => ({
+        label: c.key,
+        detail: `${c.author || ''} (${c.year || ''})`.trim(),
+        info: c.title,
+        type: 'variable',
+      }));
+      if (options.length > 0) {
+        return { from, options, validFor: /^[^,}]*$/ };
+      }
+    }
+
+    // 2. Inside \ref{...} or \eqref{...}
+    const refMatch = context.matchBefore(/\\(?:eq)?ref\{[^}]*$/);
+    if (refMatch) {
+      const from = refMatch.from + refMatch.text.lastIndexOf('{') + 1;
+      const options = meta.labels.map((l) => ({
+        label: l.key,
+        detail: `${l.file}:${l.line}`,
+        type: 'variable',
+      }));
+      if (options.length > 0) {
+        return { from, options, validFor: /^[^}]*$/ };
+      }
+    }
+
+    // 3. Inside \input{...} or \include{...}
+    const inputMatch = context.matchBefore(/\\(?:input|include)\{[^}]*$/);
+    if (inputMatch) {
+      const from = inputMatch.from + inputMatch.text.lastIndexOf('{') + 1;
+      const options = meta.texFiles.map((p) => ({
+        label: p.replace(/\.tex$/i, ''),
+        detail: p,
+        type: 'text',
+      }));
+      if (options.length > 0) {
+        return { from, options, validFor: /^[^}]*$/ };
+      }
+    }
+
+    // 4. Inside \includegraphics{...}
+    const imgMatch = context.matchBefore(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*$/);
+    if (imgMatch) {
+      const from = imgMatch.from + imgMatch.text.lastIndexOf('{') + 1;
+      const options = meta.imageFiles.map((p) => ({
+        label: p,
+        detail: 'image asset',
+        type: 'text',
+      }));
+      if (options.length > 0) {
+        return { from, options, validFor: /^[^}]*$/ };
+      }
+    }
+
+    // 5. LaTeX commands starting with \
+    const cmdMatch = context.matchBefore(/\\[a-zA-Z{}]*$/);
+    if (!cmdMatch && !context.explicit) return null;
+    if (cmdMatch && cmdMatch.from === cmdMatch.to && !context.explicit) return null;
+    return {
+      from: cmdMatch ? cmdMatch.from : context.pos,
+      options: LATEX_SNIPPETS,
+      validFor: /^\\[a-zA-Z{}]*$/,
+    };
+  };
+}
+
+// ---------------- Real-time Client-Side LaTeX Linter ----------------
+
+function createLatexLinter(getProjectMeta) {
+  return linter((view) => {
+    const diagnostics = [];
+    const text = view.state.doc.toString();
+    const lines = text.split('\n');
+    const meta = getProjectMeta();
+    const labelSet = new Set(meta.labels.map((l) => l.key));
+    const citeSet = new Set(meta.citations.map((c) => c.key));
+
+    const envStack = [];
+    let braceDepth = 0;
+    let lastOpenBraceOffset = 0;
+    let inVerbatim = false;
+    let offset = 0;
+
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i];
+      const lineLen = raw.length;
+      const commentIdx = findUnescapedComment(raw);
+      const active = commentIdx >= 0 ? raw.slice(0, commentIdx) : raw;
+
+      if (inVerbatim) {
+        if (active.includes('\\end{verbatim}') || active.includes('\\end{lstlisting}')) {
+          inVerbatim = false;
+          if (envStack.length && (envStack[envStack.length - 1].env === 'verbatim' || envStack[envStack.length - 1].env === 'lstlisting')) {
+            envStack.pop();
+          }
+        }
+        offset += lineLen + 1;
+        continue;
+      }
+
+      // Check braces
+      for (let c = 0; c < active.length; c++) {
+        if (active[c] === '\\') {
+          c++;
+          continue;
+        }
+        if (active[c] === '{') {
+          braceDepth++;
+          lastOpenBraceOffset = offset + c;
+        } else if (active[c] === '}') {
+          if (braceDepth === 0) {
+            diagnostics.push({
+              from: offset + c,
+              to: offset + c + 1,
+              severity: 'error',
+              message: "Unexpected closing '}' without matching '{'",
+            });
+          } else {
+            braceDepth--;
+          }
+        }
+      }
+
+      // Check environments
+      const envRegex = /\\(begin|end)\{([^}]+)\}/g;
+      let m;
+      while ((m = envRegex.exec(active)) !== null) {
+        const kind = m[1];
+        const env = m[2].trim();
+        const from = offset + m.index;
+        const to = from + m[0].length;
+        if (kind === 'begin') {
+          if (env === 'verbatim' || env === 'lstlisting') inVerbatim = true;
+          envStack.push({ env, from, to });
+        } else {
+          if (envStack.length === 0) {
+            diagnostics.push({
+              from,
+              to,
+              severity: 'error',
+              message: `Unexpected \\end{${env}} without matching \\begin`,
+            });
+          } else {
+            const top = envStack.pop();
+            if (top.env !== env) {
+              diagnostics.push({
+                from,
+                to,
+                severity: 'error',
+                message: `\\end{${env}} does not match open \\begin{${top.env}}`,
+              });
+            }
+          }
+        }
+      }
+
+      // Check undefined \ref / \eqref
+      if (labelSet.size > 0) {
+        const refRegex = /\\(?:eq)?ref\{([^}]+)\}/g;
+        while ((m = refRegex.exec(active)) !== null) {
+          const key = m[1].trim();
+          if (!labelSet.has(key)) {
+            diagnostics.push({
+              from: offset + m.index,
+              to: offset + m.index + m[0].length,
+              severity: 'warning',
+              message: `Label '${key}' is not defined in this project`,
+            });
+          }
+        }
+      }
+
+      // Check undefined \cite
+      if (citeSet.size > 0) {
+        const citeRegex = /\\cite(?:\[[^\]]*\])?\{([^}]+)\}/g;
+        while ((m = citeRegex.exec(active)) !== null) {
+          const keys = m[1].split(',').map((s) => s.trim()).filter(Boolean);
+          for (const k of keys) {
+            if (!citeSet.has(k)) {
+              diagnostics.push({
+                from: offset + m.index,
+                to: offset + m.index + m[0].length,
+                severity: 'warning',
+                message: `Citation '${k}' not found in .bib files`,
+              });
+            }
+          }
+        }
+      }
+
+      offset += lineLen + 1;
+    }
+
+    for (const unclosed of envStack) {
+      diagnostics.push({
+        from: unclosed.from,
+        to: unclosed.to,
+        severity: 'error',
+        message: `Unclosed environment \\begin{${unclosed.env}}`,
+      });
+    }
+
+    if (braceDepth > 0 && lastOpenBraceOffset < text.length) {
+      diagnostics.push({
+        from: lastOpenBraceOffset,
+        to: Math.min(lastOpenBraceOffset + 1, text.length),
+        severity: 'error',
+        message: `Unclosed '{' (${braceDepth} remaining)`,
+      });
+    }
+
+    return diagnostics;
+  }, { delay: 350 });
+}
+
+function findUnescapedComment(line) {
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === '%') {
+      let bs = 0;
+      let j = i - 1;
+      while (j >= 0 && line[j] === '\\') {
+        bs++;
+        j--;
+      }
+      if (bs % 2 === 0) return i;
+    }
+  }
+  return -1;
+}
+
+// ---------------- Academic Word Count ----------------
+
+export function countLatexWords(text) {
+  let body = text;
+  const startIdx = body.indexOf('\\begin{document}');
+  if (startIdx >= 0) body = body.slice(startIdx + 16);
+  const endIdx = body.indexOf('\\end{document}');
+  if (endIdx >= 0) body = body.slice(0, endIdx);
+
+  // Strip comments, math blocks, and LaTeX commands
+  body = body
+    .replace(/(^|[^\\])%.*$/gm, '$1')
+    .replace(/\$\$[\s\S]*?\$\$/g, ' ')
+    .replace(/\$[^$]*\$/g, ' ')
+    .replace(/\\(?:label|ref|eqref|cite|bibliography|bibliographystyle|input|include|includegraphics|begin|end)(?:\[[^\]]*\])?\{[^}]*\}/g, ' ')
+    .replace(/\\[a-zA-Z@]+\*?/g, ' ')
+    .replace(/[{}[\]~\\]/g, ' ');
+
+  const words = body.match(/[\p{L}\p{N}]+(?:[-'][\p{L}\p{N}]+)*/gu);
+  return words ? words.length : 0;
+}
+
+// ---------------- Collaborative File Session (Yjs + IndexedDB + CodeMirror 6) ----------------
+
+export class CollabEditorController {
+  constructor({
+    mountEl,
+    projectId,
+    member,
+    fileId,
+    filePath,
+    sendWs,
+    getProjectMeta,
+    onTextChange,
+    onCursorChange,
+    onSyncStateChange,
+    onCompileShortcut,
+    onCommandPaletteShortcut,
+  }) {
+    this.mountEl = mountEl;
+    this.projectId = projectId;
+    this.member = member;
+    this.fileId = fileId;
+    this.filePath = filePath;
+    this.sendWs = sendWs;
+    this.getProjectMeta = getProjectMeta;
+    this.onTextChange = onTextChange;
+    this.onCursorChange = onCursorChange;
+    this.onSyncStateChange = onSyncStateChange;
+    this.onCompileShortcut = onCompileShortcut;
+    this.onCommandPaletteShortcut = onCommandPaletteShortcut;
+
+    this.doc = new Y.Doc();
+    this.ytext = this.doc.getText('content');
+    this.awareness = new awarenessProtocol.Awareness(this.doc);
+    this.undoManager = new Y.UndoManager(this.ytext);
+    this.pendingAcks = new Map(); // clientMsgId -> { update, resolve }
+    this.syncResolvers = [];
+    this.destroyed = false;
+    this.idbReady = false;
+    this.wsSynced = false;
+    this.msgCounter = 0;
+
+    this.awareness.setLocalStateField('user', {
+      name: member.display_name,
+      color: member.color,
+      colorLight: member.color + '33',
+    });
+
+    const dbName = `rustlatex:${projectId}:${member.id}:${fileId}`;
+    this.idb = new IndexeddbPersistence(dbName, this.doc);
+
+    this.idb.whenSynced.then(() => {
+      if (this.destroyed) return;
+      this.idbReady = true;
+      this.onTextChange(this.ytext.toString());
+      this.requestServerSync();
+    });
+
+    this._onDocUpdate = (update, origin) => {
+      if (this.destroyed) return;
+      if (origin === 'remote' || origin === this.idb) {
+        this.onTextChange(this.ytext.toString());
+        return;
+      }
+      this.onTextChange(this.ytext.toString());
+      this.pushUpdateToServer(update);
+    };
+    this.doc.on('update', this._onDocUpdate);
+
+    this._onAwarenessUpdate = ({ added, updated, removed }, origin) => {
+      if (this.destroyed || origin === 'remote') return;
+      const changed = added.concat(updated).concat(removed);
+      if (!changed.includes(this.doc.clientID)) return;
+      const encoded = awarenessProtocol.encodeAwarenessUpdate(this.awareness, [this.doc.clientID]);
+      this.sendWs({
+        type: 'awareness_update',
+        file_id: this.fileId,
+        update_b64: uint8ToBase64(encoded),
+        client_id: this.doc.clientID,
+      });
+    };
+    this.awareness.on('update', this._onAwarenessUpdate);
+
+    this.view = this._mountCodeMirror();
+  }
+
+  _mountCodeMirror() {
+    this.mountEl.innerHTML = '';
+    const customKeys = keymap.of([
+      {
+        key: 'Mod-Enter',
+        run: () => {
+          this.onCompileShortcut?.();
+          return true;
+        },
+      },
+      {
+        key: 'Mod-s',
+        run: () => {
+          this.onCompileShortcut?.();
+          return true;
+        },
+      },
+      {
+        key: 'Mod-k',
+        run: () => {
+          this.onCommandPaletteShortcut?.();
+          return true;
+        },
+      },
+      {
+        key: 'Mod-b',
+        run: (view) => {
+          wrapSelection(view, '\\textbf{', '}');
+          return true;
+        },
+      },
+      {
+        key: 'Mod-i',
+        run: (view) => {
+          wrapSelection(view, '\\textit{', '}');
+          return true;
+        },
+      },
+      {
+        key: 'Mod-/',
+        run: (view) => {
+          toggleLatexComment(view);
+          return true;
+        },
+      },
+      {
+        key: 'Enter',
+        run: (view) => autoCloseBeginEnv(view),
+      },
+    ]);
+
+    const state = EditorState.create({
+      doc: this.ytext.toString(),
+      extensions: [
+        lineNumbers(),
+        highlightActiveLineGutter(),
+        highlightActiveLine(),
+        drawSelection(),
+        dropCursor(),
+        rectangularSelection(),
+        crosshairCursor(),
+        indentOnInput(),
+        bracketMatching(),
+        foldGutter(),
+        highlightSelectionMatches(),
+        EditorView.lineWrapping,
+        latexStreamMode,
+        syntaxHighlighting(latexHighlightStyle),
+        autocompletion({
+          override: [createLatexCompleter(this.getProjectMeta)],
+          activateOnTyping: true,
+        }),
+        createLatexLinter(this.getProjectMeta),
+        lintGutter(),
+        yCollab(this.ytext, this.awareness, { undoManager: this.undoManager }),
+        customKeys,
+        keymap.of([...yUndoManagerKeymap, ...defaultKeymap, ...searchKeymap, indentWithTab]),
+        EditorView.updateListener.of((u) => {
+          if (u.selectionSet || u.docChanged) {
+            const head = u.state.selection.main.head;
+            const line = u.state.doc.lineAt(head);
+            this.onCursorChange({
+              line: line.number,
+              col: head - line.from + 1,
+            });
+          }
+        }),
+      ],
+    });
+
+    return new EditorView({
+      state,
+      parent: this.mountEl,
+    });
+  }
+
+  requestServerSync() {
+    if (this.destroyed || !this.idbReady) return;
+    const sv = Y.encodeStateVector(this.doc);
+    this.sendWs({
+      type: 'subscribe_file',
+      file_id: this.fileId,
+      state_vector_b64: uint8ToBase64(sv),
+    });
+  }
+
+  handleServerSyncState(updateB64, serverSvB64) {
+    if (this.destroyed) return;
+    if (updateB64) {
+      const serverDiff = base64ToUint8(updateB64);
+      if (serverDiff.length > 0) {
+        Y.applyUpdate(this.doc, serverDiff, 'remote');
+      }
+    }
+    this.wsSynced = true;
+
+    // Push any local offline IndexedDB edits that the server does not yet have!
+    if (serverSvB64) {
+      const serverSv = base64ToUint8(serverSvB64);
+      const localMissing = Y.encodeStateAsUpdate(this.doc, serverSv);
+      // Empty Yjs v1 update is 2 bytes ([0, 0])
+      if (localMissing.length > 2) {
+        this.pushUpdateToServer(localMissing);
+      } else if (this.pendingAcks.size === 0) {
+        this.onSyncStateChange('synced');
+        this._resolveWaiters();
+      }
+    } else if (this.pendingAcks.size === 0) {
+      this.onSyncStateChange('synced');
+      this._resolveWaiters();
+    }
+
+    // Broadcast our awareness presence on this file
+    const encoded = awarenessProtocol.encodeAwarenessUpdate(this.awareness, [this.doc.clientID]);
+    this.sendWs({
+      type: 'awareness_update',
+      file_id: this.fileId,
+      update_b64: uint8ToBase64(encoded),
+      client_id: this.doc.clientID,
+    });
+  }
+
+  handleRemoteUpdate(updateB64) {
+    if (this.destroyed) return;
+    const bytes = base64ToUint8(updateB64);
+    if (bytes.length > 0) {
+      Y.applyUpdate(this.doc, bytes, 'remote');
+    }
+  }
+
+  handleRemoteAwareness(updateB64) {
+    if (this.destroyed) return;
+    try {
+      const bytes = base64ToUint8(updateB64);
+      awarenessProtocol.applyAwarenessUpdate(this.awareness, bytes, 'remote');
+    } catch {
+      // Ignore malformed ephemeral awareness frames
+    }
+  }
+
+  handleRemoveAwareness(clientIds) {
+    if (this.destroyed || !clientIds?.length) return;
+    try {
+      awarenessProtocol.removeAwarenessStates(this.awareness, clientIds, 'remote');
+    } catch {
+      // Ignore
+    }
+  }
+
+  pushUpdateToServer(update) {
+    const clientMsgId = `${this.doc.clientID}-${++this.msgCounter}-${Date.now()}`;
+    this.pendingAcks.set(clientMsgId, update);
+    const sent = this.sendWs({
+      type: 'doc_update',
+      file_id: this.fileId,
+      update_b64: uint8ToBase64(update),
+      client_msg_id: clientMsgId,
+    });
+    if (sent) {
+      this.onSyncStateChange('syncing');
+    } else {
+      this.onSyncStateChange('offline');
+    }
+  }
+
+  handleAck(clientMsgId) {
+    if (clientMsgId) {
+      this.pendingAcks.delete(clientMsgId);
+    }
+    if (this.pendingAcks.size === 0) {
+      this.onSyncStateChange('synced');
+      this._resolveWaiters();
+    }
+  }
+
+  handleDisconnected() {
+    this.wsSynced = false;
+  }
+
+  hasPendingEdits() {
+    return this.pendingAcks.size > 0;
+  }
+
+  waitForPersisted(timeoutMs = 6000) {
+    if (this.pendingAcks.size === 0 && this.wsSynced) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), timeoutMs);
+      this.syncResolvers.push(() => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
+  }
+
+  _resolveWaiters() {
+    const list = this.syncResolvers.splice(0, this.syncResolvers.length);
+    for (const fn of list) fn();
+  }
+
+  getText() {
+    return this.ytext.toString();
+  }
+
+  getCurrentLine() {
+    const head = this.view.state.selection.main.head;
+    return this.view.state.doc.lineAt(head).number;
+  }
+
+  jumpToLine(lineNumber) {
+    const doc = this.view.state.doc;
+    const clamped = Math.max(1, Math.min(lineNumber || 1, doc.lines));
+    const line = doc.line(clamped);
+    this.view.dispatch({
+      selection: { anchor: line.from },
+      effects: EditorView.scrollIntoView(line.from, { y: 'center' }),
+    });
+    this.view.focus();
+  }
+
+  insertText(snippet) {
+    const sel = this.view.state.selection.main;
+    this.view.dispatch({
+      changes: { from: sel.from, to: sel.to, insert: snippet },
+      selection: { anchor: sel.from + snippet.length },
+    });
+    this.view.focus();
+  }
+
+  wrapSelection(before, after) {
+    wrapSelection(this.view, before, after);
+  }
+
+  destroy() {
+    this.destroyed = true;
+    this.doc.off('update', this._onDocUpdate);
+    this.awareness.off('update', this._onAwarenessUpdate);
+    this._resolveWaiters();
+    this.awareness.destroy();
+    this.view.destroy();
+    this.idb.destroy();
+    this.doc.destroy();
+  }
+}
+
+function wrapSelection(view, before, after) {
+  const sel = view.state.selection.main;
+  const selected = view.state.sliceDoc(sel.from, sel.to);
+  const replacement = `${before}${selected}${after}`;
+  view.dispatch({
+    changes: { from: sel.from, to: sel.to, insert: replacement },
+    selection: {
+      anchor: sel.from + before.length,
+      head: sel.from + before.length + selected.length,
+    },
+  });
+  view.focus();
+}
+
+function toggleLatexComment(view) {
+  const { from, to } = view.state.selection.main;
+  const startLine = view.state.doc.lineAt(from).number;
+  const endLine = view.state.doc.lineAt(to).number;
+  const changes = [];
+  for (let ln = startLine; ln <= endLine; ln++) {
+    const line = view.state.doc.line(ln);
+    if (line.text.trimStart().startsWith('%')) {
+      const idx = line.text.indexOf('%');
+      const removeLen = line.text[idx + 1] === ' ' ? 2 : 1;
+      changes.push({ from: line.from + idx, to: line.from + idx + removeLen, insert: '' });
+    } else {
+      changes.push({ from: line.from, to: line.from, insert: '% ' });
+    }
+  }
+  view.dispatch({ changes });
+}
+
+function autoCloseBeginEnv(view) {
+  const sel = view.state.selection.main;
+  if (!sel.empty) return false;
+  const line = view.state.doc.lineAt(sel.from);
+  const beforeCursor = line.text.slice(0, sel.from - line.from);
+  const m = beforeCursor.match(/^(\s*)\\begin\{([^}]+)\}\s*$/);
+  if (!m) return false;
+  const indent = m[1];
+  const env = m[2].trim();
+  const restDoc = view.state.doc.sliceString(sel.from, Math.min(view.state.doc.length, sel.from + 400));
+  if (restDoc.includes(`\\end{${env}}`)) return false;
+  const insert = `\n${indent}  \n${indent}\\end{${env}}`;
+  view.dispatch({
+    changes: { from: sel.from, to: sel.to, insert },
+    selection: { anchor: sel.from + indent.length + 3 },
+  });
+  return true;
+}

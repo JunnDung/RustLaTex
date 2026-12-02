@@ -1,0 +1,2094 @@
+import './styles.css';
+import { t, getLang, setLang } from './i18n.js';
+import { CollabEditorController, countLatexWords } from './editor.js';
+import {
+  renderInstantLatexHtml,
+  parseBibEntries,
+  extractProjectOutlineAndLabels,
+} from './preview.js';
+import {
+  SYMBOL_GROUPS,
+  renderTableBuilderHtml,
+  generateBooktabsLatex,
+  buildBibtexEntry,
+} from './panels.js';
+
+const appEl = document.getElementById('app');
+
+// ---------------- Theme & Helpers ----------------
+
+const THEMES = ['dark', 'light', 'sepia'];
+let currentTheme = localStorage.getItem('rustlatex.theme') || 'dark';
+if (!THEMES.includes(currentTheme)) currentTheme = 'dark';
+document.documentElement.setAttribute('data-theme', currentTheme);
+
+function cycleTheme() {
+  currentTheme = THEMES[(THEMES.indexOf(currentTheme) + 1) % THEMES.length];
+  localStorage.setItem('rustlatex.theme', currentTheme);
+  document.documentElement.setAttribute('data-theme', currentTheme);
+  rerenderCurrentRoute();
+}
+
+function toggleLang() {
+  setLang(getLang() === 'en' ? 'vi' : 'en');
+  rerenderCurrentRoute();
+}
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function showToast(msg, duration = 2800) {
+  document.querySelectorAll('.toast').forEach((n) => n.remove());
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = msg;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), duration);
+}
+
+async function api(url, opts = {}) {
+  const init = {
+    credentials: 'same-origin',
+    ...opts,
+  };
+  if (init.body && !(init.body instanceof FormData) && typeof init.body === 'object') {
+    init.headers = { 'Content-Type': 'application/json', ...(init.headers || {}) };
+    init.body = JSON.stringify(init.body);
+  }
+  const resp = await fetch(url, init);
+  const ct = resp.headers.get('content-type') || '';
+  const data = ct.includes('application/json') ? await resp.json() : await resp.text();
+  if (!resp.ok) {
+    const err = new Error((data && data.message) || `Request failed (${resp.status})`);
+    err.status = resp.status;
+    err.code = data && data.error;
+    throw err;
+  }
+  return data;
+}
+
+function navigate(path) {
+  if (window.location.pathname !== path) {
+    window.history.pushState({}, '', path);
+  }
+  route();
+}
+
+window.addEventListener('popstate', () => route());
+
+let activeWorkspaceCleanup = null;
+
+function cleanupWorkspace() {
+  if (activeWorkspaceCleanup) {
+    activeWorkspaceCleanup();
+    activeWorkspaceCleanup = null;
+  }
+}
+
+function rerenderCurrentRoute() {
+  route();
+}
+
+async function route() {
+  cleanupWorkspace();
+  const path = window.location.pathname;
+  const projectMatch = path.match(/^\/project\/([^/]+)$/);
+  if (projectMatch) {
+    await renderWorkspace(decodeURIComponent(projectMatch[1]));
+    return;
+  }
+  const inviteMatch = path.match(/^\/invite\/([^/]+)$/);
+  if (inviteMatch) {
+    await renderInvitePage(decodeURIComponent(inviteMatch[1]));
+    return;
+  }
+  await renderDashboard();
+}
+
+// ---------------- Dashboard View ----------------
+
+async function renderDashboard() {
+  appEl.innerHTML = `<div class="dashboard"><p style="color:var(--text-muted)">Loading RustLaTex…</p></div>`;
+  try {
+    const [caps, session] = await Promise.all([api('/api/capabilities'), api('/api/session')]);
+    const templates = caps.templates || [];
+    const engines = caps.engines || [];
+    const projects = session.projects || [];
+    let selectedTemplate = templates[0]?.id || 'article';
+
+    const activeEngineNames = engines.filter((e) => e.available && e.id !== 'auto').map((e) => e.name);
+
+    appEl.innerHTML = `
+      <div class="dashboard">
+        <div class="dash-nav">
+          <div class="brand">
+            <div class="brand-mark">R</div>
+            <span>RustLaTex</span>
+            <span class="badge accent">${esc(t('mitBadge'))}</span>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <span class="badge" title="${esc(activeEngineNames.join(', '))}">⚙ ${esc(activeEngineNames[0] || 'Rust Fast-PDF')}</span>
+            <button id="btn-theme" class="sm">Theme: ${esc(currentTheme)}</button>
+            <button id="btn-lang" class="sm">${getLang().toUpperCase()}</button>
+          </div>
+        </div>
+
+        <div class="dash-hero">
+          <div>
+            <span class="badge accent">v${esc(caps.version)} · Yrs CRDT + SQLite + KaTeX</span>
+            <h1>Collaborative LaTeX.<br/>Fast, Lightweight, Forever Free.</h1>
+            <p>${esc(t('tagline'))}</p>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:12px">
+            <form id="create-project-form" class="create-card">
+              <strong style="font-size:13.5px">${esc(t('newProject'))}</strong>
+              <input type="text" id="new-title" placeholder="${esc(t('projectTitlePlaceholder'))}" value="" required />
+              <input type="text" id="new-owner" placeholder="${esc(t('authorNamePlaceholder'))}" value="${esc(session.display_name || '')}" />
+              <button type="submit" class="primary" style="justify-content:center">${esc(t('createBtn'))}</button>
+            </form>
+
+            <div class="zip-card">
+              <strong style="font-size:13.5px">${esc(t('importZip'))}</strong>
+              <div style="display:flex;gap:8px;align-items:center">
+                <input type="file" id="zip-input" accept=".zip" style="display:none" />
+                <button type="button" id="btn-import-zip" style="flex:1;justify-content:center">📦 ${esc(t('uploadZipBtn'))}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="dash-section-title">
+          <span>${esc(t('templatesTitle'))}</span>
+        </div>
+        <div class="template-grid" id="template-grid">
+          ${templates
+            .map(
+              (tpl, idx) => `
+            <div class="template-card ${idx === 0 ? 'selected' : ''}" data-template="${esc(tpl.id)}">
+              <h3>${esc(tpl.name)}</h3>
+              <p>${esc(tpl.description)}</p>
+            </div>
+          `
+            )
+            .join('')}
+        </div>
+
+        <div class="dash-section-title">
+          <span>${esc(t('yourProjects'))} (${projects.length})</span>
+        </div>
+        ${
+          projects.length === 0
+            ? `<div style="padding:28px;text-align:center;color:var(--text-muted);background:var(--bg-elevated);border:1px dashed var(--border);border-radius:12px">${esc(t('noProjects'))}</div>`
+            : `<div class="project-grid">
+                ${projects
+                  .map(
+                    (p) => `
+                  <div class="project-card">
+                    <div class="project-card-head">
+                      <h3>${esc(p.title)}</h3>
+                      <span class="badge ${p.role === 'owner' ? 'accent' : ''}">${esc(p.role === 'owner' ? t('owner') : t('editor'))}</span>
+                    </div>
+                    <div class="project-card-meta">
+                      <span>📄 ${esc(p.main_file)}</span>
+                      <span>· ${p.file_count} ${esc(t('filesCount'))}</span>
+                      <span>· ${esc(t('rev'))} #${p.revision}</span>
+                    </div>
+                    <div class="project-card-actions">
+                      <button class="primary sm btn-open-proj" data-id="${esc(p.id)}" style="flex:1;justify-content:center">${esc(t('openBtn'))}</button>
+                      ${
+                        p.role === 'owner'
+                          ? `<button class="danger sm btn-del-proj" data-id="${esc(p.id)}">${esc(t('deleteBtn'))}</button>`
+                          : ''
+                      }
+                    </div>
+                  </div>
+                `
+                  )
+                  .join('')}
+              </div>`
+        }
+      </div>
+    `;
+
+    document.getElementById('btn-theme').onclick = cycleTheme;
+    document.getElementById('btn-lang').onclick = toggleLang;
+
+    document.querySelectorAll('.template-card').forEach((card) => {
+      card.onclick = () => {
+        selectedTemplate = card.dataset.template;
+        document.querySelectorAll('.template-card').forEach((c) => c.classList.remove('selected'));
+        card.classList.add('selected');
+        const titleInput = document.getElementById('new-title');
+        if (!titleInput.value.trim()) {
+          titleInput.placeholder = card.querySelector('h3').textContent;
+        }
+      };
+    });
+
+    document.getElementById('create-project-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const title = document.getElementById('new-title').value.trim() || 'Untitled LaTeX Project';
+      const owner_name = document.getElementById('new-owner').value.trim() || 'Owner';
+      try {
+        const res = await api('/api/projects', {
+          method: 'POST',
+          body: { title, owner_name, template: selectedTemplate },
+        });
+        navigate(`/project/${res.project.id}`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+
+    const zipInput = document.getElementById('zip-input');
+    document.getElementById('btn-import-zip').onclick = () => zipInput.click();
+    zipInput.onchange = async () => {
+      const file = zipInput.files?.[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append('file', file);
+      const ownerName = document.getElementById('new-owner').value.trim() || 'Owner';
+      fd.append('owner_name', ownerName);
+      try {
+        showToast('Importing ZIP archive…');
+        const res = await api('/api/projects/import-zip', { method: 'POST', body: fd });
+        navigate(`/project/${res.project.id}`);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        zipInput.value = '';
+      }
+    };
+
+    document.querySelectorAll('.btn-open-proj').forEach((btn) => {
+      btn.onclick = () => navigate(`/project/${btn.dataset.id}`);
+    });
+    document.querySelectorAll('.btn-del-proj').forEach((btn) => {
+      btn.onclick = async () => {
+        if (!confirm('Delete this project permanently?')) return;
+        try {
+          await api(`/api/projects/${btn.dataset.id}`, { method: 'DELETE' });
+          renderDashboard();
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    });
+  } catch (err) {
+    appEl.innerHTML = `<div class="dashboard"><p style="color:var(--red)">Failed to load: ${esc(err.message)}</p></div>`;
+  }
+}
+
+// ---------------- Invite Redemption View ----------------
+
+async function renderInvitePage(token) {
+  appEl.innerHTML = `<div class="invite-page"><div class="invite-card"><p>Checking invitation…</p></div></div>`;
+  try {
+    const info = await api(`/api/invites/${encodeURIComponent(token)}`);
+    if (!info.valid) {
+      const reason = info.revoked
+        ? t('inviteRevoked')
+        : info.expired
+          ? t('inviteExpired')
+          : 'This invitation link is no longer valid.';
+      appEl.innerHTML = `
+        <div class="invite-page">
+          <div class="invite-card">
+            <div class="brand"><div class="brand-mark">R</div><span>RustLaTex</span></div>
+            <h2>${esc(info.project_title)}</h2>
+            <div class="badge red">${esc(reason)}</div>
+            <button id="btn-go-home">${esc(t('backDashboard'))}</button>
+          </div>
+        </div>
+      `;
+      document.getElementById('btn-go-home').onclick = () => navigate('/');
+      return;
+    }
+
+    appEl.innerHTML = `
+      <div class="invite-page">
+        <form id="join-form" class="invite-card">
+          <div class="brand"><div class="brand-mark">R</div><span>RustLaTex</span></div>
+          <div>
+            <div style="font-size:12px;color:var(--text-muted)">${esc(t('inviteHeading'))}</div>
+            <h2 style="margin-top:4px">${esc(info.project_title)}</h2>
+            ${info.label ? `<span class="badge accent" style="margin-top:6px">${esc(info.label)}</span>` : ''}
+          </div>
+          <label style="display:flex;flex-direction:column;gap:5px">
+            <span style="font-size:12px;color:var(--text-muted)">${esc(t('authorNamePlaceholder'))}</span>
+            <input type="text" id="join-name" placeholder="e.g. Linh, David…" required autofocus />
+          </label>
+          <button type="submit" class="primary" style="justify-content:center">${esc(t('joinProject'))}</button>
+        </form>
+      </div>
+    `;
+
+    document.getElementById('join-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const display_name = document.getElementById('join-name').value.trim();
+      try {
+        const res = await api(`/api/invites/${encodeURIComponent(token)}/redeem`, {
+          method: 'POST',
+          body: { display_name },
+        });
+        navigate(`/project/${res.project.id}`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+  } catch (err) {
+    appEl.innerHTML = `
+      <div class="invite-page">
+        <div class="invite-card">
+          <div class="brand"><div class="brand-mark">R</div><span>RustLaTex</span></div>
+          <h2>${esc(t('inviteInvalid'))}</h2>
+          <p style="color:var(--text-muted)">${esc(err.message)}</p>
+          <button id="btn-go-home">${esc(t('backDashboard'))}</button>
+        </div>
+      </div>
+    `;
+    document.getElementById('btn-go-home').onclick = () => navigate('/');
+  }
+}
+
+// ---------------- Full Collaborative IDE Workspace ----------------
+
+async function renderWorkspace(projectId) {
+  appEl.innerHTML = `<div class="dashboard"><p style="color:var(--text-muted)">Opening workspace…</p></div>`;
+
+  let boot;
+  try {
+    boot = await api(`/api/projects/${encodeURIComponent(projectId)}`);
+  } catch (err) {
+    appEl.innerHTML = `
+      <div class="invite-page">
+        <div class="invite-card">
+          <div class="brand"><div class="brand-mark">R</div><span>RustLaTex</span></div>
+          <h2>Access Denied</h2>
+          <p style="color:var(--text-muted)">${esc(err.message)}</p>
+          <button id="btn-back" class="primary">${esc(t('backDashboard'))}</button>
+        </div>
+      </div>
+    `;
+    document.getElementById('btn-back').onclick = () => navigate('/');
+    return;
+  }
+
+  // Workspace live state
+  const state = {
+    project: boot.project,
+    me: boot.me,
+    files: boot.files || [],
+    members: boot.members || [],
+    invites: boot.invites || [],
+    latestBuild: boot.latest_build || null,
+    comments: boot.comments || [],
+    snapshots: boot.snapshots || [],
+    availableEngines: boot.available_engines || [],
+    filesContentMap: {}, // path -> string (for instant preview & autocomplete)
+    activeFileId: null,
+    sidebarTab: 'files',
+    previewMode: 'instant', // 'instant' | 'pdf'
+    syncStatus: 'connecting', // 'connecting' | 'synced' | 'syncing' | 'offline' | 'revoked'
+    accessRevoked: false,
+    isCompiling: false,
+    onlinePeers: [],
+    cursor: { line: 1, col: 1 },
+    wordCount: 0,
+    diagCollapsed: true,
+    diagShowRaw: false,
+    zenMode: false,
+    tbRows: 3,
+    tbCols: 3,
+    pdfCacheBust: Date.now(),
+  };
+
+  // Preload all text files so Instant Preview, Outline, BibTeX, and \ref autocomplete work across the entire project!
+  await Promise.all(
+    state.files
+      .filter((f) => !f.is_binary)
+      .map(async (f) => {
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(f.id)}`);
+          if (typeof res.content === 'string') {
+            state.filesContentMap[f.path] = res.content;
+          }
+        } catch {
+          // ignore
+        }
+      })
+  );
+
+  // Pick initial file (main_file if found, else first text file)
+  const mainEntry =
+    state.files.find((f) => f.path === state.project.main_file) ||
+    state.files.find((f) => !f.is_binary) ||
+    state.files[0];
+  state.activeFileId = mainEntry ? mainEntry.id : null;
+
+  // Build static workspace DOM shell once
+  appEl.innerHTML = `
+    <div class="ide-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-back-dash" class="ghost sm" title="${esc(t('backDashboard'))}">← ${esc(t('backDashboard'))}</button>
+          <input id="proj-title" type="text" class="project-title-input" value="${esc(state.project.title)}" ${state.me.role !== 'owner' ? 'readonly' : ''} />
+          <span id="sync-badge" class="badge">…</span>
+        </div>
+        <div class="topbar-center">
+          <div id="avatar-stack" class="avatar-stack"></div>
+          <button id="btn-share" class="sm">👥 ${esc(t('share'))}</button>
+          <button id="btn-history" class="sm">🕘 ${esc(t('history'))}</button>
+          <button id="btn-export-zip" class="sm">📦 ${esc(t('exportZip'))}</button>
+          <button id="btn-download-pdf" class="sm">⬇ ${esc(t('downloadPdf'))}</button>
+        </div>
+        <div class="topbar-right">
+          <select id="engine-select" title="${esc(t('engine'))}" style="padding:4px 7px;font-size:12px">
+            ${state.availableEngines
+              .map(
+                (e) =>
+                  `<option value="${esc(e.id)}" ${e.id === state.project.compiler ? 'selected' : ''} ${!e.available ? 'disabled' : ''}>${esc(e.name)}${!e.available ? ' (N/A)' : ''}</option>`
+              )
+              .join('')}
+          </select>
+          <button id="btn-compile" class="primary sm">▶ ${esc(t('compile'))}</button>
+          <button id="btn-theme" class="ghost sm" title="Theme">◐</button>
+          <button id="btn-lang" class="ghost sm">${getLang().toUpperCase()}</button>
+        </div>
+      </header>
+
+      <div id="revoked-banner" class="revoked-alert" style="display:none">
+        <span>⚠ ${esc(t('revokedBanner'))}</span>
+        <button id="btn-revoked-home" class="sm">${esc(t('backDashboard'))}</button>
+      </div>
+
+      <div id="ide-body" class="ide-body">
+        <aside class="activity-rail">
+          <button class="rail-btn active" data-tab="files" title="${esc(t('tabFiles'))}">📁</button>
+          <button class="rail-btn" data-tab="outline" title="${esc(t('tabOutline'))}">☰</button>
+          <button class="rail-btn" data-tab="bibtex" title="${esc(t('tabBibtex'))}">📚</button>
+          <button class="rail-btn" data-tab="symbols" title="${esc(t('tabSymbols'))}">∑</button>
+          <button class="rail-btn" data-tab="comments" title="${esc(t('tabComments'))}">💬<span id="comments-badge" class="rail-badge" style="display:none">0</span></button>
+        </aside>
+
+        <aside class="sidebar">
+          <div id="sidebar-header" class="sidebar-header"></div>
+          <div id="sidebar-content" class="sidebar-content"></div>
+        </aside>
+
+        <div class="workspace-split" id="workspace-split">
+          <section class="editor-pane" id="editor-pane">
+            <div class="editor-toolbar">
+              <div class="editor-toolbar-group">
+                <button class="ghost sm" id="fmt-bold" title="Bold (Ctrl+B)"><b>B</b></button>
+                <button class="ghost sm" id="fmt-italic" title="Italic (Ctrl+I)"><i>I</i></button>
+                <button class="ghost sm" id="fmt-math" title="Inline Math">$x$</button>
+                <button class="ghost sm" id="fmt-eq" title="Equation Block">Eq</button>
+                <button class="ghost sm" id="fmt-cite" title="Insert Citation">\cite</button>
+                <button class="ghost sm" id="fmt-comment" title="${esc(t('addComment'))}">💬+</button>
+              </div>
+              <div class="editor-toolbar-group">
+                <span id="active-file-label" class="badge" style="font-family:var(--font-mono)"></span>
+                <button class="ghost sm" id="btn-cmd-palette" title="${esc(t('commandPalette'))}">⌘K</button>
+                <button class="ghost sm" id="btn-zen" title="${esc(t('zenMode'))}">⛶</button>
+              </div>
+            </div>
+            <div id="editor-mount" class="editor-mount"></div>
+            <div id="diag-drawer" class="diag-drawer collapsed">
+              <div id="diag-header" class="diag-header"></div>
+              <div id="diag-body" style="display:none;overflow:auto;flex:1"></div>
+            </div>
+          </section>
+
+          <div class="splitter" id="splitter"></div>
+
+          <section class="preview-pane" id="preview-pane">
+            <div class="preview-header">
+              <div class="segmented">
+                <button id="mode-instant" class="active">⚡ ${esc(t('instantPreview'))}</button>
+                <button id="mode-pdf">📄 ${esc(t('compiledPdf'))}</button>
+              </div>
+              <div id="preview-meta" style="display:flex;align-items:center;gap:6px"></div>
+            </div>
+            <div id="preview-banner-slot"></div>
+            <div id="preview-body" style="flex:1;display:flex;min-height:0;overflow:hidden"></div>
+          </section>
+        </div>
+      </div>
+
+      <footer class="statusbar">
+        <div class="statusbar-group">
+          <span id="sb-pos">Ln 1, Col 1</span>
+          <span id="sb-words">0 ${esc(t('words'))}</span>
+          <span id="sb-main">Main: ${esc(state.project.main_file)}</span>
+        </div>
+        <div class="statusbar-group">
+          <span id="sb-rev">${esc(t('rev'))} #${state.project.revision}</span>
+          <span>RustLaTex · MIT</span>
+        </div>
+      </footer>
+    </div>
+    <div id="modal-root"></div>
+    <input type="file" id="hidden-file-upload" multiple style="display:none" />
+  `;
+
+  // ---------------- WebSocket Connection with Auto-Reconnect ----------------
+
+  let ws = null;
+  let reconnectTimer = null;
+  let reconnectAttempts = 0;
+  let editorCtrl = null;
+  let disposed = false;
+
+  function sendWs(payload) {
+    if (state.accessRevoked || !ws || ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    ws.send(JSON.stringify(payload));
+    return true;
+  }
+
+  function updateSyncBadge() {
+    const el = document.getElementById('sync-badge');
+    if (!el) return;
+    if (state.syncStatus === 'revoked') {
+      el.className = 'badge red';
+      el.innerHTML = `<span class="dot"></span> ${esc(t('revoked'))}`;
+    } else if (state.syncStatus === 'offline') {
+      el.className = 'badge amber';
+      el.innerHTML = `<span class="dot"></span> ${esc(t('offline'))}`;
+    } else if (state.syncStatus === 'syncing') {
+      el.className = 'badge amber';
+      el.innerHTML = `<span class="dot"></span> ${esc(t('syncing'))}`;
+    } else if (state.syncStatus === 'synced') {
+      el.className = 'badge accent';
+      el.innerHTML = `<span class="dot"></span> ${esc(t('synced'))} · #${state.project.revision}`;
+    } else {
+      el.className = 'badge';
+      el.innerHTML = `<span class="dot"></span> ${esc(t('connecting'))}`;
+    }
+    const revEl = document.getElementById('sb-rev');
+    if (revEl) revEl.textContent = `${t('rev')} #${state.project.revision}`;
+  }
+
+  function connectWs() {
+    if (disposed || state.accessRevoked) return;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${proto}//${window.location.host}/ws/projects/${encodeURIComponent(projectId)}`;
+    ws = new WebSocket(url);
+
+    ws.onopen = () => {
+      reconnectAttempts = 0;
+      state.syncStatus = editorCtrl?.hasPendingEdits() ? 'syncing' : 'synced';
+      updateSyncBadge();
+      if (editorCtrl) {
+        editorCtrl.requestServerSync();
+      }
+    };
+
+    ws.onmessage = async (ev) => {
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      switch (msg.type) {
+        case 'welcome':
+          if (typeof msg.revision === 'number') state.project.revision = msg.revision;
+          if (msg.last_good_revision !== undefined) state.project.last_good_revision = msg.last_good_revision;
+          updateSyncBadge();
+          renderPreviewBannerAndMeta();
+          break;
+        case 'presence':
+          state.onlinePeers = msg.peers || [];
+          renderAvatars();
+          break;
+        case 'sync_state':
+          if (typeof msg.revision === 'number') state.project.revision = msg.revision;
+          if (editorCtrl && editorCtrl.fileId === msg.file_id) {
+            editorCtrl.handleServerSyncState(msg.update_b64, msg.server_sv_b64);
+          }
+          updateSyncBadge();
+          break;
+        case 'ack':
+          if (typeof msg.revision === 'number') state.project.revision = msg.revision;
+          if (editorCtrl && editorCtrl.fileId === msg.file_id) {
+            editorCtrl.handleAck(msg.client_msg_id);
+          }
+          updateSyncBadge();
+          renderPreviewBannerAndMeta();
+          break;
+        case 'doc_update':
+          if (typeof msg.revision === 'number') state.project.revision = msg.revision;
+          if (editorCtrl && editorCtrl.fileId === msg.file_id) {
+            editorCtrl.handleRemoteUpdate(msg.update_b64);
+          } else {
+            // Background text file updated by teammate: refresh cache for instant preview
+            const f = state.files.find((x) => x.id === msg.file_id);
+            if (f && !f.is_binary) {
+              api(`/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(f.id)}`)
+                .then((r) => {
+                  if (typeof r.content === 'string') {
+                    state.filesContentMap[f.path] = r.content;
+                    scheduleInstantPreview();
+                  }
+                })
+                .catch(() => {});
+            }
+          }
+          updateSyncBadge();
+          renderPreviewBannerAndMeta();
+          break;
+        case 'awareness_update':
+          if (editorCtrl && editorCtrl.fileId === msg.file_id) {
+            editorCtrl.handleRemoteAwareness(msg.update_b64);
+          }
+          break;
+        case 'awareness_remove':
+          if (editorCtrl && editorCtrl.fileId === msg.file_id) {
+            editorCtrl.handleRemoveAwareness(msg.client_ids);
+          }
+          break;
+        case 'file_changed':
+        case 'files_uploaded':
+        case 'project_restored':
+          await reloadProjectFiles(msg.type === 'project_restored');
+          if (msg.type === 'project_restored') {
+            showToast(`Restored snapshot by ${msg.restored_by || 'teammate'}`);
+          }
+          break;
+        case 'project_updated':
+          if (msg.project) {
+            state.project = msg.project;
+            const titleEl = document.getElementById('proj-title');
+            if (titleEl && document.activeElement !== titleEl) titleEl.value = state.project.title;
+            const sbMain = document.getElementById('sb-main');
+            if (sbMain) sbMain.textContent = `Main: ${state.project.main_file}`;
+            renderSidebar();
+            scheduleInstantPreview();
+          }
+          break;
+        case 'build_started':
+          state.isCompiling = true;
+          state.latestBuild = msg.build;
+          updateCompileButton();
+          break;
+        case 'build_finished':
+          state.isCompiling = false;
+          state.latestBuild = msg.build;
+          if (msg.project) state.project = msg.project;
+          state.pdfCacheBust = Date.now();
+          updateCompileButton();
+          renderDiagnosticsDrawer(msg.build.status === 'failed');
+          renderPreviewBannerAndMeta();
+          if (state.previewMode === 'pdf') {
+            renderPreviewBody();
+          }
+          break;
+        case 'comment_added':
+          if (msg.comment && !state.comments.some((c) => c.id === msg.comment.id)) {
+            state.comments.unshift(msg.comment);
+            updateCommentsBadge();
+            if (state.sidebarTab === 'comments') renderSidebar();
+          }
+          break;
+        case 'comment_updated':
+          if (msg.comment) {
+            state.comments = state.comments.map((c) => (c.id === msg.comment.id ? msg.comment : c));
+            updateCommentsBadge();
+            if (state.sidebarTab === 'comments') renderSidebar();
+          }
+          break;
+        case 'comment_deleted':
+          state.comments = state.comments.filter((c) => c.id !== msg.comment_id);
+          updateCommentsBadge();
+          if (state.sidebarTab === 'comments') renderSidebar();
+          break;
+        case 'snapshot_created':
+          if (msg.snapshot && !state.snapshots.some((s) => s.id === msg.snapshot.id)) {
+            state.snapshots.unshift(msg.snapshot);
+          }
+          break;
+        case 'member_joined':
+          if (msg.member && !state.members.some((m) => m.id === msg.member.id)) {
+            state.members.push(msg.member);
+            showToast(`${msg.member.display_name} joined the project`);
+          }
+          break;
+        case 'member_revoked':
+          state.members = state.members.map((m) =>
+            m.id === msg.member_id ? { ...m, revoked_at: new Date().toISOString() } : m
+          );
+          break;
+        case 'revoked':
+          handleRevoked();
+          break;
+      }
+    };
+
+    ws.onclose = (ev) => {
+      if (disposed) return;
+      editorCtrl?.handleDisconnected();
+      if (ev.code === 4003 || state.accessRevoked) {
+        handleRevoked();
+        return;
+      }
+      state.syncStatus = 'offline';
+      updateSyncBadge();
+      const delay = Math.min(1000 * Math.pow(1.6, reconnectAttempts++), 8000);
+      reconnectTimer = setTimeout(connectWs, delay);
+    };
+  }
+
+  function handleRevoked() {
+    state.accessRevoked = true;
+    state.syncStatus = 'revoked';
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    updateSyncBadge();
+    const banner = document.getElementById('revoked-banner');
+    if (banner) banner.style.display = 'flex';
+  }
+
+  const onBrowserOnline = () => {
+    if (!state.accessRevoked) connectWs();
+  };
+  const onBrowserOffline = () => {
+    if (!state.accessRevoked) {
+      state.syncStatus = 'offline';
+      updateSyncBadge();
+    }
+  };
+  window.addEventListener('online', onBrowserOnline);
+  window.addEventListener('offline', onBrowserOffline);
+
+  activeWorkspaceCleanup = () => {
+    disposed = true;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    window.removeEventListener('online', onBrowserOnline);
+    window.removeEventListener('offline', onBrowserOffline);
+    if (editorCtrl) {
+      editorCtrl.destroy();
+      editorCtrl = null;
+    }
+    if (ws) {
+      ws.onclose = null;
+      ws.close();
+      ws = null;
+    }
+  };
+
+  // ---------------- Project Meta (for Autocomplete & Linter) ----------------
+
+  function getProjectMeta() {
+    const { outline, labels } = extractProjectOutlineAndLabels(state.filesContentMap);
+    const { entries: citations } = parseBibEntries(state.filesContentMap);
+    const texFiles = state.files.filter((f) => f.path.toLowerCase().endsWith('.tex')).map((f) => f.path);
+    const imageFiles = state.files
+      .filter((f) => /\.(png|jpe?g|webp|svg|gif|pdf)$/i.test(f.path))
+      .map((f) => f.path);
+    return { outline, labels, citations, texFiles, imageFiles };
+  }
+
+  // ---------------- Open File in CodeMirror 6 or Binary Viewer ----------------
+
+  function openFile(fileId, jumpLine = null) {
+    const file = state.files.find((f) => f.id === fileId);
+    if (!file) return;
+
+    const sameFile = state.activeFileId === fileId && editorCtrl && !file.is_binary;
+    if (sameFile) {
+      if (jumpLine) editorCtrl.jumpToLine(jumpLine);
+      return;
+    }
+
+    if (editorCtrl) {
+      editorCtrl.destroy();
+      editorCtrl = null;
+    }
+
+    state.activeFileId = fileId;
+    const mount = document.getElementById('editor-mount');
+    const fileLabel = document.getElementById('active-file-label');
+    if (fileLabel) fileLabel.textContent = file.path;
+
+    renderSidebar();
+
+    if (file.is_binary) {
+      const rawUrl = `/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(file.id)}/raw`;
+      const isImg = file.mime_type.startsWith('image/');
+      mount.innerHTML = `
+        <div class="binary-viewer">
+          ${isImg ? `<img src="${rawUrl}" alt="${esc(file.path)}" />` : `<div style="font-size:48px">📎</div>`}
+          <div style="font-family:var(--font-mono);font-size:13px">${esc(file.path)} (${(file.size_bytes / 1024).toFixed(1)} KB)</div>
+          <div style="display:flex;gap:8px">
+            <button id="btn-copy-img-tex" class="primary sm">Copy \\includegraphics</button>
+            <a href="${rawUrl}" download="${esc(file.path.split('/').pop())}" style="text-decoration:none"><button class="sm">Download</button></a>
+          </div>
+        </div>
+      `;
+      document.getElementById('btn-copy-img-tex').onclick = () => {
+        const snippet = `\\begin{figure}[h]\n\\centering\n\\includegraphics[width=0.8\\linewidth]{${file.path}}\n\\caption{Caption}\n\\end{figure}`;
+        navigator.clipboard?.writeText(snippet);
+        showToast('Copied \\includegraphics figure snippet!');
+      };
+      return;
+    }
+
+    editorCtrl = new CollabEditorController({
+      mountEl: mount,
+      projectId,
+      member: state.me,
+      fileId: file.id,
+      filePath: file.path,
+      sendWs,
+      getProjectMeta,
+      onTextChange: (text) => {
+        state.filesContentMap[file.path] = text;
+        state.wordCount = countLatexWords(text);
+        const wEl = document.getElementById('sb-words');
+        if (wEl) wEl.textContent = `${state.wordCount} ${t('words')}`;
+        scheduleInstantPreview();
+        if (state.sidebarTab === 'outline' || state.sidebarTab === 'bibtex') {
+          scheduleSidebarRefresh();
+        }
+      },
+      onCursorChange: (pos) => {
+        state.cursor = pos;
+        const posEl = document.getElementById('sb-pos');
+        if (posEl) posEl.textContent = `Ln ${pos.line}, Col ${pos.col}`;
+      },
+      onSyncStateChange: (status) => {
+        if (!state.accessRevoked) {
+          state.syncStatus = status;
+          updateSyncBadge();
+        }
+      },
+      onCompileShortcut: () => triggerCompile(),
+      onCommandPaletteShortcut: () => openCommandPalette(),
+    });
+
+    if (jumpLine) {
+      setTimeout(() => editorCtrl?.jumpToLine(jumpLine), 80);
+    }
+  }
+
+  function openFileByPath(path, jumpLine = null) {
+    const found = state.files.find((f) => f.path === path);
+    if (found) openFile(found.id, jumpLine);
+  }
+
+  async function reloadProjectFiles(forceReopen = false) {
+    try {
+      const fresh = await api(`/api/projects/${encodeURIComponent(projectId)}`);
+      state.project = fresh.project;
+      state.files = fresh.files || [];
+      const newMap = {};
+      await Promise.all(
+        state.files
+          .filter((f) => !f.is_binary)
+          .map(async (f) => {
+            if (!forceReopen && editorCtrl && editorCtrl.fileId === f.id) {
+              newMap[f.path] = editorCtrl.getText();
+              return;
+            }
+            const r = await api(`/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(f.id)}`);
+            if (typeof r.content === 'string') newMap[f.path] = r.content;
+          })
+      );
+      state.filesContentMap = newMap;
+      if (forceReopen || !state.files.some((f) => f.id === state.activeFileId)) {
+        if (editorCtrl) {
+          editorCtrl.destroy();
+          editorCtrl = null;
+        }
+        const next = state.files.find((f) => f.path === state.project.main_file) || state.files[0];
+        if (next) openFile(next.id);
+      } else {
+        renderSidebar();
+      }
+      scheduleInstantPreview();
+      updateSyncBadge();
+    } catch {
+      // ignore if revoked
+    }
+  }
+
+  // ---------------- Preview Pane (Instant KaTeX + Compiled PDF) ----------------
+
+  let previewTimer = null;
+  function scheduleInstantPreview() {
+    if (state.previewMode !== 'instant') return;
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(() => {
+      renderPreviewBody();
+    }, 65);
+  }
+
+  function renderPreviewBannerAndMeta() {
+    const metaEl = document.getElementById('preview-meta');
+    const bannerSlot = document.getElementById('preview-banner-slot');
+    if (!metaEl || !bannerSlot) return;
+
+    const latest = state.latestBuild;
+    const goodRev = state.project.last_good_revision;
+    const curRev = state.project.revision;
+
+    let metaBits = [];
+    if (goodRev != null) {
+      metaBits.push(`<span class="badge accent">PDF rev #${goodRev}</span>`);
+    }
+    if (latest && latest.duration_ms != null) {
+      metaBits.push(`<span class="badge">${esc(latest.engine)} · ${latest.duration_ms}ms</span>`);
+    }
+    metaEl.innerHTML = metaBits.join('');
+
+    let bannerHtml = '';
+    if (latest && latest.status === 'failed') {
+      const errCount = (latest.diagnostics || []).filter((d) => d.severity === 'error').length;
+      bannerHtml = `
+        <div class="preview-banner red">
+          <span>✕ ${esc(t('failedPdfBanner'))} (build rev #${latest.source_revision}, ${errCount} error${errCount === 1 ? '' : 's'}${goodRev != null ? ` · showing rev #${goodRev}` : ''})</span>
+          <button id="btn-show-errors" class="sm danger">View Errors</button>
+        </div>
+      `;
+    } else if (goodRev != null && curRev > goodRev) {
+      bannerHtml = `
+        <div class="preview-banner amber">
+          <span>⚠ ${esc(t('stalePdfBanner'))} (PDF #${goodRev} → Doc #${curRev})</span>
+          <button id="btn-banner-recompile" class="sm primary">Recompile</button>
+        </div>
+      `;
+    }
+    bannerSlot.innerHTML = bannerHtml;
+    const showErrBtn = document.getElementById('btn-show-errors');
+    if (showErrBtn) {
+      showErrBtn.onclick = () => {
+        state.diagCollapsed = false;
+        renderDiagnosticsDrawer(true);
+      };
+    }
+    const recompBtn = document.getElementById('btn-banner-recompile');
+    if (recompBtn) recompBtn.onclick = () => triggerCompile();
+  }
+
+  function renderPreviewBody() {
+    const body = document.getElementById('preview-body');
+    if (!body) return;
+
+    if (state.previewMode === 'instant') {
+      const scrollEl = body.querySelector('.preview-scroll');
+      const prevScrollTop = scrollEl ? scrollEl.scrollTop : 0;
+      const html = renderInstantLatexHtml({
+        mainFile: state.project.main_file,
+        filesContentMap: state.filesContentMap,
+        fileEntries: state.files,
+        projectId,
+      });
+      body.innerHTML = `<div class="preview-scroll">${html}</div>`;
+      const nextScroll = body.querySelector('.preview-scroll');
+      if (nextScroll) {
+        nextScroll.scrollTop = prevScrollTop;
+        nextScroll.onclick = (e) => {
+          const target = e.target.closest('[data-src-line]');
+          if (!target) return;
+          const file = target.getAttribute('data-src-file');
+          const line = Number(target.getAttribute('data-src-line'));
+          if (file && line) openFileByPath(file, line);
+        };
+      }
+      return;
+    }
+
+    // Compiled PDF view
+    if (!state.project.last_good_build_id) {
+      body.innerHTML = `
+        <div class="pdf-empty">
+          <div style="font-size:40px">📄</div>
+          <div>${esc(t('noPdfYet'))}</div>
+          <button id="btn-empty-compile" class="primary">▶ ${esc(t('compile'))}</button>
+        </div>
+      `;
+      document.getElementById('btn-empty-compile').onclick = () => triggerCompile();
+      return;
+    }
+
+    const pdfUrl = `/api/projects/${encodeURIComponent(projectId)}/pdf?b=${encodeURIComponent(state.project.last_good_build_id)}&t=${state.pdfCacheBust}`;
+    body.innerHTML = `<iframe class="pdf-frame" src="${pdfUrl}" title="Compiled PDF"></iframe>`;
+  }
+
+  // ---------------- Compile Trigger (Wait-for-save first!) ----------------
+
+  function updateCompileButton() {
+    const btn = document.getElementById('btn-compile');
+    if (!btn) return;
+    btn.disabled = state.isCompiling || state.accessRevoked;
+    btn.textContent = state.isCompiling ? `⏳ ${t('compiling')}` : `▶ ${t('compile')}`;
+  }
+
+  async function triggerCompile() {
+    if (state.isCompiling || state.accessRevoked) return;
+    state.isCompiling = true;
+    updateCompileButton();
+
+    try {
+      // Wait for local Yjs updates to be persisted in SQLite before snapshotting for compile!
+      if (editorCtrl && editorCtrl.hasPendingEdits()) {
+        await editorCtrl.waitForPersisted(5000);
+      }
+      const engine = document.getElementById('engine-select')?.value || state.project.compiler;
+      const res = await api(`/api/projects/${encodeURIComponent(projectId)}/builds`, {
+        method: 'POST',
+        body: { engine },
+      });
+      state.latestBuild = res.build;
+      if (res.project) state.project = res.project;
+      state.pdfCacheBust = Date.now();
+      if (res.build.status === 'succeeded') {
+        state.previewMode = 'pdf';
+        document.getElementById('mode-instant')?.classList.remove('active');
+        document.getElementById('mode-pdf')?.classList.add('active');
+        showToast(`PDF compiled in ${res.build.duration_ms}ms (${res.build.engine})`);
+      } else {
+        showToast('Build failed — check diagnostics below');
+      }
+      renderDiagnosticsDrawer(res.build.status === 'failed');
+      renderPreviewBannerAndMeta();
+      renderPreviewBody();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      state.isCompiling = false;
+      updateCompileButton();
+    }
+  }
+
+  // ---------------- Diagnostics Bottom Drawer ----------------
+
+  function renderDiagnosticsDrawer(forceOpen = false) {
+    if (forceOpen) state.diagCollapsed = false;
+    const drawer = document.getElementById('diag-drawer');
+    const header = document.getElementById('diag-header');
+    const body = document.getElementById('diag-body');
+    if (!drawer || !header || !body) return;
+
+    const diags = state.latestBuild?.diagnostics || [];
+    const errCount = diags.filter((d) => d.severity === 'error').length;
+    const warnCount = diags.filter((d) => d.severity === 'warning').length;
+
+    drawer.classList.toggle('collapsed', state.diagCollapsed);
+    header.innerHTML = `
+      <div style="display:flex;align-items:center;gap:8px">
+        <span>${state.diagCollapsed ? '▸' : '▾'} ${esc(t('diagnostics'))}</span>
+        ${errCount ? `<span class="badge red">${errCount} errors</span>` : ''}
+        ${warnCount ? `<span class="badge amber">${warnCount} warnings</span>` : ''}
+        ${!errCount && !warnCount && state.latestBuild ? `<span class="badge accent">✓ Clean</span>` : ''}
+      </div>
+      <div style="display:flex;gap:6px">
+        <button id="btn-toggle-raw-log" class="ghost sm">${state.diagShowRaw ? t('diagnostics') : t('rawLog')}</button>
+      </div>
+    `;
+
+    header.onclick = (e) => {
+      if (e.target.closest('#btn-toggle-raw-log')) return;
+      state.diagCollapsed = !state.diagCollapsed;
+      renderDiagnosticsDrawer();
+    };
+    const rawBtn = document.getElementById('btn-toggle-raw-log');
+    if (rawBtn) {
+      rawBtn.onclick = (e) => {
+        e.stopPropagation();
+        state.diagShowRaw = !state.diagShowRaw;
+        state.diagCollapsed = false;
+        renderDiagnosticsDrawer();
+      };
+    }
+
+    if (state.diagCollapsed) {
+      body.style.display = 'none';
+      return;
+    }
+    body.style.display = 'block';
+
+    if (state.diagShowRaw) {
+      body.innerHTML = `<pre class="raw-log-pre">${esc(state.latestBuild?.log_text || 'No build log yet.')}</pre>`;
+      return;
+    }
+
+    if (diags.length === 0) {
+      body.innerHTML = `<div style="padding:12px;color:var(--text-muted);font-size:12.5px">${esc(t('noErrors'))}</div>`;
+      return;
+    }
+
+    body.innerHTML = `
+      <div class="diag-list">
+        ${diags
+          .map(
+            (d, idx) => `
+          <div class="diag-row ${esc(d.severity)}" data-diag-idx="${idx}">
+            <span class="badge ${d.severity === 'error' ? 'red' : 'amber'}" style="flex-shrink:0">${esc(d.file)}${d.line ? `:${d.line}` : ''}</span>
+            <div style="min-width:0">
+              <div>${esc(d.message)}</div>
+              ${d.context ? `<code style="font-size:11px;color:var(--text-muted)">${esc(d.context)}</code>` : ''}
+            </div>
+          </div>
+        `
+          )
+          .join('')}
+      </div>
+    `;
+
+    body.querySelectorAll('.diag-row').forEach((row) => {
+      row.onclick = () => {
+        const d = diags[Number(row.dataset.diagIdx)];
+        if (d) openFileByPath(d.file, d.line || 1);
+      };
+    });
+  }
+
+  // ---------------- Sidebar Rendering ----------------
+
+  let sidebarRefreshTimer = null;
+  function scheduleSidebarRefresh() {
+    clearTimeout(sidebarRefreshTimer);
+    sidebarRefreshTimer = setTimeout(renderSidebar, 250);
+  }
+
+  function updateCommentsBadge() {
+    const openCount = state.comments.filter((c) => !c.resolved).length;
+    const badge = document.getElementById('comments-badge');
+    if (!badge) return;
+    badge.style.display = openCount > 0 ? 'grid' : 'none';
+    badge.textContent = String(openCount);
+  }
+
+  function renderSidebar() {
+    const head = document.getElementById('sidebar-header');
+    const content = document.getElementById('sidebar-content');
+    if (!head || !content) return;
+
+    document.querySelectorAll('.rail-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === state.sidebarTab);
+    });
+
+    if (state.sidebarTab === 'files') {
+      head.innerHTML = `
+        <span>${esc(t('tabFiles'))}</span>
+        <div style="display:flex;gap:4px">
+          <button id="btn-new-file" class="sm" title="${esc(t('newFile'))}">+ File</button>
+          <button id="btn-upload-file" class="sm" title="${esc(t('uploadFile'))}">↑</button>
+        </div>
+      `;
+      document.getElementById('btn-new-file').onclick = async () => {
+        const path = prompt('New file path (e.g. sections/results.tex or refs.bib):');
+        if (!path || !path.trim()) return;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(projectId)}/files`, {
+            method: 'POST',
+            body: { path: path.trim(), content: '' },
+          });
+          await reloadProjectFiles();
+          openFile(res.file.id);
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+      document.getElementById('btn-upload-file').onclick = () => {
+        document.getElementById('hidden-file-upload').click();
+      };
+
+      // Group files by directory
+      const grouped = new Map();
+      for (const f of state.files) {
+        const idx = f.path.lastIndexOf('/');
+        const dir = idx >= 0 ? f.path.slice(0, idx) : '';
+        if (!grouped.has(dir)) grouped.set(dir, []);
+        grouped.get(dir).push(f);
+      }
+
+      let html = '';
+      for (const [dir, list] of grouped.entries()) {
+        if (dir) {
+          html += `<div class="folder-label">📂 ${esc(dir)}/</div>`;
+        }
+        for (const f of list) {
+          const isMain = f.path === state.project.main_file;
+          const isActive = f.id === state.activeFileId;
+          const baseName = dir ? f.path.slice(dir.length + 1) : f.path;
+          const icon = f.is_binary ? '🖼' : f.path.endsWith('.bib') ? '📚' : '📄';
+          html += `
+            <div class="file-item ${isActive ? 'active' : ''}" data-file-id="${esc(f.id)}" style="${dir ? 'padding-left:18px' : ''}">
+              <div class="file-item-left">
+                <span>${icon}</span>
+                <span class="file-name" title="${esc(f.path)}">${esc(baseName)}</span>
+                ${isMain ? `<span class="badge accent" style="font-size:9.5px;padding:0 5px">${esc(t('mainBadge'))}</span>` : ''}
+              </div>
+              <div class="file-item-actions">
+                ${
+                  state.me.role === 'owner' && !f.is_binary && f.path.endsWith('.tex') && !isMain
+                    ? `<button class="icon-mini btn-set-main" data-path="${esc(f.path)}" title="${esc(t('setMainFile'))}">★</button>`
+                    : ''
+                }
+                <button class="icon-mini btn-rename-file" data-id="${esc(f.id)}" data-path="${esc(f.path)}" title="${esc(t('rename'))}">✎</button>
+                <button class="icon-mini btn-del-file" data-id="${esc(f.id)}" data-path="${esc(f.path)}" title="${esc(t('deleteBtn'))}">×</button>
+              </div>
+            </div>
+          `;
+        }
+      }
+      content.innerHTML = html;
+
+      content.querySelectorAll('.file-item').forEach((item) => {
+        item.onclick = (e) => {
+          if (e.target.closest('button')) return;
+          openFile(item.dataset.fileId);
+        };
+      });
+      content.querySelectorAll('.btn-set-main').forEach((btn) => {
+        btn.onclick = async (e) => {
+          e.stopPropagation();
+          try {
+            const res = await api(`/api/projects/${encodeURIComponent(projectId)}`, {
+              method: 'PATCH',
+              body: { main_file: btn.dataset.path },
+            });
+            state.project = res.project;
+            document.getElementById('sb-main').textContent = `Main: ${state.project.main_file}`;
+            renderSidebar();
+            scheduleInstantPreview();
+            showToast(`Main file set to ${btn.dataset.path}`);
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      });
+      content.querySelectorAll('.btn-rename-file').forEach((btn) => {
+        btn.onclick = async (e) => {
+          e.stopPropagation();
+          const nextPath = prompt('Rename file to:', btn.dataset.path);
+          if (!nextPath || nextPath.trim() === btn.dataset.path) return;
+          try {
+            await api(`/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(btn.dataset.id)}`, {
+              method: 'PATCH',
+              body: { new_path: nextPath.trim() },
+            });
+            await reloadProjectFiles();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      });
+      content.querySelectorAll('.btn-del-file').forEach((btn) => {
+        btn.onclick = async (e) => {
+          e.stopPropagation();
+          if (!confirm(`Delete ${btn.dataset.path}?`)) return;
+          try {
+            await api(`/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(btn.dataset.id)}`, {
+              method: 'DELETE',
+            });
+            await reloadProjectFiles();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      });
+      return;
+    }
+
+    if (state.sidebarTab === 'outline') {
+      const { outline } = getProjectMeta();
+      head.innerHTML = `<span>${esc(t('tabOutline'))}</span><span class="badge">${outline.length}</span>`;
+      content.innerHTML =
+        outline.length === 0
+          ? `<p style="color:var(--text-muted);font-size:12px;padding:8px">No sections found yet.</p>`
+          : outline
+              .map(
+                (o, i) => `
+              <div class="outline-item outline-l${o.level}" data-idx="${i}" title="${esc(o.file)}:${o.line}">
+                ${esc(o.title)}
+              </div>
+            `
+              )
+              .join('');
+      content.querySelectorAll('.outline-item').forEach((el) => {
+        el.onclick = () => {
+          const item = outline[Number(el.dataset.idx)];
+          if (item) openFileByPath(item.file, item.line);
+        };
+      });
+      return;
+    }
+
+    if (state.sidebarTab === 'bibtex') {
+      const { entries } = parseBibEntries(state.filesContentMap);
+      head.innerHTML = `
+        <span>${esc(t('tabBibtex'))}</span>
+        <button id="btn-add-bib" class="sm">+ Add</button>
+      `;
+      document.getElementById('btn-add-bib').onclick = () => openAddBibModal();
+      content.innerHTML = `
+        <input type="text" id="bib-filter" placeholder="Filter citations…" style="width:100%;margin-bottom:8px;padding:5px 8px;font-size:12px" />
+        <div id="bib-list"></div>
+      `;
+      const renderBibList = (q = '') => {
+        const ql = q.toLowerCase();
+        const filtered = entries.filter(
+          (e) =>
+            !ql ||
+            e.key.toLowerCase().includes(ql) ||
+            e.title.toLowerCase().includes(ql) ||
+            e.author.toLowerCase().includes(ql)
+        );
+        const listEl = document.getElementById('bib-list');
+        if (!listEl) return;
+        listEl.innerHTML =
+          filtered.length === 0
+            ? `<p style="color:var(--text-muted);font-size:12px">No BibTeX entries.</p>`
+            : filtered
+                .map(
+                  (e) => `
+              <div class="bib-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
+                  <code style="font-size:11.5px;color:var(--accent)">${esc(e.key)}</code>
+                  <button class="sm btn-cite-insert" data-key="${esc(e.key)}">\\cite</button>
+                </div>
+                <div style="font-size:12px;font-weight:600">${esc(e.title || '(Untitled)')}</div>
+                <div style="font-size:11px;color:var(--text-muted)">${esc(e.author)} ${e.year ? `(${esc(e.year)})` : ''}</div>
+              </div>
+            `
+                )
+                .join('');
+        listEl.querySelectorAll('.btn-cite-insert').forEach((btn) => {
+          btn.onclick = () => editorCtrl?.insertText(`\\cite{${btn.dataset.key}}`);
+        });
+      };
+      renderBibList();
+      document.getElementById('bib-filter').oninput = (e) => renderBibList(e.target.value);
+      return;
+    }
+
+    if (state.sidebarTab === 'symbols') {
+      head.innerHTML = `<span>${esc(t('tabSymbols'))}</span>`;
+      const groupsHtml = SYMBOL_GROUPS.map(
+        (g) => `
+          <div style="font-size:11px;font-weight:700;color:var(--text-muted);margin:6px 0 4px">${esc(g.name)}</div>
+          <div class="symbol-grid">
+            ${g.items
+              .map(
+                ([glyph, tex]) =>
+                  `<button class="symbol-btn" data-tex="${esc(tex)}" title="${esc(tex)}">${esc(glyph)}</button>`
+              )
+              .join('')}
+          </div>
+        `
+      ).join('');
+      content.innerHTML = groupsHtml + renderTableBuilderHtml(state.tbRows, state.tbCols);
+      content.querySelectorAll('.symbol-btn').forEach((btn) => {
+        btn.onclick = () => editorCtrl?.insertText(btn.dataset.tex);
+      });
+      document.getElementById('tb-resize').onclick = () => {
+        state.tbRows = Math.max(2, Math.min(8, Number(document.getElementById('tb-rows').value) || 3));
+        state.tbCols = Math.max(2, Math.min(6, Number(document.getElementById('tb-cols').value) || 3));
+        renderSidebar();
+      };
+      document.getElementById('tb-insert').onclick = () => {
+        const grid = {};
+        content.querySelectorAll('.tb-cell').forEach((inp) => {
+          grid[`${inp.dataset.r}:${inp.dataset.c}`] = inp.value;
+        });
+        const latex = generateBooktabsLatex(state.tbRows, state.tbCols, grid);
+        editorCtrl?.insertText(latex);
+        showToast('Inserted booktabs table!');
+      };
+      return;
+    }
+
+    if (state.sidebarTab === 'comments') {
+      head.innerHTML = `<span>${esc(t('tabComments'))}</span><span class="badge">${state.comments.length}</span>`;
+      const curFile = state.files.find((f) => f.id === state.activeFileId)?.path || state.project.main_file;
+      content.innerHTML = `
+        <form id="comment-form" style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px">
+          <div style="font-size:11px;color:var(--text-muted)">On <code>${esc(curFile)}:${state.cursor.line}</code></div>
+          <textarea id="comment-input" rows="2" placeholder="${esc(t('commentPlaceholder'))}" required></textarea>
+          <button type="submit" class="primary sm" style="justify-content:center">${esc(t('addComment'))}</button>
+        </form>
+        <div>
+          ${
+            state.comments.length === 0
+              ? `<p style="color:var(--text-muted);font-size:12px">No review comments yet.</p>`
+              : state.comments
+                  .map(
+                    (c) => `
+              <div class="comment-card ${c.resolved ? 'resolved' : ''}">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
+                  <span style="font-weight:700;font-size:12px;color:${esc(c.author_color)}">${esc(c.author_name)}</span>
+                  <button class="ghost sm btn-jump-comment" data-file="${esc(c.file_path)}" data-line="${c.line_number}" style="font-size:11px;padding:1px 5px">${esc(c.file_path)}:${c.line_number}</button>
+                </div>
+                <div style="font-size:12.5px;white-space:pre-wrap">${esc(c.body)}</div>
+                <div style="display:flex;gap:5px;justify-content:flex-end">
+                  <button class="sm btn-resolve-comment" data-id="${esc(c.id)}" data-next="${!c.resolved}">${esc(c.resolved ? t('reopen') : t('resolve'))}</button>
+                  <button class="sm danger btn-del-comment" data-id="${esc(c.id)}">×</button>
+                </div>
+              </div>
+            `
+                  )
+                  .join('')
+          }
+        </div>
+      `;
+
+      document.getElementById('comment-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const body = document.getElementById('comment-input').value.trim();
+        if (!body) return;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(projectId)}/comments`, {
+            method: 'POST',
+            body: {
+              file_path: curFile,
+              line_number: editorCtrl ? editorCtrl.getCurrentLine() : state.cursor.line,
+              body,
+            },
+          });
+          if (!state.comments.some((c) => c.id === res.comment.id)) {
+            state.comments.unshift(res.comment);
+          }
+          updateCommentsBadge();
+          renderSidebar();
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+
+      content.querySelectorAll('.btn-jump-comment').forEach((btn) => {
+        btn.onclick = () => openFileByPath(btn.dataset.file, Number(btn.dataset.line));
+      });
+      content.querySelectorAll('.btn-resolve-comment').forEach((btn) => {
+        btn.onclick = async () => {
+          try {
+            const res = await api(
+              `/api/projects/${encodeURIComponent(projectId)}/comments/${encodeURIComponent(btn.dataset.id)}`,
+              { method: 'PATCH', body: { resolved: btn.dataset.next === 'true' } }
+            );
+            state.comments = state.comments.map((c) => (c.id === res.comment.id ? res.comment : c));
+            updateCommentsBadge();
+            renderSidebar();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      });
+      content.querySelectorAll('.btn-del-comment').forEach((btn) => {
+        btn.onclick = async () => {
+          try {
+            await api(
+              `/api/projects/${encodeURIComponent(projectId)}/comments/${encodeURIComponent(btn.dataset.id)}`,
+              { method: 'DELETE' }
+            );
+            state.comments = state.comments.filter((c) => c.id !== btn.dataset.id);
+            updateCommentsBadge();
+            renderSidebar();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      });
+    }
+  }
+
+  function renderAvatars() {
+    const stack = document.getElementById('avatar-stack');
+    if (!stack) return;
+    // Deduplicate by member_id
+    const seen = new Map();
+    for (const p of state.onlinePeers) {
+      seen.set(p.member_id, p);
+    }
+    stack.innerHTML = Array.from(seen.values())
+      .map((p) => {
+        const initials = (p.display_name || '?')
+          .split(/\s+/)
+          .map((w) => w[0])
+          .join('')
+          .slice(0, 2)
+          .toUpperCase();
+        const file = state.files.find((f) => f.id === p.active_file_id)?.path || '';
+        return `<div class="avatar-pill" data-file-id="${esc(p.active_file_id || '')}" style="background:${esc(p.color)}" title="${esc(p.display_name)}${file ? ` — editing ${esc(file)}` : ''}">${esc(initials)}</div>`;
+      })
+      .join('');
+    stack.querySelectorAll('.avatar-pill').forEach((el) => {
+      el.onclick = () => {
+        if (el.dataset.fileId) openFile(el.dataset.fileId);
+      };
+    });
+  }
+
+  // ---------------- Modals (Share/Team, History/Diff, Add BibTeX, Command Palette) ----------------
+
+  function closeModal() {
+    const root = document.getElementById('modal-root');
+    if (root) root.innerHTML = '';
+  }
+
+  function showModal(title, bodyHtml, wide = false) {
+    const root = document.getElementById('modal-root');
+    root.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal ${wide ? 'wide' : ''}">
+          <div class="modal-header">
+            <span>${esc(title)}</span>
+            <button id="modal-close" class="ghost sm">✕</button>
+          </div>
+          <div class="modal-body" id="modal-body">${bodyHtml}</div>
+        </div>
+      </div>
+    `;
+    document.getElementById('modal-close').onclick = closeModal;
+    document.getElementById('modal-backdrop').onclick = (e) => {
+      if (e.target.id === 'modal-backdrop') closeModal();
+    };
+  }
+
+  async function openShareModal() {
+    try {
+      const mRes = await api(`/api/projects/${encodeURIComponent(projectId)}/members`);
+      state.members = mRes.members || [];
+      if (state.me.role === 'owner') {
+        const iRes = await api(`/api/projects/${encodeURIComponent(projectId)}/invites`);
+        state.invites = iRes.invites || [];
+      }
+    } catch (err) {
+      showToast(err.message);
+      return;
+    }
+
+    const isOwner = state.me.role === 'owner';
+    const membersHtml = state.members
+      .map(
+        (m) => `
+      <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;background:var(--bg-panel);border:1px solid var(--border);border-radius:8px">
+        <div style="display:flex;align-items:center;gap:9px">
+          <div class="avatar-pill" style="background:${esc(m.color)}">${esc((m.display_name || '?')[0].toUpperCase())}</div>
+          <div>
+            <div style="font-weight:600">${esc(m.display_name)} ${m.id === state.me.id ? '(You)' : ''}</div>
+            <div style="font-size:11.5px;color:var(--text-muted)">${esc(m.role)} ${m.revoked_at ? '· Revoked' : ''}</div>
+          </div>
+        </div>
+        ${
+          isOwner && m.role !== 'owner' && !m.revoked_at
+            ? `<button class="danger sm btn-revoke-member" data-id="${esc(m.id)}">${esc(t('revoke'))}</button>`
+            : m.revoked_at
+              ? `<span class="badge red">Revoked</span>`
+              : `<span class="badge accent">${esc(m.role)}</span>`
+        }
+      </div>
+    `
+      )
+      .join('');
+
+    const invitesSection = isOwner
+      ? `
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <strong>${esc(t('createInvite'))}</strong>
+        <form id="invite-create-form" style="display:flex;gap:8px;flex-wrap:wrap">
+          <input type="text" id="inv-label" placeholder="Label (e.g., Co-authors)" value="Team Invite" style="flex:1;min-width:140px" />
+          <select id="inv-exp">
+            <option value="3600">1 hour</option>
+            <option value="86400" selected>24 hours</option>
+            <option value="604800">7 days</option>
+          </select>
+          <input type="number" id="inv-max" placeholder="Max uses" min="1" max="50" style="width:92px" />
+          <button type="submit" class="primary sm">${esc(t('createInvite'))}</button>
+        </form>
+        <div id="new-invite-link-box"></div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px">
+        <strong>${esc(t('activeInvites'))}</strong>
+        ${
+          state.invites.length === 0
+            ? `<span style="color:var(--text-muted);font-size:12px">No invite links created yet.</span>`
+            : state.invites
+                .map(
+                  (inv) => `
+              <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 10px;background:var(--bg-panel);border:1px solid var(--border);border-radius:8px;font-size:12.2px">
+                <div>
+                  <strong>${esc(inv.label || 'Invite')}</strong>
+                  <div style="color:var(--text-muted);font-size:11.5px">Used ${inv.use_count}${inv.max_uses ? `/${inv.max_uses}` : ''} · Expires ${new Date(inv.expires_at).toLocaleString()}</div>
+                </div>
+                ${
+                  inv.revoked_at
+                    ? `<span class="badge red">Deactivated</span>`
+                    : `<button class="danger sm btn-revoke-invite" data-id="${esc(inv.id)}">${esc(t('revoke'))}</button>`
+                }
+              </div>
+            `
+                )
+                .join('')
+        }
+      </div>
+    `
+      : '';
+
+    showModal(
+      t('share'),
+      `
+      ${invitesSection}
+      <div style="display:flex;flex-direction:column;gap:6px">
+        <strong>${esc(t('members'))} (${state.members.filter((m) => !m.revoked_at).length})</strong>
+        ${membersHtml}
+      </div>
+    `
+    );
+
+    const form = document.getElementById('invite-create-form');
+    if (form) {
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const label = document.getElementById('inv-label').value.trim();
+        const expires_in_seconds = Number(document.getElementById('inv-exp').value);
+        const maxVal = document.getElementById('inv-max').value.trim();
+        const max_uses = maxVal ? Number(maxVal) : null;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(projectId)}/invites`, {
+            method: 'POST',
+            body: { label, expires_in_seconds, max_uses },
+          });
+          const fullUrl = `${window.location.origin}${res.invite_path}`;
+          const box = document.getElementById('new-invite-link-box');
+          box.innerHTML = `
+            <div style="display:flex;gap:6px;padding:8px;background:var(--accent-soft);border:1px solid var(--accent);border-radius:8px;align-items:center">
+              <input type="text" id="created-invite-url" value="${esc(fullUrl)}" readonly style="flex:1;font-family:var(--font-mono);font-size:12px" />
+              <button type="button" id="btn-copy-inv" class="primary sm">${esc(t('copyLink'))}</button>
+            </div>
+          `;
+          document.getElementById('btn-copy-inv').onclick = () => {
+            navigator.clipboard?.writeText(fullUrl);
+            showToast(t('copied'));
+          };
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    }
+
+    document.querySelectorAll('.btn-revoke-invite').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api(`/api/projects/${encodeURIComponent(projectId)}/invites/${encodeURIComponent(btn.dataset.id)}`, {
+            method: 'DELETE',
+          });
+          showToast('Invite link deactivated');
+          openShareModal();
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    });
+
+    document.querySelectorAll('.btn-revoke-member').forEach((btn) => {
+      btn.onclick = async () => {
+        if (!confirm('Revoke this member immediately? Their live connection will close.')) return;
+        try {
+          await api(`/api/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(btn.dataset.id)}`, {
+            method: 'DELETE',
+          });
+          showToast('Member revoked & disconnected');
+          openShareModal();
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    });
+  }
+
+  async function openHistoryModal() {
+    try {
+      const res = await api(`/api/projects/${encodeURIComponent(projectId)}/snapshots`);
+      state.snapshots = res.snapshots || [];
+    } catch (err) {
+      showToast(err.message);
+      return;
+    }
+
+    showModal(
+      `${t('history')} & Diff`,
+      `
+      <form id="snap-create-form" style="display:flex;gap:8px">
+        <input type="text" id="snap-label" placeholder="${esc(t('snapshotLabelPlaceholder'))}" style="flex:1" />
+        <button type="submit" class="primary sm">${esc(t('createSnapshot'))}</button>
+      </form>
+      <div style="display:grid;grid-template-columns:240px 1fr;gap:14px;min-height:320px">
+        <div id="snap-list" style="display:flex;flex-direction:column;gap:6px;overflow-y:auto;max-height:56vh">
+          ${state.snapshots
+            .map(
+              (s) => `
+            <div class="bib-card snap-item" data-id="${esc(s.id)}" style="cursor:pointer">
+              <div style="font-weight:700;font-size:12.5px">${esc(s.label)}</div>
+              <div style="font-size:11px;color:var(--text-muted)">rev #${s.revision} · ${esc(s.author_name)}</div>
+              <div style="font-size:10.5px;color:var(--text-dim)">${new Date(s.created_at).toLocaleString()}</div>
+              <div style="display:flex;gap:6px;margin-top:4px">
+                <button class="sm btn-snap-diff" data-id="${esc(s.id)}">Diff</button>
+                <button class="sm danger btn-snap-restore" data-id="${esc(s.id)}">${esc(t('restore'))}</button>
+              </div>
+            </div>
+          `
+            )
+            .join('')}
+        </div>
+        <div id="snap-diff-pane" style="overflow-y:auto;max-height:56vh;display:flex;flex-direction:column;gap:10px">
+          <p style="color:var(--text-muted);font-size:12.5px">Select a snapshot to inspect line-by-line differences against your current workspace.</p>
+        </div>
+      </div>
+    `,
+      true
+    );
+
+    document.getElementById('snap-create-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const label = document.getElementById('snap-label').value.trim();
+      try {
+        await api(`/api/projects/${encodeURIComponent(projectId)}/snapshots`, {
+          method: 'POST',
+          body: { label },
+        });
+        showToast('Snapshot saved!');
+        openHistoryModal();
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+
+    document.querySelectorAll('.btn-snap-diff').forEach((btn) => {
+      btn.onclick = async () => {
+        const diffPane = document.getElementById('snap-diff-pane');
+        diffPane.innerHTML = `<p style="color:var(--text-muted)">Computing diff…</p>`;
+        try {
+          const d = await api(
+            `/api/projects/${encodeURIComponent(projectId)}/snapshots/${encodeURIComponent(btn.dataset.id)}/diff`
+          );
+          if (!d.files || d.files.length === 0) {
+            diffPane.innerHTML = `<div class="badge accent">${esc(t('noChanges'))}</div>`;
+            return;
+          }
+          diffPane.innerHTML = d.files
+            .map(
+              (f) => `
+            <div class="diff-file">
+              <div class="diff-file-head">
+                <span>${esc(f.path)} (${esc(f.status)})</span>
+                <span><span style="color:var(--accent)">+${f.additions}</span> <span style="color:var(--red)">-${f.deletions}</span></span>
+              </div>
+              <div class="diff-lines">
+                ${f.lines
+                  .map(
+                    (ln) => `
+                  <div class="diff-line ${esc(ln.tag)}">
+                    <span style="color:var(--text-dim)">${ln.old_line ?? ''}</span>
+                    <span style="color:var(--text-dim)">${ln.new_line ?? ''}</span>
+                    <span>${ln.tag === 'insert' ? '+' : ln.tag === 'delete' ? '-' : ' '}</span>
+                    <span>${esc(ln.text)}</span>
+                  </div>
+                `
+                  )
+                  .join('')}
+              </div>
+            </div>
+          `
+            )
+            .join('');
+        } catch (err) {
+          diffPane.innerHTML = `<p style="color:var(--red)">${esc(err.message)}</p>`;
+        }
+      };
+    });
+
+    document.querySelectorAll('.btn-snap-restore').forEach((btn) => {
+      btn.onclick = async () => {
+        if (!confirm('Restore all project files to this snapshot?')) return;
+        try {
+          await api(
+            `/api/projects/${encodeURIComponent(projectId)}/snapshots/${encodeURIComponent(btn.dataset.id)}/restore`,
+            { method: 'POST' }
+          );
+          closeModal();
+          await reloadProjectFiles(true);
+          showToast('Project restored to snapshot!');
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    });
+  }
+
+  function openAddBibModal() {
+    showModal(
+      t('addBibEntry'),
+      `
+      <form id="bib-add-form" style="display:flex;flex-direction:column;gap:10px">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <select id="bib-type">
+            <option value="article">Article</option>
+            <option value="inproceedings">Conference Paper</option>
+            <option value="book">Book</option>
+            <option value="misc">Misc / Preprint</option>
+          </select>
+          <input type="text" id="bib-key" placeholder="Citation key (e.g. vaswani2017)" required />
+        </div>
+        <input type="text" id="bib-author" placeholder="Authors (e.g. Ashish Vaswani and Noam Shazeer)" required />
+        <input type="text" id="bib-title" placeholder="Title" required />
+        <div style="display:grid;grid-template-columns:2fr 1fr;gap:8px">
+          <input type="text" id="bib-venue" placeholder="Journal / Conference / Publisher" />
+          <input type="text" id="bib-year" placeholder="Year (2026)" value="2026" />
+        </div>
+        <button type="submit" class="primary" style="justify-content:center">Append to references.bib</button>
+      </form>
+    `
+    );
+
+    document.getElementById('bib-add-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const entry = buildBibtexEntry({
+        type: document.getElementById('bib-type').value,
+        key: document.getElementById('bib-key').value.trim(),
+        author: document.getElementById('bib-author').value.trim(),
+        title: document.getElementById('bib-title').value.trim(),
+        venue: document.getElementById('bib-venue').value.trim(),
+        year: document.getElementById('bib-year').value.trim(),
+      });
+      const bibFile = state.files.find((f) => f.path.toLowerCase().endsWith('.bib'));
+      const targetPath = bibFile ? bibFile.path : 'references.bib';
+      const existing = state.filesContentMap[targetPath] || '';
+      try {
+        await api(`/api/projects/${encodeURIComponent(projectId)}/files`, {
+          method: 'POST',
+          body: { path: targetPath, content: existing + entry },
+        });
+        closeModal();
+        await reloadProjectFiles();
+        renderSidebar();
+        showToast(`Added citation to ${targetPath}`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+  }
+
+  function openCommandPalette() {
+    const { outline } = getProjectMeta();
+    const commands = [
+      { label: '▶ Compile PDF', hint: 'Ctrl+Enter', run: () => triggerCompile() },
+      { label: '👥 Share & Team Invites', hint: 'Modal', run: () => openShareModal() },
+      { label: '🕘 Version History & Diff', hint: 'Modal', run: () => openHistoryModal() },
+      { label: '⛶ Toggle Zen Mode', hint: 'View', run: () => toggleZen() },
+      { label: '◐ Switch Theme', hint: currentTheme, run: () => cycleTheme() },
+      ...state.files.map((f) => ({
+        label: `📄 Open ${f.path}`,
+        hint: 'File',
+        run: () => openFile(f.id),
+      })),
+      ...outline.map((o) => ({
+        label: `§ ${o.title}`,
+        hint: `${o.file}:${o.line}`,
+        run: () => openFileByPath(o.file, o.line),
+      })),
+    ];
+
+    showModal(
+      t('commandPalette'),
+      `
+      <input type="text" id="cmd-input" placeholder="Type to search files, sections, or commands…" autofocus style="width:100%" />
+      <div class="cmd-list" id="cmd-list"></div>
+    `
+    );
+
+    const renderList = (q = '') => {
+      const ql = q.toLowerCase();
+      const hits = commands.filter((c) => !ql || c.label.toLowerCase().includes(ql) || c.hint.toLowerCase().includes(ql));
+      const list = document.getElementById('cmd-list');
+      list.innerHTML = hits
+        .slice(0, 24)
+        .map(
+          (c, i) => `<div class="cmd-item" data-idx="${i}"><span>${esc(c.label)}</span><span class="badge">${esc(c.hint)}</span></div>`
+        )
+        .join('');
+      list.querySelectorAll('.cmd-item').forEach((el) => {
+        el.onclick = () => {
+          closeModal();
+          hits[Number(el.dataset.idx)]?.run();
+        };
+      });
+    };
+    renderList();
+    const inp = document.getElementById('cmd-input');
+    inp.oninput = (e) => renderList(e.target.value);
+    inp.onkeydown = (e) => {
+      if (e.key === 'Escape') closeModal();
+      if (e.key === 'Enter') {
+        document.querySelector('#cmd-list .cmd-item')?.click();
+      }
+    };
+  }
+
+  function toggleZen() {
+    state.zenMode = !state.zenMode;
+    document.getElementById('ide-body')?.classList.toggle('zen', state.zenMode);
+  }
+
+  // ---------------- Wire Up All Workspace Controls ----------------
+
+  document.getElementById('btn-back-dash').onclick = () => navigate('/');
+  document.getElementById('btn-revoked-home').onclick = () => navigate('/');
+  document.getElementById('btn-theme').onclick = cycleTheme;
+  document.getElementById('btn-lang').onclick = toggleLang;
+  document.getElementById('btn-share').onclick = openShareModal;
+  document.getElementById('btn-history').onclick = openHistoryModal;
+  document.getElementById('btn-compile').onclick = triggerCompile;
+  document.getElementById('btn-cmd-palette').onclick = openCommandPalette;
+  document.getElementById('btn-zen').onclick = toggleZen;
+
+  document.getElementById('btn-export-zip').onclick = () => {
+    window.location.href = `/api/projects/${encodeURIComponent(projectId)}/export.zip`;
+  };
+  document.getElementById('btn-download-pdf').onclick = () => {
+    if (!state.project.last_good_build_id) {
+      showToast('Compile PDF first!');
+      return;
+    }
+    window.open(`/api/projects/${encodeURIComponent(projectId)}/pdf?b=${encodeURIComponent(state.project.last_good_build_id)}`, '_blank');
+  };
+
+  const titleInput = document.getElementById('proj-title');
+  if (state.me.role === 'owner') {
+    titleInput.onchange = async () => {
+      const next = titleInput.value.trim();
+      if (!next) return;
+      try {
+        const res = await api(`/api/projects/${encodeURIComponent(projectId)}`, {
+          method: 'PATCH',
+          body: { title: next },
+        });
+        state.project = res.project;
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+  }
+
+  document.getElementById('engine-select').onchange = async (e) => {
+    if (state.me.role === 'owner') {
+      try {
+        const res = await api(`/api/projects/${encodeURIComponent(projectId)}`, {
+          method: 'PATCH',
+          body: { compiler: e.target.value },
+        });
+        state.project = res.project;
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+  };
+
+  document.querySelectorAll('.rail-btn').forEach((btn) => {
+    btn.onclick = () => {
+      state.sidebarTab = btn.dataset.tab;
+      renderSidebar();
+    };
+  });
+
+  document.getElementById('mode-instant').onclick = () => {
+    state.previewMode = 'instant';
+    document.getElementById('mode-instant').classList.add('active');
+    document.getElementById('mode-pdf').classList.remove('active');
+    renderPreviewBody();
+  };
+  document.getElementById('mode-pdf').onclick = () => {
+    state.previewMode = 'pdf';
+    document.getElementById('mode-pdf').classList.add('active');
+    document.getElementById('mode-instant').classList.remove('active');
+    renderPreviewBody();
+  };
+
+  // Formatting toolbar shortcuts
+  document.getElementById('fmt-bold').onclick = () => editorCtrl?.wrapSelection('\\textbf{', '}');
+  document.getElementById('fmt-italic').onclick = () => editorCtrl?.wrapSelection('\\textit{', '}');
+  document.getElementById('fmt-math').onclick = () => editorCtrl?.wrapSelection('$', '$');
+  document.getElementById('fmt-eq').onclick = () =>
+    editorCtrl?.insertText('\n\\begin{equation}\n  E = mc^2\n\\end{equation}\n');
+  document.getElementById('fmt-cite').onclick = () => {
+    state.sidebarTab = 'bibtex';
+    renderSidebar();
+  };
+  document.getElementById('fmt-comment').onclick = () => {
+    state.sidebarTab = 'comments';
+    renderSidebar();
+    setTimeout(() => document.getElementById('comment-input')?.focus(), 40);
+  };
+
+  // Multi-file upload handler
+  const uploadInput = document.getElementById('hidden-file-upload');
+  uploadInput.onchange = async () => {
+    const files = Array.from(uploadInput.files || []);
+    if (files.length === 0) return;
+    const folder = prompt('Optional subfolder (leave blank for root, e.g. figures):', '') || '';
+    const fd = new FormData();
+    if (folder.trim()) fd.append('folder', folder.trim());
+    for (const f of files) fd.append('file', f);
+    try {
+      await api(`/api/projects/${encodeURIComponent(projectId)}/files/upload`, {
+        method: 'POST',
+        body: fd,
+      });
+      await reloadProjectFiles();
+      showToast(`Uploaded ${files.length} file(s)`);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      uploadInput.value = '';
+    }
+  };
+
+  // Resizable vertical splitter
+  const splitter = document.getElementById('splitter');
+  const splitContainer = document.getElementById('workspace-split');
+  const editorPane = document.getElementById('editor-pane');
+  const previewPane = document.getElementById('preview-pane');
+  splitter.onpointerdown = (ev) => {
+    ev.preventDefault();
+    splitter.classList.add('dragging');
+    const onMove = (m) => {
+      const rect = splitContainer.getBoundingClientRect();
+      const ratio = Math.max(0.22, Math.min(0.78, (m.clientX - rect.left) / rect.width));
+      editorPane.style.flex = `0 0 ${ratio * 100}%`;
+      previewPane.style.flex = `1 1 ${(1 - ratio) * 100}%`;
+    };
+    const onUp = () => {
+      splitter.classList.remove('dragging');
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  // Initial render + connect WebSocket + open main file
+  updateSyncBadge();
+  updateCommentsBadge();
+  renderSidebar();
+  renderDiagnosticsDrawer(false);
+  renderPreviewBannerAndMeta();
+  renderPreviewBody();
+  connectWs();
+  if (state.activeFileId) {
+    openFile(state.activeFileId);
+  }
+}
+
+route();

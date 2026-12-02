@@ -1,0 +1,1694 @@
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+use crate::templates::{TemplateFile, get_template};
+
+pub const MEMBER_COLORS: &[&str] = &[
+    "#3b82f6", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#ec4899", "#06b6d4", "#84cc16",
+];
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub main_file: String,
+    pub compiler: String,
+    pub revision: i64,
+    pub last_good_build_id: Option<String>,
+    pub last_good_revision: Option<i64>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectSummary {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub main_file: String,
+    pub compiler: String,
+    pub revision: i64,
+    pub last_good_build_id: Option<String>,
+    pub last_good_revision: Option<i64>,
+    pub role: String,
+    pub member_id: String,
+    pub member_name: String,
+    pub member_color: String,
+    pub updated_at: String,
+    pub file_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Member {
+    pub id: String,
+    pub project_id: String,
+    pub display_name: String,
+    pub role: String,
+    pub color: String,
+    pub revoked_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Invite {
+    pub id: String,
+    pub project_id: String,
+    pub label: String,
+    pub role: String,
+    pub expires_at: String,
+    pub max_uses: Option<i64>,
+    pub use_count: i64,
+    pub revoked_at: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub id: String,
+    pub project_id: String,
+    pub path: String,
+    pub is_binary: bool,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileRecord {
+    pub meta: FileEntry,
+    pub content: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub file: String,
+    pub line: Option<usize>,
+    pub severity: String, // "error" | "warning"
+    pub message: String,
+    pub context: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildRecord {
+    pub id: String,
+    pub project_id: String,
+    pub source_revision: i64,
+    pub engine: String,
+    pub status: String,
+    pub log_text: String,
+    pub diagnostics: Vec<Diagnostic>,
+    pub duration_ms: Option<i64>,
+    pub has_pdf: bool,
+    pub triggered_by: Option<String>,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotMeta {
+    pub id: String,
+    pub project_id: String,
+    pub revision: i64,
+    pub label: String,
+    pub author_name: String,
+    pub created_at: String,
+    pub file_count: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SnapshotFile {
+    pub path: String,
+    pub is_binary: bool,
+    pub mime_type: String,
+    pub content: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: String,
+    pub project_id: String,
+    pub file_path: String,
+    pub line_number: i64,
+    pub author_member_id: String,
+    pub author_name: String,
+    pub author_color: String,
+    pub body: String,
+    pub resolved: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+pub fn hash_token(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub fn generate_secret_token() -> String {
+    use rand::Rng;
+    let mut bytes = [0u8; 32];
+    rand::rng().fill(&mut bytes);
+    hex::encode(bytes)
+}
+
+pub fn now_iso() -> String {
+    Utc::now().to_rfc3339()
+}
+
+pub fn pick_color(index: usize) -> String {
+    MEMBER_COLORS[index % MEMBER_COLORS.len()].to_string()
+}
+
+impl Database {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, rusqlite::Error> {
+        if let Some(parent) = path.as_ref().parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self, rusqlite::Error> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                main_file TEXT NOT NULL DEFAULT 'main.tex',
+                compiler TEXT NOT NULL DEFAULT 'auto',
+                revision INTEGER NOT NULL DEFAULT 1,
+                last_good_build_id TEXT,
+                last_good_revision INTEGER,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS user_sessions (
+                id TEXT PRIMARY KEY,
+                token_hash TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL DEFAULT 'Author',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS invites (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                token_hash TEXT NOT NULL UNIQUE,
+                label TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'editor' CHECK(role IN ('editor')),
+                expires_at TEXT NOT NULL,
+                max_uses INTEGER,
+                use_count INTEGER NOT NULL DEFAULT 0,
+                revoked_at TEXT,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_invites_project ON invites(project_id);
+            CREATE INDEX IF NOT EXISTS idx_invites_token ON invites(token_hash);
+
+            CREATE TABLE IF NOT EXISTS members (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                display_name TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('owner', 'editor')),
+                color TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                invite_id TEXT REFERENCES invites(id) ON DELETE SET NULL,
+                revoked_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_members_project ON members(project_id);
+            CREATE INDEX IF NOT EXISTS idx_members_token ON members(token_hash);
+
+            CREATE TABLE IF NOT EXISTS session_memberships (
+                session_id TEXT NOT NULL REFERENCES user_sessions(id) ON DELETE CASCADE,
+                member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                PRIMARY KEY (session_id, project_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS project_files (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                path TEXT NOT NULL,
+                is_binary INTEGER NOT NULL DEFAULT 0,
+                mime_type TEXT NOT NULL DEFAULT 'text/plain',
+                content BLOB NOT NULL,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                UNIQUE(project_id, path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_files_project ON project_files(project_id);
+
+            CREATE TABLE IF NOT EXISTS yrs_updates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                file_id TEXT NOT NULL REFERENCES project_files(id) ON DELETE CASCADE,
+                update_blob BLOB NOT NULL,
+                revision INTEGER NOT NULL,
+                member_id TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_yrs_updates_file ON yrs_updates(file_id, id);
+
+            CREATE TABLE IF NOT EXISTS builds (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                source_revision INTEGER NOT NULL,
+                engine TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'succeeded', 'failed')),
+                pdf_blob BLOB,
+                log_text TEXT NOT NULL DEFAULT '',
+                diagnostics_json TEXT NOT NULL DEFAULT '[]',
+                duration_ms INTEGER,
+                triggered_by TEXT,
+                created_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_builds_project ON builds(project_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS snapshots (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                author_name TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_snapshots_project ON snapshots(project_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS snapshot_files (
+                snapshot_id TEXT NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+                path TEXT NOT NULL,
+                is_binary INTEGER NOT NULL DEFAULT 0,
+                mime_type TEXT NOT NULL DEFAULT 'text/plain',
+                content BLOB NOT NULL,
+                PRIMARY KEY (snapshot_id, path)
+            );
+
+            CREATE TABLE IF NOT EXISTS comments (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                file_path TEXT NOT NULL,
+                line_number INTEGER NOT NULL,
+                author_member_id TEXT NOT NULL,
+                author_name TEXT NOT NULL,
+                author_color TEXT NOT NULL,
+                body TEXT NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_comments_project ON comments(project_id, file_path);
+            "#,
+        )?;
+        Ok(())
+    }
+
+    pub fn ensure_session(
+        &self,
+        existing_token: Option<&str>,
+        display_name: Option<&str>,
+    ) -> Result<(String, String, bool), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(tok) = existing_token {
+            let hash = hash_token(tok);
+            let found: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM user_sessions WHERE token_hash = ?1",
+                    params![hash],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(session_id) = found {
+                if let Some(name) = display_name
+                    && !name.trim().is_empty()
+                {
+                    let _ = conn.execute(
+                        "UPDATE user_sessions SET display_name = ?1 WHERE id = ?2",
+                        params![name.trim(), session_id],
+                    );
+                }
+                return Ok((session_id, tok.to_string(), false));
+            }
+        }
+        let session_id = Uuid::new_v4().to_string();
+        let raw_token = generate_secret_token();
+        let token_hash = hash_token(&raw_token);
+        let name = display_name
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Author");
+        conn.execute(
+            "INSERT INTO user_sessions (id, token_hash, display_name, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![session_id, token_hash, name, now_iso()],
+        )?;
+        Ok((session_id, raw_token, true))
+    }
+
+    pub fn find_session_id_by_token(&self, token: &str) -> Result<Option<(String, String)>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let hash = hash_token(token);
+        conn.query_row(
+            "SELECT id, display_name FROM user_sessions WHERE token_hash = ?1",
+            params![hash],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+    }
+
+    pub fn create_project_from_template(
+        &self,
+        session_id: &str,
+        title: &str,
+        description: &str,
+        template_id: &str,
+        owner_name: &str,
+    ) -> Result<(Project, Member, String), rusqlite::Error> {
+        let tpl = get_template(template_id);
+        let files: Vec<(String, Vec<u8>, bool, String)> = tpl
+            .files
+            .into_iter()
+            .map(|f: TemplateFile| {
+                (
+                    f.path.to_string(),
+                    f.content.to_vec(),
+                    f.is_binary,
+                    f.mime_type.to_string(),
+                )
+            })
+            .collect();
+        self.create_project_with_files(
+            session_id,
+            title,
+            description,
+            tpl.meta.main_file,
+            owner_name,
+            files,
+        )
+    }
+
+    pub fn create_project_with_files(
+        &self,
+        session_id: &str,
+        title: &str,
+        description: &str,
+        main_file: &str,
+        owner_name: &str,
+        files: Vec<(String, Vec<u8>, bool, String)>,
+    ) -> Result<(Project, Member, String), rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let project_id = Uuid::new_v4().to_string();
+        let now = now_iso();
+        tx.execute(
+            "INSERT INTO projects (id, title, description, main_file, compiler, revision, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'auto', 1, ?5, ?5)",
+            params![project_id, title.trim(), description.trim(), main_file, now],
+        )?;
+
+        let member_id = Uuid::new_v4().to_string();
+        let member_token = generate_secret_token();
+        let member_token_hash = hash_token(&member_token);
+        let color = pick_color(0);
+        let display_name = if owner_name.trim().is_empty() {
+            "Owner".to_string()
+        } else {
+            owner_name.trim().to_string()
+        };
+
+        tx.execute(
+            "INSERT INTO members (id, project_id, display_name, role, color, token_hash, created_at)
+             VALUES (?1, ?2, ?3, 'owner', ?4, ?5, ?6)",
+            params![member_id, project_id, display_name, color, member_token_hash, now],
+        )?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO session_memberships (session_id, member_id, project_id)
+             VALUES (?1, ?2, ?3)",
+            params![session_id, member_id, project_id],
+        )?;
+
+        for (path, content, is_binary, mime_type) in &files {
+            let file_id = Uuid::new_v4().to_string();
+            let size_bytes = content.len() as i64;
+            tx.execute(
+                "INSERT INTO project_files (id, project_id, path, is_binary, mime_type, content, size_bytes, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    file_id,
+                    project_id,
+                    path,
+                    if *is_binary { 1 } else { 0 },
+                    mime_type,
+                    content,
+                    size_bytes,
+                    now
+                ],
+            )?;
+            if !is_binary {
+                let text = String::from_utf8_lossy(content);
+                let initial_update = encode_initial_yrs_text(&text);
+                tx.execute(
+                    "INSERT INTO yrs_updates (project_id, file_id, update_blob, revision, member_id, created_at)
+                     VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+                    params![project_id, file_id, initial_update, member_id, now],
+                )?;
+            }
+        }
+
+        // Create initial snapshot
+        let snap_id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO snapshots (id, project_id, revision, label, author_name, created_at)
+             VALUES (?1, ?2, 1, 'Initial project state', ?3, ?4)",
+            params![snap_id, project_id, display_name, now],
+        )?;
+        for (path, content, is_binary, mime_type) in &files {
+            tx.execute(
+                "INSERT INTO snapshot_files (snapshot_id, path, is_binary, mime_type, content)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![snap_id, path, if *is_binary { 1 } else { 0 }, mime_type, content],
+            )?;
+        }
+
+        tx.commit()?;
+
+        let project = Project {
+            id: project_id.clone(),
+            title: title.trim().to_string(),
+            description: description.trim().to_string(),
+            main_file: main_file.to_string(),
+            compiler: "auto".to_string(),
+            revision: 1,
+            last_good_build_id: None,
+            last_good_revision: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        let member = Member {
+            id: member_id,
+            project_id,
+            display_name,
+            role: "owner".to_string(),
+            color,
+            revoked_at: None,
+            created_at: now,
+        };
+        Ok((project, member, member_token))
+    }
+
+    pub fn list_projects_for_session(&self, session_id: &str) -> Result<Vec<ProjectSummary>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.title, p.description, p.main_file, p.compiler, p.revision,
+                    p.last_good_build_id, p.last_good_revision, m.role, m.id, m.display_name,
+                    m.color, p.updated_at,
+                    (SELECT COUNT(*) FROM project_files f WHERE f.project_id = p.id) AS file_count
+             FROM session_memberships sm
+             JOIN members m ON m.id = sm.member_id
+             JOIN projects p ON p.id = sm.project_id
+             WHERE sm.session_id = ?1 AND m.revoked_at IS NULL
+             ORDER BY p.updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok(ProjectSummary {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                description: row.get(2)?,
+                main_file: row.get(3)?,
+                compiler: row.get(4)?,
+                revision: row.get(5)?,
+                last_good_build_id: row.get(6)?,
+                last_good_revision: row.get(7)?,
+                role: row.get(8)?,
+                member_id: row.get(9)?,
+                member_name: row.get(10)?,
+                member_color: row.get(11)?,
+                updated_at: row.get(12)?,
+                file_count: row.get(13)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn get_project(&self, project_id: &str) -> Result<Option<Project>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, title, description, main_file, compiler, revision,
+                    last_good_build_id, last_good_revision, created_at, updated_at
+             FROM projects WHERE id = ?1",
+            params![project_id],
+            |row| {
+                Ok(Project {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    description: row.get(2)?,
+                    main_file: row.get(3)?,
+                    compiler: row.get(4)?,
+                    revision: row.get(5)?,
+                    last_good_build_id: row.get(6)?,
+                    last_good_revision: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn update_project_settings(
+        &self,
+        project_id: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+        main_file: Option<&str>,
+        compiler: Option<&str>,
+    ) -> Result<Option<Project>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        if let Some(t) = title {
+            conn.execute(
+                "UPDATE projects SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                params![t.trim(), now, project_id],
+            )?;
+        }
+        if let Some(d) = description {
+            conn.execute(
+                "UPDATE projects SET description = ?1, updated_at = ?2 WHERE id = ?3",
+                params![d.trim(), now, project_id],
+            )?;
+        }
+        if let Some(mf) = main_file {
+            conn.execute(
+                "UPDATE projects SET main_file = ?1, updated_at = ?2 WHERE id = ?3",
+                params![mf, now, project_id],
+            )?;
+        }
+        if let Some(c) = compiler {
+            conn.execute(
+                "UPDATE projects SET compiler = ?1, updated_at = ?2 WHERE id = ?3",
+                params![c, now, project_id],
+            )?;
+        }
+        drop(conn);
+        self.get_project(project_id)
+    }
+
+    pub fn delete_project(&self, project_id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn find_active_member_for_session(
+        &self,
+        session_id: &str,
+        project_id: &str,
+    ) -> Result<Option<Member>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT m.id, m.project_id, m.display_name, m.role, m.color, m.revoked_at, m.created_at
+             FROM session_memberships sm
+             JOIN members m ON m.id = sm.member_id
+             WHERE sm.session_id = ?1 AND sm.project_id = ?2 AND m.revoked_at IS NULL",
+            params![session_id, project_id],
+            |row| {
+                Ok(Member {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    display_name: row.get(2)?,
+                    role: row.get(3)?,
+                    color: row.get(4)?,
+                    revoked_at: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn find_active_member_by_token(
+        &self,
+        token: &str,
+        project_id: &str,
+    ) -> Result<Option<Member>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let hash = hash_token(token);
+        conn.query_row(
+            "SELECT id, project_id, display_name, role, color, revoked_at, created_at
+             FROM members
+             WHERE token_hash = ?1 AND project_id = ?2 AND revoked_at IS NULL",
+            params![hash, project_id],
+            |row| {
+                Ok(Member {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    display_name: row.get(2)?,
+                    role: row.get(3)?,
+                    color: row.get(4)?,
+                    revoked_at: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn list_members(&self, project_id: &str) -> Result<Vec<Member>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, display_name, role, color, revoked_at, created_at
+             FROM members WHERE project_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![project_id], |row| {
+            Ok(Member {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                display_name: row.get(2)?,
+                role: row.get(3)?,
+                color: row.get(4)?,
+                revoked_at: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn revoke_member(&self, project_id: &str, member_id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE members SET revoked_at = ?1
+             WHERE id = ?2 AND project_id = ?3 AND role != 'owner' AND revoked_at IS NULL",
+            params![now_iso(), member_id, project_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn is_member_active(&self, project_id: &str, member_id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM members WHERE id = ?1 AND project_id = ?2 AND revoked_at IS NULL",
+                params![member_id, project_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn create_invite(
+        &self,
+        project_id: &str,
+        created_by: &str,
+        label: &str,
+        expires_in_secs: i64,
+        max_uses: Option<i64>,
+    ) -> Result<(Invite, String), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let raw_token = generate_secret_token();
+        let token_hash = hash_token(&raw_token);
+        let now = Utc::now();
+        let expires_at = (now + chrono::Duration::seconds(expires_in_secs)).to_rfc3339();
+        let created_at = now.to_rfc3339();
+
+        conn.execute(
+            "INSERT INTO invites (id, project_id, token_hash, label, role, expires_at, max_uses, use_count, created_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'editor', ?5, ?6, 0, ?7, ?8)",
+            params![id, project_id, token_hash, label.trim(), expires_at, max_uses, created_by, created_at],
+        )?;
+
+        Ok((
+            Invite {
+                id,
+                project_id: project_id.to_string(),
+                label: label.trim().to_string(),
+                role: "editor".to_string(),
+                expires_at,
+                max_uses,
+                use_count: 0,
+                revoked_at: None,
+                created_by: created_by.to_string(),
+                created_at,
+            },
+            raw_token,
+        ))
+    }
+
+    pub fn list_invites(&self, project_id: &str) -> Result<Vec<Invite>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, label, role, expires_at, max_uses, use_count, revoked_at, created_by, created_at
+             FROM invites WHERE project_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![project_id], |row| {
+            Ok(Invite {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                label: row.get(2)?,
+                role: row.get(3)?,
+                expires_at: row.get(4)?,
+                max_uses: row.get(5)?,
+                use_count: row.get(6)?,
+                revoked_at: row.get(7)?,
+                created_by: row.get(8)?,
+                created_at: row.get(9)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn revoke_invite(&self, project_id: &str, invite_id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE invites SET revoked_at = ?1 WHERE id = ?2 AND project_id = ?3 AND revoked_at IS NULL",
+            params![now_iso(), invite_id, project_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn inspect_invite_token(&self, raw_token: &str) -> Result<Option<(Invite, String)>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let hash = hash_token(raw_token);
+        conn.query_row(
+            "SELECT i.id, i.project_id, i.label, i.role, i.expires_at, i.max_uses, i.use_count,
+                    i.revoked_at, i.created_by, i.created_at, p.title
+             FROM invites i
+             JOIN projects p ON p.id = i.project_id
+             WHERE i.token_hash = ?1",
+            params![hash],
+            |row| {
+                Ok((
+                    Invite {
+                        id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        label: row.get(2)?,
+                        role: row.get(3)?,
+                        expires_at: row.get(4)?,
+                        max_uses: row.get(5)?,
+                        use_count: row.get(6)?,
+                        revoked_at: row.get(7)?,
+                        created_by: row.get(8)?,
+                        created_at: row.get(9)?,
+                    },
+                    row.get(10)?,
+                ))
+            },
+        )
+        .optional()
+    }
+
+    pub fn redeem_invite(
+        &self,
+        raw_token: &str,
+        session_id: &str,
+        display_name: &str,
+    ) -> Result<Result<(Project, Member, String), &'static str>, rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let hash = hash_token(raw_token);
+
+        struct InviteLookup {
+            id: String,
+            project_id: String,
+            expires_at: String,
+            max_uses: Option<i64>,
+            use_count: i64,
+            revoked_at: Option<String>,
+        }
+        let invite_row: Option<InviteLookup> = tx
+            .query_row(
+                "SELECT id, project_id, expires_at, max_uses, use_count, revoked_at
+                 FROM invites WHERE token_hash = ?1",
+                params![hash],
+                |row| {
+                    Ok(InviteLookup {
+                        id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        expires_at: row.get(2)?,
+                        max_uses: row.get(3)?,
+                        use_count: row.get(4)?,
+                        revoked_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let Some(InviteLookup {
+            id: invite_id,
+            project_id,
+            expires_at,
+            max_uses,
+            use_count,
+            revoked_at,
+        }) = invite_row
+        else {
+            return Ok(Err("invite_not_found"));
+        };
+
+        if revoked_at.is_some() {
+            return Ok(Err("invite_revoked"));
+        }
+
+        if let Ok(exp) = DateTime::parse_from_rfc3339(&expires_at) {
+            if Utc::now() > exp.with_timezone(&Utc) {
+                return Ok(Err("invite_expired"));
+            }
+        } else {
+            return Ok(Err("invite_expired"));
+        }
+
+        if let Some(limit) = max_uses
+            && use_count >= limit
+        {
+            return Ok(Err("invite_exhausted"));
+        }
+
+        let member_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM members WHERE project_id = ?1",
+            params![project_id],
+            |row| row.get(0),
+        )?;
+
+        let member_id = Uuid::new_v4().to_string();
+        let member_token = generate_secret_token();
+        let member_token_hash = hash_token(&member_token);
+        let color = pick_color(member_count as usize);
+        let name = if display_name.trim().is_empty() {
+            format!("Member {}", member_count + 1)
+        } else {
+            display_name.trim().to_string()
+        };
+        let now = now_iso();
+
+        tx.execute(
+            "INSERT INTO members (id, project_id, display_name, role, color, token_hash, invite_id, created_at)
+             VALUES (?1, ?2, ?3, 'editor', ?4, ?5, ?6, ?7)",
+            params![member_id, project_id, name, color, member_token_hash, invite_id, now],
+        )?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO session_memberships (session_id, member_id, project_id)
+             VALUES (?1, ?2, ?3)",
+            params![session_id, member_id, project_id],
+        )?;
+
+        tx.execute(
+            "UPDATE invites SET use_count = use_count + 1 WHERE id = ?1",
+            params![invite_id],
+        )?;
+
+        let project = tx.query_row(
+            "SELECT id, title, description, main_file, compiler, revision,
+                    last_good_build_id, last_good_revision, created_at, updated_at
+             FROM projects WHERE id = ?1",
+            params![project_id],
+            |row| {
+                Ok(Project {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    description: row.get(2)?,
+                    main_file: row.get(3)?,
+                    compiler: row.get(4)?,
+                    revision: row.get(5)?,
+                    last_good_build_id: row.get(6)?,
+                    last_good_revision: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            },
+        )?;
+
+        tx.commit()?;
+
+        let member = Member {
+            id: member_id,
+            project_id,
+            display_name: name,
+            role: "editor".to_string(),
+            color,
+            revoked_at: None,
+            created_at: now,
+        };
+        Ok(Ok((project, member, member_token)))
+    }
+
+    // ---- File Operations ----
+
+    pub fn list_files(&self, project_id: &str) -> Result<Vec<FileEntry>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, path, is_binary, mime_type, size_bytes, updated_at
+             FROM project_files WHERE project_id = ?1 ORDER BY path ASC",
+        )?;
+        let rows = stmt.query_map(params![project_id], |row| {
+            Ok(FileEntry {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                path: row.get(2)?,
+                is_binary: row.get::<_, i64>(3)? != 0,
+                mime_type: row.get(4)?,
+                size_bytes: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn list_files_with_content(&self, project_id: &str) -> Result<Vec<FileRecord>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, path, is_binary, mime_type, size_bytes, updated_at, content
+             FROM project_files WHERE project_id = ?1 ORDER BY path ASC",
+        )?;
+        let rows = stmt.query_map(params![project_id], |row| {
+            Ok(FileRecord {
+                meta: FileEntry {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    path: row.get(2)?,
+                    is_binary: row.get::<_, i64>(3)? != 0,
+                    mime_type: row.get(4)?,
+                    size_bytes: row.get(5)?,
+                    updated_at: row.get(6)?,
+                },
+                content: row.get(7)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn get_file_by_id(&self, project_id: &str, file_id: &str) -> Result<Option<FileRecord>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, project_id, path, is_binary, mime_type, size_bytes, updated_at, content
+             FROM project_files WHERE project_id = ?1 AND id = ?2",
+            params![project_id, file_id],
+            |row| {
+                Ok(FileRecord {
+                    meta: FileEntry {
+                        id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        path: row.get(2)?,
+                        is_binary: row.get::<_, i64>(3)? != 0,
+                        mime_type: row.get(4)?,
+                        size_bytes: row.get(5)?,
+                        updated_at: row.get(6)?,
+                    },
+                    content: row.get(7)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn get_file_by_path(&self, project_id: &str, path: &str) -> Result<Option<FileRecord>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, project_id, path, is_binary, mime_type, size_bytes, updated_at, content
+             FROM project_files WHERE project_id = ?1 AND path = ?2",
+            params![project_id, path],
+            |row| {
+                Ok(FileRecord {
+                    meta: FileEntry {
+                        id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        path: row.get(2)?,
+                        is_binary: row.get::<_, i64>(3)? != 0,
+                        mime_type: row.get(4)?,
+                        size_bytes: row.get(5)?,
+                        updated_at: row.get(6)?,
+                    },
+                    content: row.get(7)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn upsert_file(
+        &self,
+        project_id: &str,
+        path: &str,
+        content: Vec<u8>,
+        is_binary: bool,
+        mime_type: &str,
+        member_id: Option<&str>,
+    ) -> Result<(FileEntry, i64), rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = now_iso();
+        let size_bytes = content.len() as i64;
+
+        let new_rev: i64 = tx.query_row(
+            "UPDATE projects SET revision = revision + 1, updated_at = ?1 WHERE id = ?2 RETURNING revision",
+            params![now, project_id],
+            |row| row.get(0),
+        )?;
+
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM project_files WHERE project_id = ?1 AND path = ?2",
+                params![project_id, path],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let file_id = if let Some(eid) = existing_id {
+            tx.execute(
+                "UPDATE project_files SET is_binary = ?1, mime_type = ?2, content = ?3, size_bytes = ?4, updated_at = ?5
+                 WHERE id = ?6",
+                params![if is_binary { 1 } else { 0 }, mime_type, content, size_bytes, now, eid],
+            )?;
+            tx.execute("DELETE FROM yrs_updates WHERE file_id = ?1", params![eid])?;
+            eid
+        } else {
+            let new_id = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO project_files (id, project_id, path, is_binary, mime_type, content, size_bytes, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![new_id, project_id, path, if is_binary { 1 } else { 0 }, mime_type, content, size_bytes, now],
+            )?;
+            new_id
+        };
+
+        if !is_binary {
+            let text = String::from_utf8_lossy(&content);
+            let initial_update = encode_initial_yrs_text(&text);
+            tx.execute(
+                "INSERT INTO yrs_updates (project_id, file_id, update_blob, revision, member_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![project_id, file_id, initial_update, new_rev, member_id, now],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok((
+            FileEntry {
+                id: file_id,
+                project_id: project_id.to_string(),
+                path: path.to_string(),
+                is_binary,
+                mime_type: mime_type.to_string(),
+                size_bytes,
+                updated_at: now,
+            },
+            new_rev,
+        ))
+    }
+
+    pub fn rename_file(
+        &self,
+        project_id: &str,
+        file_id: &str,
+        new_path: &str,
+    ) -> Result<Option<(FileEntry, String, i64)>, rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let old: Option<(String, bool, String, i64)> = tx
+            .query_row(
+                "SELECT path, is_binary, mime_type, size_bytes FROM project_files WHERE id = ?1 AND project_id = ?2",
+                params![file_id, project_id],
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((old_path, is_binary, mime_type, size_bytes)) = old else {
+            return Ok(None);
+        };
+        let now = now_iso();
+        tx.execute(
+            "UPDATE project_files SET path = ?1, updated_at = ?2 WHERE id = ?3",
+            params![new_path, now, file_id],
+        )?;
+        // Update main_file if this was the main file
+        tx.execute(
+            "UPDATE projects SET main_file = ?1 WHERE id = ?2 AND main_file = ?3",
+            params![new_path, project_id, old_path],
+        )?;
+        let new_rev: i64 = tx.query_row(
+            "UPDATE projects SET revision = revision + 1, updated_at = ?1 WHERE id = ?2 RETURNING revision",
+            params![now, project_id],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(Some((
+            FileEntry {
+                id: file_id.to_string(),
+                project_id: project_id.to_string(),
+                path: new_path.to_string(),
+                is_binary,
+                mime_type,
+                size_bytes,
+                updated_at: now,
+            },
+            old_path,
+            new_rev,
+        )))
+    }
+
+    pub fn delete_file(&self, project_id: &str, file_id: &str) -> Result<Option<(String, i64)>, rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let old_path: Option<String> = tx
+            .query_row(
+                "SELECT path FROM project_files WHERE id = ?1 AND project_id = ?2",
+                params![file_id, project_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(path) = old_path else {
+            return Ok(None);
+        };
+        tx.execute(
+            "DELETE FROM project_files WHERE id = ?1 AND project_id = ?2",
+            params![file_id, project_id],
+        )?;
+        let now = now_iso();
+        let new_rev: i64 = tx.query_row(
+            "UPDATE projects SET revision = revision + 1, updated_at = ?1 WHERE id = ?2 RETURNING revision",
+            params![now, project_id],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(Some((path, new_rev)))
+    }
+
+    pub fn load_yrs_updates(&self, file_id: &str) -> Result<Vec<Vec<u8>>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT update_blob FROM yrs_updates WHERE file_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![file_id], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    /// Persist a Yrs update and materialized file content inside one atomic SQLite transaction,
+    /// returning the newly committed project revision. Must complete before acknowledging to clients.
+    pub fn persist_yrs_update(
+        &self,
+        project_id: &str,
+        file_id: &str,
+        update_blob: &[u8],
+        materialized_text: &str,
+        member_id: &str,
+    ) -> Result<i64, rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = now_iso();
+        let new_rev: i64 = tx.query_row(
+            "UPDATE projects SET revision = revision + 1, updated_at = ?1 WHERE id = ?2 RETURNING revision",
+            params![now, project_id],
+            |row| row.get(0),
+        )?;
+        let bytes = materialized_text.as_bytes();
+        tx.execute(
+            "UPDATE project_files SET content = ?1, size_bytes = ?2, updated_at = ?3 WHERE id = ?4 AND project_id = ?5",
+            params![bytes, bytes.len() as i64, now, file_id, project_id],
+        )?;
+        tx.execute(
+            "INSERT INTO yrs_updates (project_id, file_id, update_blob, revision, member_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![project_id, file_id, update_blob, new_rev, member_id, now],
+        )?;
+        tx.commit()?;
+        Ok(new_rev)
+    }
+
+    // ---- Build Records ----
+
+    pub fn create_build(
+        &self,
+        project_id: &str,
+        source_revision: i64,
+        engine: &str,
+        triggered_by: Option<&str>,
+    ) -> Result<BuildRecord, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO builds (id, project_id, source_revision, engine, status, log_text, diagnostics_json, triggered_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'running', '', '[]', ?5, ?6)",
+            params![id, project_id, source_revision, engine, triggered_by, now],
+        )?;
+        Ok(BuildRecord {
+            id,
+            project_id: project_id.to_string(),
+            source_revision,
+            engine: engine.to_string(),
+            status: "running".to_string(),
+            log_text: String::new(),
+            diagnostics: vec![],
+            duration_ms: None,
+            has_pdf: false,
+            triggered_by: triggered_by.map(|s| s.to_string()),
+            created_at: now,
+            finished_at: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_build(
+        &self,
+        build_id: &str,
+        project_id: &str,
+        source_revision: i64,
+        engine_used: &str,
+        succeeded: bool,
+        pdf_blob: Option<&[u8]>,
+        log_text: &str,
+        diagnostics: &[Diagnostic],
+        duration_ms: i64,
+    ) -> Result<BuildRecord, rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let finished_at = now_iso();
+        let status = if succeeded { "succeeded" } else { "failed" };
+        let diag_json = serde_json::to_string(diagnostics).unwrap_or_else(|_| "[]".to_string());
+
+        tx.execute(
+            "UPDATE builds SET engine = ?1, status = ?2, pdf_blob = ?3, log_text = ?4, diagnostics_json = ?5,
+                    duration_ms = ?6, finished_at = ?7
+             WHERE id = ?8",
+            params![engine_used, status, pdf_blob, log_text, diag_json, duration_ms, finished_at, build_id],
+        )?;
+
+        if succeeded && pdf_blob.is_some() {
+            tx.execute(
+                "UPDATE projects SET last_good_build_id = ?1, last_good_revision = ?2 WHERE id = ?3",
+                params![build_id, source_revision, project_id],
+            )?;
+        }
+
+        let created_at: String = tx.query_row(
+            "SELECT created_at FROM builds WHERE id = ?1",
+            params![build_id],
+            |row| row.get(0),
+        )?;
+        let triggered_by: Option<String> = tx.query_row(
+            "SELECT triggered_by FROM builds WHERE id = ?1",
+            params![build_id],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+
+        Ok(BuildRecord {
+            id: build_id.to_string(),
+            project_id: project_id.to_string(),
+            source_revision,
+            engine: engine_used.to_string(),
+            status: status.to_string(),
+            log_text: log_text.to_string(),
+            diagnostics: diagnostics.to_vec(),
+            duration_ms: Some(duration_ms),
+            has_pdf: pdf_blob.is_some(),
+            triggered_by,
+            created_at,
+            finished_at: Some(finished_at),
+        })
+    }
+
+    pub fn get_latest_build(&self, project_id: &str) -> Result<Option<BuildRecord>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, project_id, source_revision, engine, status, log_text, diagnostics_json,
+                    duration_ms, pdf_blob IS NOT NULL, triggered_by, created_at, finished_at
+             FROM builds WHERE project_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            params![project_id],
+            |row| {
+                let diag_str: String = row.get(6)?;
+                let diagnostics = serde_json::from_str(&diag_str).unwrap_or_default();
+                Ok(BuildRecord {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    source_revision: row.get(2)?,
+                    engine: row.get(3)?,
+                    status: row.get(4)?,
+                    log_text: row.get(5)?,
+                    diagnostics,
+                    duration_ms: row.get(7)?,
+                    has_pdf: row.get::<_, i64>(8)? != 0,
+                    triggered_by: row.get(9)?,
+                    created_at: row.get(10)?,
+                    finished_at: row.get(11)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn list_builds(&self, project_id: &str, limit: i64) -> Result<Vec<BuildRecord>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, source_revision, engine, status, log_text, diagnostics_json,
+                    duration_ms, pdf_blob IS NOT NULL, triggered_by, created_at, finished_at
+             FROM builds WHERE project_id = ?1 ORDER BY rowid DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![project_id, limit], |row| {
+            let diag_str: String = row.get(6)?;
+            let diagnostics = serde_json::from_str(&diag_str).unwrap_or_default();
+            Ok(BuildRecord {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                source_revision: row.get(2)?,
+                engine: row.get(3)?,
+                status: row.get(4)?,
+                log_text: row.get(5)?,
+                diagnostics,
+                duration_ms: row.get(7)?,
+                has_pdf: row.get::<_, i64>(8)? != 0,
+                triggered_by: row.get(9)?,
+                created_at: row.get(10)?,
+                finished_at: row.get(11)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn get_last_good_pdf(&self, project_id: &str) -> Result<Option<(String, i64, Vec<u8>)>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT b.id, b.source_revision, b.pdf_blob
+             FROM projects p
+             JOIN builds b ON b.id = p.last_good_build_id
+             WHERE p.id = ?1 AND b.pdf_blob IS NOT NULL",
+            params![project_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+    }
+
+    // ---- Snapshots (Version History) ----
+
+    pub fn create_snapshot(
+        &self,
+        project_id: &str,
+        label: &str,
+        author_name: &str,
+    ) -> Result<SnapshotMeta, rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let revision: i64 = tx.query_row(
+            "SELECT revision FROM projects WHERE id = ?1",
+            params![project_id],
+            |row| row.get(0),
+        )?;
+        let snap_id = Uuid::new_v4().to_string();
+        let now = now_iso();
+        let clean_label = if label.trim().is_empty() {
+            format!("Snapshot at rev #{}", revision)
+        } else {
+            label.trim().to_string()
+        };
+
+        tx.execute(
+            "INSERT INTO snapshots (id, project_id, revision, label, author_name, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![snap_id, project_id, revision, clean_label, author_name, now],
+        )?;
+
+        tx.execute(
+            "INSERT INTO snapshot_files (snapshot_id, path, is_binary, mime_type, content)
+             SELECT ?1, path, is_binary, mime_type, content FROM project_files WHERE project_id = ?2",
+            params![snap_id, project_id],
+        )?;
+
+        let file_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM snapshot_files WHERE snapshot_id = ?1",
+            params![snap_id],
+            |row| row.get(0),
+        )?;
+
+        tx.commit()?;
+        Ok(SnapshotMeta {
+            id: snap_id,
+            project_id: project_id.to_string(),
+            revision,
+            label: clean_label,
+            author_name: author_name.to_string(),
+            created_at: now,
+            file_count,
+        })
+    }
+
+    pub fn list_snapshots(&self, project_id: &str) -> Result<Vec<SnapshotMeta>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.project_id, s.revision, s.label, s.author_name, s.created_at,
+                    (SELECT COUNT(*) FROM snapshot_files sf WHERE sf.snapshot_id = s.id)
+             FROM snapshots s WHERE s.project_id = ?1 ORDER BY s.rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![project_id], |row| {
+            Ok(SnapshotMeta {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                revision: row.get(2)?,
+                label: row.get(3)?,
+                author_name: row.get(4)?,
+                created_at: row.get(5)?,
+                file_count: row.get(6)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn get_snapshot_files(
+        &self,
+        project_id: &str,
+        snapshot_id: &str,
+    ) -> Result<Option<(SnapshotMeta, Vec<SnapshotFile>)>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let meta: Option<SnapshotMeta> = conn
+            .query_row(
+                "SELECT s.id, s.project_id, s.revision, s.label, s.author_name, s.created_at,
+                        (SELECT COUNT(*) FROM snapshot_files sf WHERE sf.snapshot_id = s.id)
+                 FROM snapshots s WHERE s.id = ?1 AND s.project_id = ?2",
+                params![snapshot_id, project_id],
+                |row| {
+                    Ok(SnapshotMeta {
+                        id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        revision: row.get(2)?,
+                        label: row.get(3)?,
+                        author_name: row.get(4)?,
+                        created_at: row.get(5)?,
+                        file_count: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(meta) = meta else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT path, is_binary, mime_type, content FROM snapshot_files WHERE snapshot_id = ?1 ORDER BY path ASC",
+        )?;
+        let files: Result<Vec<SnapshotFile>, _> = stmt
+            .query_map(params![snapshot_id], |row| {
+                Ok(SnapshotFile {
+                    path: row.get(0)?,
+                    is_binary: row.get::<_, i64>(1)? != 0,
+                    mime_type: row.get(2)?,
+                    content: row.get(3)?,
+                })
+            })?
+            .collect();
+        Ok(Some((meta, files?)))
+    }
+
+    pub fn restore_snapshot(
+        &self,
+        project_id: &str,
+        snapshot_id: &str,
+        member_id: &str,
+    ) -> Result<Option<i64>, rusqlite::Error> {
+        let Some((_, files)) = self.get_snapshot_files(project_id, snapshot_id)? else {
+            return Ok(None);
+        };
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = now_iso();
+        let new_rev: i64 = tx.query_row(
+            "UPDATE projects SET revision = revision + 1, updated_at = ?1 WHERE id = ?2 RETURNING revision",
+            params![now, project_id],
+            |row| row.get(0),
+        )?;
+
+        tx.execute("DELETE FROM project_files WHERE project_id = ?1", params![project_id])?;
+        for f in files {
+            let file_id = Uuid::new_v4().to_string();
+            let size = f.content.len() as i64;
+            tx.execute(
+                "INSERT INTO project_files (id, project_id, path, is_binary, mime_type, content, size_bytes, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![file_id, project_id, f.path, if f.is_binary { 1 } else { 0 }, f.mime_type, f.content, size, now],
+            )?;
+            if !f.is_binary {
+                let text = String::from_utf8_lossy(&f.content);
+                let update = encode_initial_yrs_text(&text);
+                tx.execute(
+                    "INSERT INTO yrs_updates (project_id, file_id, update_blob, revision, member_id, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![project_id, file_id, update, new_rev, member_id, now],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(Some(new_rev))
+    }
+
+    // ---- Collaborative Comments ----
+
+    pub fn list_comments(&self, project_id: &str) -> Result<Vec<Comment>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, file_path, line_number, author_member_id, author_name,
+                    author_color, body, resolved, created_at, updated_at
+             FROM comments WHERE project_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![project_id], |row| {
+            Ok(Comment {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                file_path: row.get(2)?,
+                line_number: row.get(3)?,
+                author_member_id: row.get(4)?,
+                author_name: row.get(5)?,
+                author_color: row.get(6)?,
+                body: row.get(7)?,
+                resolved: row.get::<_, i64>(8)? != 0,
+                created_at: row.get(9)?,
+                updated_at: row.get(10)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn create_comment(
+        &self,
+        project_id: &str,
+        file_path: &str,
+        line_number: i64,
+        member: &Member,
+        body: &str,
+    ) -> Result<Comment, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO comments (id, project_id, file_path, line_number, author_member_id, author_name, author_color, body, resolved, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9)",
+            params![id, project_id, file_path, line_number, member.id, member.display_name, member.color, body.trim(), now],
+        )?;
+        Ok(Comment {
+            id,
+            project_id: project_id.to_string(),
+            file_path: file_path.to_string(),
+            line_number,
+            author_member_id: member.id.clone(),
+            author_name: member.display_name.clone(),
+            author_color: member.color.clone(),
+            body: body.trim().to_string(),
+            resolved: false,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn set_comment_resolved(
+        &self,
+        project_id: &str,
+        comment_id: &str,
+        resolved: bool,
+    ) -> Result<Option<Comment>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        let changed = conn.execute(
+            "UPDATE comments SET resolved = ?1, updated_at = ?2 WHERE id = ?3 AND project_id = ?4",
+            params![if resolved { 1 } else { 0 }, now, comment_id, project_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT id, project_id, file_path, line_number, author_member_id, author_name,
+                    author_color, body, resolved, created_at, updated_at
+             FROM comments WHERE id = ?1",
+            params![comment_id],
+            |row| {
+                Ok(Comment {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    file_path: row.get(2)?,
+                    line_number: row.get(3)?,
+                    author_member_id: row.get(4)?,
+                    author_name: row.get(5)?,
+                    author_color: row.get(6)?,
+                    body: row.get(7)?,
+                    resolved: row.get::<_, i64>(8)? != 0,
+                    created_at: row.get(9)?,
+                    updated_at: row.get(10)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn delete_comment(&self, project_id: &str, comment_id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "DELETE FROM comments WHERE id = ?1 AND project_id = ?2",
+            params![comment_id, project_id],
+        )?;
+        Ok(changed > 0)
+    }
+}
+
+pub fn encode_initial_yrs_text(text: &str) -> Vec<u8> {
+    use yrs::{Doc, ReadTxn, StateVector, Text, Transact};
+    let doc = Doc::new();
+    let ytext = doc.get_or_insert_text("content");
+    {
+        let mut txn = doc.transact_mut();
+        if !text.is_empty() {
+            ytext.insert(&mut txn, 0, text);
+        }
+    }
+    let txn = doc.transact();
+    txn.encode_state_as_update_v1(&StateVector::default())
+}

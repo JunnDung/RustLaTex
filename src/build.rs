@@ -1,0 +1,675 @@
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    path::{Path as StdPath, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{process::Command, sync::Mutex};
+
+use crate::{
+    AppState,
+    auth::{ApiError, require_project_member},
+    db::{BuildRecord, Diagnostic},
+    files::TokenQuery,
+    latex_pdf::compile_latex_builtin,
+};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineInfo {
+    pub id: String,
+    pub name: String,
+    pub available: bool,
+    pub description: String,
+}
+
+#[derive(Clone, Default)]
+pub struct BuildCoordinator {
+    active: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl BuildCoordinator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn try_acquire(&self, project_id: &str, placeholder: &str) -> Option<String> {
+        let mut guard = self.active.lock().await;
+        if let Some(existing) = guard.get(project_id) {
+            return Some(existing.clone());
+        }
+        guard.insert(project_id.to_string(), placeholder.to_string());
+        None
+    }
+
+    pub async fn set_build_id(&self, project_id: &str, build_id: &str) {
+        let mut guard = self.active.lock().await;
+        guard.insert(project_id.to_string(), build_id.to_string());
+    }
+
+    pub async fn release(&self, project_id: &str) {
+        let mut guard = self.active.lock().await;
+        guard.remove(project_id);
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct TriggerBuildRequest {
+    pub engine: Option<String>,
+}
+
+fn find_binary(env_override: Option<&str>, name: &str) -> Option<PathBuf> {
+    if let Some(var) = env_override
+        && let Ok(p) = env::var(var)
+        && !p.trim().is_empty()
+    {
+        let pb = PathBuf::from(p.trim());
+        if pb.exists() {
+            return Some(pb);
+        }
+    }
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{}.exe", name));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+pub fn detect_available_engines() -> Vec<EngineInfo> {
+    let has_tectonic = find_binary(Some("RUSTLATEX_TECTONIC_BIN"), "tectonic").is_some();
+    let has_xelatex = find_binary(None, "xelatex").is_some();
+    let has_pdflatex = find_binary(None, "pdflatex").is_some();
+    let has_lualatex = find_binary(None, "lualatex").is_some();
+
+    vec![
+        EngineInfo {
+            id: "auto".to_string(),
+            name: "Auto (Best Available)".to_string(),
+            available: true,
+            description: "Uses Tectonic / XeLaTeX / pdfLaTeX if installed, else built-in Rust Fast-PDF engine.".to_string(),
+        },
+        EngineInfo {
+            id: "tectonic".to_string(),
+            name: "Tectonic (Rust TeX)".to_string(),
+            available: has_tectonic,
+            description: "Modern self-contained XeTeX-based engine with isolated offline compilation.".to_string(),
+        },
+        EngineInfo {
+            id: "xelatex".to_string(),
+            name: "XeLaTeX".to_string(),
+            available: has_xelatex,
+            description: "Full Unicode & OpenType font TeX Live engine.".to_string(),
+        },
+        EngineInfo {
+            id: "pdflatex".to_string(),
+            name: "pdfLaTeX".to_string(),
+            available: has_pdflatex,
+            description: "Classic TeX Live PDF compiler.".to_string(),
+        },
+        EngineInfo {
+            id: "lualatex".to_string(),
+            name: "LuaLaTeX".to_string(),
+            available: has_lualatex,
+            description: "Modern Lua-scriptable TeX Live compiler.".to_string(),
+        },
+        EngineInfo {
+            id: "builtin".to_string(),
+            name: "Rust Fast-PDF (Built-in)".to_string(),
+            available: true,
+            description: "Zero-dependency embedded pure-Rust LaTeX validator & fast PDF generator (<5ms).".to_string(),
+        },
+    ]
+}
+
+fn resolve_engine(requested: &str) -> Result<String, ApiError> {
+    match requested {
+        "auto" => {
+            if find_binary(Some("RUSTLATEX_TECTONIC_BIN"), "tectonic").is_some() {
+                Ok("tectonic".to_string())
+            } else if find_binary(None, "xelatex").is_some() {
+                Ok("xelatex".to_string())
+            } else if find_binary(None, "pdflatex").is_some() {
+                Ok("pdflatex".to_string())
+            } else if find_binary(None, "lualatex").is_some() {
+                Ok("lualatex".to_string())
+            } else {
+                Ok("builtin".to_string())
+            }
+        }
+        "tectonic" => {
+            if find_binary(Some("RUSTLATEX_TECTONIC_BIN"), "tectonic").is_some() {
+                Ok("tectonic".to_string())
+            } else {
+                Err(ApiError::bad_request(
+                    "Tectonic is not installed on this server. Select 'auto' or 'builtin', or run via Docker.",
+                ))
+            }
+        }
+        "xelatex" | "pdflatex" | "lualatex" => {
+            if find_binary(None, requested).is_some() {
+                Ok(requested.to_string())
+            } else {
+                Err(ApiError::bad_request(format!(
+                    "'{}' is not installed on this server.",
+                    requested
+                )))
+            }
+        }
+        "builtin" => Ok("builtin".to_string()),
+        _ => Err(ApiError::bad_request(format!(
+            "Unsupported compiler engine '{}'",
+            requested
+        ))),
+    }
+}
+
+pub async fn trigger_build(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    body: Option<Json<TriggerBuildRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let member = require_project_member(&state.db, &headers, None, &project_id)?;
+    let project = state
+        .db
+        .get_project(&project_id)?
+        .ok_or_else(|| ApiError::not_found("Project not found"))?;
+
+    let requested_engine = body
+        .and_then(|b| b.0.engine)
+        .unwrap_or_else(|| project.compiler.clone());
+    let engine = resolve_engine(&requested_engine)?;
+
+    // Enforce ONE active build per project
+    if let Some(active_id) = state.builds.try_acquire(&project_id, "pending").await {
+        return Err(ApiError::conflict(format!(
+            "A build ({}) is already in progress for this project",
+            active_id
+        )));
+    }
+
+    // Snapshot committed files & revision atomically from SQLite
+    let source_revision = project.revision;
+    let main_file = project.main_file.clone();
+    let files_list = match state.db.list_files_with_content(&project_id) {
+        Ok(f) => f,
+        Err(e) => {
+            state.builds.release(&project_id).await;
+            return Err(e.into());
+        }
+    };
+
+    let build_row = match state.db.create_build(
+        &project_id,
+        source_revision,
+        &engine,
+        Some(&member.display_name),
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            state.builds.release(&project_id).await;
+            return Err(e.into());
+        }
+    };
+    state.builds.set_build_id(&project_id, &build_row.id).await;
+
+    state
+        .sync
+        .broadcast_project_event(
+            &project_id,
+            json!({
+                "type": "build_started",
+                "build": build_row,
+            }),
+        )
+        .await;
+
+    let file_map: HashMap<String, Vec<u8>> = files_list
+        .into_iter()
+        .map(|f| (f.meta.path, f.content))
+        .collect();
+
+    let started = Instant::now();
+    let result = run_isolated_compile(&engine, &main_file, &file_map).await;
+    let duration_ms = started.elapsed().as_millis() as i64;
+
+    let finished_build: BuildRecord = state.db.finish_build(
+        &build_row.id,
+        &project_id,
+        source_revision,
+        &engine,
+        result.succeeded,
+        result.pdf.as_deref(),
+        &result.log,
+        &result.diagnostics,
+        duration_ms,
+    )?;
+
+    state.builds.release(&project_id).await;
+
+    let updated_project = state.db.get_project(&project_id)?;
+
+    state
+        .sync
+        .broadcast_project_event(
+            &project_id,
+            json!({
+                "type": "build_finished",
+                "build": finished_build,
+                "project": updated_project,
+            }),
+        )
+        .await;
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "build": finished_build,
+            "project": updated_project,
+        })),
+    ))
+}
+
+pub async fn get_builds(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _member = require_project_member(&state.db, &headers, None, &project_id)?;
+    let builds = state.db.list_builds(&project_id, 20)?;
+    let project = state.db.get_project(&project_id)?;
+    Ok(Json(json!({
+        "builds": builds,
+        "latest": builds.first(),
+        "project": project,
+    })))
+}
+
+pub async fn get_latest_pdf(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path(project_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _member = require_project_member(&state.db, &headers, q.token.as_deref(), &project_id)?;
+    let project = state
+        .db
+        .get_project(&project_id)?
+        .ok_or_else(|| ApiError::not_found("Project not found"))?;
+    let Some((build_id, build_rev, pdf_bytes)) = state.db.get_last_good_pdf(&project_id)? else {
+        return Err(ApiError::not_found("No successful PDF build available yet"));
+    };
+
+    let mut resp = Response::new(axum::body::Body::from(pdf_bytes));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/pdf"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&build_id) {
+        resp.headers_mut().insert("X-RustLaTex-Build-Id", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&build_rev.to_string()) {
+        resp.headers_mut().insert("X-RustLaTex-Build-Revision", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&project.revision.to_string()) {
+        resp.headers_mut().insert("X-RustLaTex-Current-Revision", v);
+    }
+    Ok(resp)
+}
+
+struct CompileResult {
+    succeeded: bool,
+    pdf: Option<Vec<u8>>,
+    log: String,
+    diagnostics: Vec<Diagnostic>,
+}
+
+async fn run_isolated_compile(
+    engine: &str,
+    main_file: &str,
+    files: &HashMap<String, Vec<u8>>,
+) -> CompileResult {
+    if engine == "builtin" {
+        let files_owned = files.clone();
+        let main_owned = main_file.to_string();
+        let out = tokio::task::spawn_blocking(move || {
+            compile_latex_builtin(&files_owned, &main_owned)
+        })
+        .await;
+        return match out {
+            Ok(o) => CompileResult {
+                succeeded: o.succeeded,
+                pdf: o.pdf,
+                log: o.log,
+                diagnostics: o.diagnostics,
+            },
+            Err(e) => CompileResult {
+                succeeded: false,
+                pdf: None,
+                log: format!("Internal build worker panic: {e}"),
+                diagnostics: vec![Diagnostic {
+                    file: main_file.to_string(),
+                    line: Some(1),
+                    severity: "error".to_string(),
+                    message: format!("Internal build error: {e}"),
+                    context: None,
+                }],
+            },
+        };
+    }
+
+    // External isolated worker (Tectonic / XeLaTeX / pdfLaTeX / LuaLaTeX)
+    let timeout_secs: u64 = env::var("RUSTLATEX_BUILD_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(45)
+        .clamp(5, 300);
+
+    let temp_root = match tempfile::tempdir() {
+        Ok(d) => d,
+        Err(e) => {
+            return CompileResult {
+                succeeded: false,
+                pdf: None,
+                log: format!("Failed to create isolated temp dir: {e}"),
+                diagnostics: vec![],
+            };
+        }
+    };
+    let src_dir = temp_root.path().join("src");
+    let out_dir = temp_root.path().join("out");
+    if let Err(e) = std::fs::create_dir_all(&src_dir).and_then(|_| std::fs::create_dir_all(&out_dir)) {
+        return CompileResult {
+            succeeded: false,
+            pdf: None,
+            log: format!("Failed preparing build dirs: {e}"),
+            diagnostics: vec![],
+        };
+    }
+
+    // Write immutable project snapshot to isolated src_dir
+    for (rel_path, content) in files {
+        let dest = src_dir.join(rel_path);
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(&dest, content) {
+            return CompileResult {
+                succeeded: false,
+                pdf: None,
+                log: format!("Failed writing snapshot file '{}': {e}", rel_path),
+                diagnostics: vec![],
+            };
+        }
+    }
+
+    let main_path = src_dir.join(main_file);
+    if !main_path.is_file() {
+        return CompileResult {
+            succeeded: false,
+            pdf: None,
+            log: format!("Main file '{}' does not exist in snapshot.", main_file),
+            diagnostics: vec![Diagnostic {
+                file: main_file.to_string(),
+                line: Some(1),
+                severity: "error".to_string(),
+                message: format!("Main file '{}' not found", main_file),
+                context: None,
+            }],
+        };
+    }
+
+    let mut cmd = if engine == "tectonic" {
+        let bin = find_binary(Some("RUSTLATEX_TECTONIC_BIN"), "tectonic")
+            .unwrap_or_else(|| PathBuf::from("tectonic"));
+        let mut c = Command::new(bin);
+        c.arg("--outdir").arg(&out_dir);
+        c.arg("--keep-logs");
+        if let Ok(bundle) = env::var("RUSTLATEX_TECTONIC_BUNDLE")
+            && !bundle.trim().is_empty()
+        {
+            c.arg("-b").arg(bundle.trim());
+        } else if env::var("RUSTLATEX_TECTONIC_OFFLINE").ok().as_deref() == Some("1") {
+            c.arg("--only-cached");
+        }
+        c.arg(&main_path);
+        c
+    } else {
+        let bin = find_binary(None, engine).unwrap_or_else(|| PathBuf::from(engine));
+        let mut c = Command::new(bin);
+        c.arg("-no-shell-escape")
+            .arg("-interaction=nonstopmode")
+            .arg("-file-line-error")
+            .arg("-halt-on-error")
+            .arg("-output-directory")
+            .arg(&out_dir)
+            .arg(&main_path);
+        c
+    };
+
+    cmd.current_dir(&src_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    // Strip proxy env vars when offline bundle mode is active
+    if env::var("RUSTLATEX_TECTONIC_OFFLINE").ok().as_deref() == Some("1") {
+        cmd.env("HTTP_PROXY", "http://127.0.0.1:0")
+            .env("HTTPS_PROXY", "http://127.0.0.1:0");
+    }
+
+    let output = match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            return CompileResult {
+                succeeded: false,
+                pdf: None,
+                log: format!("Failed to spawn compiler '{}': {e}", engine),
+                diagnostics: vec![Diagnostic {
+                    file: main_file.to_string(),
+                    line: Some(1),
+                    severity: "error".to_string(),
+                    message: format!("Compiler '{}' execution failed: {e}", engine),
+                    context: None,
+                }],
+            };
+        }
+        Err(_) => {
+            return CompileResult {
+                succeeded: false,
+                pdf: None,
+                log: format!(
+                    "Compilation timed out after {} seconds (killed isolated worker).",
+                    timeout_secs
+                ),
+                diagnostics: vec![Diagnostic {
+                    file: main_file.to_string(),
+                    line: None,
+                    severity: "error".to_string(),
+                    message: format!("Build exceeded {}s timeout limit", timeout_secs),
+                    context: None,
+                }],
+            };
+        }
+    };
+
+    let stem = StdPath::new(main_file)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("main");
+    let pdf_path = out_dir.join(format!("{}.pdf", stem));
+    let log_path = out_dir.join(format!("{}.log", stem));
+
+    let mut combined_log = String::new();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stdout.is_empty() {
+        combined_log.push_str(&stdout);
+        combined_log.push('\n');
+    }
+    if !stderr.is_empty() {
+        combined_log.push_str(&stderr);
+        combined_log.push('\n');
+    }
+    if let Ok(log_file) = std::fs::read_to_string(&log_path) {
+        combined_log.push_str("\n--- TeX Log ---\n");
+        combined_log.push_str(&log_file);
+    }
+
+    let known_files: HashSet<String> = files.keys().cloned().collect();
+    let diagnostics = parse_tex_log(&combined_log, main_file, &known_files);
+
+    if output.status.success()
+        && let Ok(pdf_bytes) = std::fs::read(&pdf_path)
+        && pdf_bytes.starts_with(b"%PDF")
+    {
+        return CompileResult {
+            succeeded: true,
+            pdf: Some(pdf_bytes),
+            log: combined_log,
+            diagnostics,
+        };
+    }
+
+    let mut final_diags = diagnostics;
+    if !final_diags.iter().any(|d| d.severity == "error") {
+        final_diags.push(Diagnostic {
+            file: main_file.to_string(),
+            line: None,
+            severity: "error".to_string(),
+            message: format!("Compilation with '{}' failed (exit {:?})", engine, output.status.code()),
+            context: None,
+        });
+    }
+
+    CompileResult {
+        succeeded: false,
+        pdf: None,
+        log: combined_log,
+        diagnostics: final_diags,
+    }
+}
+
+/// Parses TeX, pdfLaTeX, XeLaTeX, LuaLaTeX, and Tectonic compiler logs into clickable
+/// file:line diagnostics, including engine incompatibility hints.
+pub fn parse_tex_log(
+    log: &str,
+    main_file: &str,
+    known_files: &HashSet<String>,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let re_file_line = Regex::new(r"^(?:error:\s*)?([^\s:]+\.tex):(\d+):\s*(.+)$").unwrap();
+    let re_warn_line = Regex::new(r"Warning:\s*(.+?)\s+on input line\s+(\d+)").unwrap();
+    let re_lnum = Regex::new(r"^l\.(\d+)\s*(.*)$").unwrap();
+
+    let lines: Vec<&str> = log.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+
+        if let Some(cap) = re_file_line.captures(line) {
+            let raw_path = cap[1].replace('\\', "/");
+            let file = resolve_known_file(&raw_path, known_files, main_file);
+            let line_num = cap[2].parse::<usize>().ok();
+            diagnostics.push(Diagnostic {
+                file,
+                line: line_num,
+                severity: "error".to_string(),
+                message: cap[3].trim().to_string(),
+                context: None,
+            });
+            i += 1;
+            continue;
+        }
+
+        if let Some(err_msg) = line.strip_prefix("! ") {
+            let mut found_line = None;
+            let mut context = None;
+            for lookahead in lines.iter().skip(i + 1).take(6) {
+                let t = lookahead.trim();
+                if let Some(lcap) = re_lnum.captures(t) {
+                    found_line = lcap[1].parse::<usize>().ok();
+                    let ctx = lcap[2].trim();
+                    if !ctx.is_empty() {
+                        context = Some(ctx.to_string());
+                    }
+                    break;
+                }
+            }
+            diagnostics.push(Diagnostic {
+                file: main_file.to_string(),
+                line: found_line,
+                severity: "error".to_string(),
+                message: err_msg.trim().to_string(),
+                context,
+            });
+            i += 1;
+            continue;
+        }
+
+        if let Some(cap) = re_warn_line.captures(line) {
+            diagnostics.push(Diagnostic {
+                file: main_file.to_string(),
+                line: cap[2].parse::<usize>().ok(),
+                severity: "warning".to_string(),
+                message: cap[1].trim().to_string(),
+                context: None,
+            });
+        }
+
+        i += 1;
+    }
+
+    // Engine incompatibility diagnostics
+    if log.contains("fontspec requires XeTeX or LuaTeX")
+        || log.contains("Fatal Package fontspec Error")
+    {
+        diagnostics.push(Diagnostic {
+            file: main_file.to_string(),
+            line: Some(1),
+            severity: "error".to_string(),
+            message: "Engine incompatibility: this template requires XeLaTeX, LuaLaTeX, or Tectonic (fontspec is not supported by pdfLaTeX).".to_string(),
+            context: None,
+        });
+    }
+
+    diagnostics
+}
+
+fn resolve_known_file(raw: &str, known: &HashSet<String>, fallback: &str) -> String {
+    let trimmed = raw.trim_start_matches("./");
+    if known.contains(trimmed) {
+        return trimmed.to_string();
+    }
+    for k in known {
+        if trimmed.ends_with(k) {
+            return k.clone();
+        }
+    }
+    fallback.to_string()
+}
