@@ -148,9 +148,32 @@ Open **⚡ MCP & Git** in the top toolbar (or the **🤖 AI & MCP** sidebar) to 
 
 ### Privacy-First Streaming AI Copilot & Image-to-LaTeX Vision OCR
 
-- **Live SSE Streaming Copilot (`src/ai.rs`)**: Open **🤖 AI & MCP → Copilot**, choose a preset (**Ollama `qwen3-coder`**, **OpenAI `gpt-5-mini`**, **OpenRouter `claude-sonnet-4.6`**, or **Google Gemini `gemini-2.5-flash`**) or click **🔍 Models** to auto-detect local models. Highlight any passage in the editor for surgical **Selection-Aware Rewrites**, watch tokens stream live over SSE, and review every document rewrite in the **Human-in-the-Loop Diff Modal**. API keys are **never stored on disk or in SQLite**.
-- **Image-to-LaTeX Vision OCR (`🤖 AI & MCP → 📷 OCR`)**: Paste (`Ctrl+V`), drop, or upload a screenshot of handwritten math, textbook equations, or tables → transcribe via any Vision LLM (`qwen3-vl`, `gpt-5-mini`, `gemini-2.5-flash`) → inspect the **live KaTeX render** and insert at cursor in one click.
-- **Zero-Key AI Context Bundle**: Click **📋 Copy AI Context (No Key Needed)** (`GET /api/projects/{id}/ai/context`) to copy a clean Markdown bundle (project structure, active `.tex`, `.bib`, and diagnostics) for any external LLM chat.
+- **Live SSE Streaming Copilot (`src/ai.rs`)**: Open **🤖 AI & MCP → Copilot**, choose a preset (**Ollama `qwen3-coder:latest`**, **OpenAI `gpt-5-mini`**, **OpenRouter `anthropic/claude-sonnet-4.6`**, or **Google Gemini `gemini-2.5-flash`**) or click **🔍 Models** to auto-detect local/provider models as clickable chips. Highlight any passage in the editor for surgical **Selection-Aware Rewrites** (line-windowed splicing preserves duplicate text elsewhere in the file), watch thinking status and output tokens stream live over SSE, and review every document rewrite in the **Human-in-the-Loop Diff Modal** (auto-snapshot before apply). API keys are held **strictly in memory for the current session** and are **never stored in `localStorage`, on disk, or in SQLite**.
+- **Image-to-LaTeX Vision OCR (`🤖 AI & MCP → 📷 OCR`)**: Paste (`Ctrl+V` anywhere in the OCR tab), drop, or upload a screenshot of handwritten math, textbook equations, or tables → transcribe via any Vision LLM (e.g., local Ollama `qwen3-vl:2b` / `qwen3-vl:latest`, `gpt-5-mini`, `gemini-2.5-flash`) → inspect the **live KaTeX render** (`equation`, `align`, `gather` supported) and insert at cursor in one click.
+- **Zero-Key AI Context Bundle**: Click **📋 Copy AI Context (No Key Needed)** (`GET /api/projects/{id}/ai/context`) to copy a structured Markdown bundle (project files, section outline, active `.tex`, `.bib` entries, and latest build diagnostics) for any external LLM chat.
+
+#### Running Copilot & Vision OCR Locally with Ollama (100% Free & Private)
+
+1. **Install and start Ollama** (listens on `http://localhost:11434`):
+   ```sh
+   # Start the local Ollama daemon (if the desktop app isn't already running)
+   ollama serve
+   ```
+2. **Pull a local text/coding model for Copilot and a Vision model for OCR**:
+   ```sh
+   # Copilot text/LaTeX model (choose qwen3-coder for best quality, or lightweight qwen3:1.7b for ~1.4 GB VRAM)
+   ollama pull qwen3-coder
+   # Lightweight alternative: ollama pull qwen3:1.7b
+
+   # Vision OCR model (qwen3-vl:2b is ~1.9 GB and fits easily on 6 GB GPUs; or pull qwen3-vl for larger size)
+   ollama pull qwen3-vl:2b
+   ```
+3. **Connect inside RustLaTex**:
+   - Open a project → click **🤖 AI & MCP** in the left rail → **Copilot** tab.
+   - Click the **Ollama (Qwen3)** preset (`http://localhost:11434/v1`), leave **API Key** blank, and click **🔍 Models** to detect installed models and pick one from the clickable chips.
+   - Highlight lines in the editor to see the live `🎯 Lx–y` badge, click **✍️ Polish Sel** (or enter a custom rewrite prompt), watch tokens stream over SSE, and click **✅ Accept & Apply** in the Diff Modal.
+   - Switch to **📷 OCR**, pick your vision model (e.g. `qwen3-vl:2b`), choose **∑ Equation**, **⊞ Table**, or **📄 Page**, paste (`Ctrl+V`) / drop / upload an image, click **✨ Convert Image → LaTeX**, verify the live KaTeX preview, and click **Insert LaTeX at Cursor**.
+   - Optional: raise `RUSTLATEX_AI_TIMEOUT_SECS` (default `180`) if running large local vision models on CPU.
 
 ---
 
@@ -241,6 +264,7 @@ Alternatively, place `tectonic.exe` anywhere and point `RUSTLATEX_TECTONIC_BIN` 
 | `RUSTLATEX_TECTONIC_OFFLINE` | `0` | Set `1` to pass `--only-cached` and block network during builds |
 | `RUSTLATEX_MCP_URL` | *(CLI flag `--url`)* | Target `/api/projects/{id}/mcp` URL when running `rustlatex --mcp-stdio` |
 | `RUSTLATEX_MCP_TOKEN` | *(CLI flag `--token`)* | Scoped `rlt_mcp_*` agent token when running `rustlatex --mcp-stdio` |
+| `RUSTLATEX_AI_TIMEOUT_SECS` | `180` | Timeout (seconds, `15–600`) for non-streaming Copilot & Vision OCR requests |
 
 ---
 
@@ -265,7 +289,7 @@ npm run test:e2e
 
 ### Playwright E2E Suite (`frontend/playwright.config.ts`, `frontend/e2e/`)
 
-The Chromium E2E suite automatically builds stale frontend assets (via `npm run build`), launches the release binary (`cargo run --release --locked`) on `127.0.0.1:3133` with an isolated SQLite database under `target/playwright-e2e/`, and verifies all six user flows end-to-end:
+The Chromium E2E suite automatically builds stale frontend assets (via `npm run build`), launches the release binary (`cargo run --release --locked`) on `127.0.0.1:3133` with an isolated SQLite database under `target/playwright-e2e/`, and verifies all seven user flows end-to-end:
 
 - `frontend/e2e/editor-katex.spec.ts` — Opening the app, editing LaTeX in CodeMirror 6, live KaTeX 0.19 preview, word counter, and floating math preview card.
 - `frontend/e2e/fast-pdf.spec.ts` — Compiling to a valid PDF via the built-in Rust Fast-PDF fallback path (`auto` → `builtin` when TeX is absent, or explicit `builtin`), diagnostics drawer, and last-good PDF preservation on syntax error.
@@ -273,6 +297,7 @@ The Chromium E2E suite automatically builds stale frontend assets (via `npm run 
 - `frontend/e2e/collaboration.spec.ts` — Two isolated browser contexts joining via invite link, live online avatars, Yjs awareness cursors, and bidirectional CRDT edit convergence.
 - `frontend/e2e/persistence.spec.ts` — SQLite WAL durability across browser reload and a cold browser context without IndexedDB.
 - `frontend/e2e/external-tex.spec.ts` — Live external TeX compilation (`auto` → `tectonic`/TeX Live), engine switching (`auto` / `builtin` / explicit external), deduplicated error diagnostics with last-good PDF preservation, and multi-page forward/reverse SyncTeX. Skips gracefully with an explicit reason when no external TeX binary is installed (e.g. TeX-free CI).
+- `frontend/e2e/ai-copilot-ocr.spec.ts` — Zero-Key AI Context Bundle, provider presets, `🔍 Models` auto-detection chips, live selection-aware SSE streaming rewrite → Human-in-the-Loop Diff Modal accept, Vision OCR upload → live KaTeX render → Insert at Cursor, and zero API key persistence (`localStorage` / `sessionStorage`).
 
 Optional environment variables: `RUSTLATEX_E2E_PORT` (default `3133`), `RUSTLATEX_E2E_BASE_URL` (attach to an already-running server), `RUSTLATEX_E2E_FORCE_FRONTEND_BUILD=1` (force a fresh Vite build before launch).
 

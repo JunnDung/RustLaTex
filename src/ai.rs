@@ -10,7 +10,7 @@ use axum::{
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{convert::Infallible, time::Duration};
+use std::{convert::Infallible, env, time::Duration};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -19,6 +19,15 @@ use crate::{
     mcp::analyze_project_structure,
     shared_http_client,
 };
+
+fn ai_request_timeout() -> Duration {
+    let secs = env::var("RUSTLATEX_AI_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(180)
+        .clamp(15, 600);
+    Duration::from_secs(secs)
+}
 
 #[derive(Deserialize)]
 pub struct ContextQuery {
@@ -187,6 +196,29 @@ fn build_task_prompts(
     (is_file_rewrite, false, title, sys, usr)
 }
 
+fn line_byte_range(text: &str, start_line: usize, end_line: usize) -> Option<(usize, usize)> {
+    if start_line == 0 || end_line < start_line {
+        return None;
+    }
+    let mut line_starts = vec![0usize];
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(idx + 1);
+        }
+    }
+    let total_lines = line_starts.len();
+    if start_line > total_lines {
+        return None;
+    }
+    let start_byte = line_starts[start_line - 1];
+    let end_byte = if end_line < total_lines {
+        line_starts[end_line]
+    } else {
+        text.len()
+    };
+    Some((start_byte, end_byte))
+}
+
 fn splice_selection_into_file(
     file_text: &str,
     selected_text: Option<&str>,
@@ -196,13 +228,40 @@ fn splice_selection_into_file(
 ) -> String {
     if let Some(sel) = selected_text
         && !sel.is_empty()
-        && let Some(pos) = file_text.find(sel)
     {
-        let mut out = String::with_capacity(file_text.len() + replacement.len());
-        out.push_str(&file_text[..pos]);
-        out.push_str(replacement);
-        out.push_str(&file_text[pos + sel.len()..]);
-        return out;
+        // Prefer matching inside the exact selected line window so duplicate phrases earlier in the file are never corrupted.
+        if let (Some(s1), Some(s2)) = (start_line, end_line)
+            && let Some((win_start, win_end)) = line_byte_range(file_text, s1, s2)
+        {
+            let window = &file_text[win_start..win_end];
+            if let Some(rel) = window.find(sel) {
+                let abs_start = win_start + rel;
+                let mut out = String::with_capacity(file_text.len() + replacement.len());
+                out.push_str(&file_text[..abs_start]);
+                out.push_str(replacement);
+                out.push_str(&file_text[abs_start + sel.len()..]);
+                return out;
+            }
+            // Handle CRLF file content when editor selection uses LF
+            if window.contains('\r') {
+                let sel_crlf = sel.replace("\r\n", "\n").replace('\n', "\r\n");
+                if let Some(rel) = window.find(&sel_crlf) {
+                    let abs_start = win_start + rel;
+                    let rep_crlf = replacement.replace("\r\n", "\n").replace('\n', "\r\n");
+                    let mut out = String::with_capacity(file_text.len() + rep_crlf.len());
+                    out.push_str(&file_text[..abs_start]);
+                    out.push_str(&rep_crlf);
+                    out.push_str(&file_text[abs_start + sel_crlf.len()..]);
+                    return out;
+                }
+            }
+        } else if let Some(pos) = file_text.find(sel) {
+            let mut out = String::with_capacity(file_text.len() + replacement.len());
+            out.push_str(&file_text[..pos]);
+            out.push_str(replacement);
+            out.push_str(&file_text[pos + sel.len()..]);
+            return out;
+        }
     }
     if let (Some(s1), Some(s2)) = (start_line, end_line) {
         let lines: Vec<&str> = file_text.lines().collect();
@@ -218,11 +277,21 @@ fn splice_selection_into_file(
         }
         return joined;
     }
+    if let Some(sel) = selected_text
+        && !sel.is_empty()
+        && let Some(pos) = file_text.find(sel)
+    {
+        let mut out = String::with_capacity(file_text.len() + replacement.len());
+        out.push_str(&file_text[..pos]);
+        out.push_str(replacement);
+        out.push_str(&file_text[pos + sel.len()..]);
+        return out;
+    }
     replacement.to_string()
 }
 
-/// Generates a clean, zero-API-key Markdown context bundle (active file + diagnostics + outline + citations)
-/// so users can paste full project context into any AI chat or local LLM in one click.
+/// Generates a clean, zero-API-key Markdown context bundle (project structure, outline, active file,
+/// bibliography, and diagnostics) so users can paste full project context into any AI chat or local LLM in one click.
 pub async fn get_ai_context_bundle(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -235,9 +304,10 @@ pub async fn get_ai_context_bundle(
         .get_project(&project_id)?
         .ok_or_else(|| ApiError::not_found("Project not found"))?;
     let target = q.file_path.as_deref().unwrap_or(&project.main_file);
-    let content = state
-        .db
-        .get_file_by_path(&project_id, target)?
+    let files = state.db.list_files_with_content(&project_id)?;
+    let content = files
+        .iter()
+        .find(|f| f.meta.path == target)
         .map(|f| String::from_utf8_lossy(&f.content).to_string())
         .unwrap_or_default();
     let analysis = analyze_project_structure(&state, &project_id)?;
@@ -247,8 +317,63 @@ pub async fn get_ai_context_bundle(
         .map(|b| serde_json::to_string_pretty(&b.diagnostics).unwrap_or_else(|_| "[]".to_string()))
         .unwrap_or_else(|| "[]".to_string());
 
+    let mut file_tree_lines: Vec<String> = files
+        .iter()
+        .map(|f| {
+            if f.meta.is_binary {
+                format!("- `{}` (binary, {} bytes)", f.meta.path, f.meta.size_bytes)
+            } else {
+                format!("- `{}` ({} bytes)", f.meta.path, f.meta.size_bytes)
+            }
+        })
+        .collect();
+    file_tree_lines.sort();
+    let files_md = if file_tree_lines.is_empty() {
+        "- *(none)*".to_string()
+    } else {
+        file_tree_lines.join("\n")
+    };
+
+    let outline_md = if analysis.outline.is_empty() {
+        "- *(no section headings detected)*".to_string()
+    } else {
+        analysis
+            .outline
+            .iter()
+            .map(|o| format!("- `{}:{}` — `\\{}{{{}}}`", o.file, o.line, o.level, o.title))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    const MAX_BIB_CHARS: usize = 8192;
+    let mut bib_sections = Vec::new();
+    let mut bib_chars_used = 0usize;
+    for f in &files {
+        if !f.meta.is_binary && f.meta.path.to_ascii_lowercase().ends_with(".bib") {
+            let bib_text = String::from_utf8_lossy(&f.content);
+            let remaining = MAX_BIB_CHARS.saturating_sub(bib_chars_used);
+            if remaining == 0 {
+                break;
+            }
+            let excerpt: String = bib_text.chars().take(remaining).collect();
+            let truncated = bib_text.chars().count() > remaining;
+            bib_chars_used += excerpt.chars().count();
+            bib_sections.push(format!(
+                "### `{}`\n```bibtex\n{}{}\n```",
+                f.meta.path,
+                excerpt.trim_end(),
+                if truncated { "\n% ... (truncated)" } else { "" }
+            ));
+        }
+    }
+    let bib_md = if bib_sections.is_empty() {
+        "_No `.bib` files in project._".to_string()
+    } else {
+        bib_sections.join("\n\n")
+    };
+
     let bundle = format!(
-        "# RustLaTex Project Context: {}\n\n- **Active file:** `{}` (rev #{}, ~{} words)\n- **Main file:** `{}`\n- **BibTeX keys:** {}\n- **Broken refs:** {}\n- **Undefined citations:** {}\n\n## Diagnostics\n```json\n{}\n```\n\n## Source (`{}`)\n```latex\n{}\n```\n",
+        "# RustLaTex Project Context: {}\n\n- **Active file:** `{}` (rev #{}, ~{} words)\n- **Main file:** `{}`\n- **BibTeX keys:** {}\n- **Broken refs:** {}\n- **Undefined citations:** {}\n\n## Project Files\n{}\n\n## Outline\n{}\n\n## Bibliography\n{}\n\n## Diagnostics\n```json\n{}\n```\n\n## Source (`{}`)\n```latex\n{}\n```\n",
         project.title,
         target,
         project.revision,
@@ -257,6 +382,9 @@ pub async fn get_ai_context_bundle(
         if analysis.bib_keys.is_empty() { "none".to_string() } else { analysis.bib_keys.join(", ") },
         if analysis.broken_refs.is_empty() { "none".to_string() } else { analysis.broken_refs.join(", ") },
         if analysis.undefined_citations.is_empty() { "none".to_string() } else { analysis.undefined_citations.join(", ") },
+        files_md,
+        outline_md,
+        bib_md,
         diags_str,
         target,
         content,
@@ -281,43 +409,80 @@ pub async fn list_ai_models(
     let client = shared_http_client()?;
 
     let mut models: Vec<String> = Vec::new();
+    let mut any_ok = false;
+    let mut last_error: Option<String> = None;
+
     let models_url = format!("{}/models", base);
     let mut rb = client.get(&models_url).timeout(Duration::from_secs(10));
     if !req.api_key.trim().is_empty() {
         rb = rb.bearer_auth(req.api_key.trim());
     }
-    if let Ok(resp) = rb.send().await
-        && resp.status().is_success()
-        && let Ok(v) = resp.json::<Value>().await
-        && let Some(arr) = v["data"].as_array()
-    {
-        for m in arr {
-            if let Some(id) = m["id"].as_str() {
-                models.push(id.to_string());
+    match rb.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            any_ok = true;
+            if let Ok(v) = resp.json::<Value>().await
+                && let Some(arr) = v["data"].as_array()
+            {
+                for m in arr {
+                    if let Some(id) = m["id"].as_str() {
+                        models.push(id.to_string());
+                    }
+                }
             }
+        }
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            last_error = Some(format!(
+                "AI provider returned HTTP {} for '{}': {}",
+                status,
+                models_url,
+                body.chars().take(180).collect::<String>()
+            ));
+        }
+        Err(err) => {
+            last_error = Some(format!("Could not reach AI provider at '{}': {err}", models_url));
         }
     }
 
-    // Fallback for Ollama native `/api/tags` when `/v1/models` is empty
+    // Fallback for Ollama native `/api/tags` when `/v1/models` is empty or unavailable
     if models.is_empty()
         && let Some(root) = base.strip_suffix("/v1")
     {
         let tags_url = format!("{}/api/tags", root);
-        if let Ok(resp) = client
+        match client
             .get(&tags_url)
             .timeout(Duration::from_secs(10))
             .send()
             .await
-            && resp.status().is_success()
-            && let Ok(v) = resp.json::<Value>().await
-            && let Some(arr) = v["models"].as_array()
         {
-            for m in arr {
-                if let Some(name) = m["name"].as_str() {
-                    models.push(name.to_string());
+            Ok(resp) if resp.status().is_success() => {
+                any_ok = true;
+                if let Ok(v) = resp.json::<Value>().await
+                    && let Some(arr) = v["models"].as_array()
+                {
+                    for m in arr {
+                        if let Some(name) = m["name"].as_str() {
+                            models.push(name.to_string());
+                        }
+                    }
                 }
             }
+            Ok(resp) if last_error.is_none() => {
+                let status = resp.status();
+                last_error = Some(format!("Ollama tags endpoint returned HTTP {}", status));
+            }
+            Err(err) if last_error.is_none() => {
+                last_error = Some(format!("Could not reach Ollama at '{}': {err}", tags_url));
+            }
+            _ => {}
         }
+    }
+
+    if !any_ok {
+        return Err(ApiError::bad_request(last_error.unwrap_or_else(|| {
+            format!("Could not list models from '{}'", base)
+        })));
     }
 
     models.sort();
@@ -337,7 +502,7 @@ pub async fn run_ai_assist(
     Path(project_id): Path<String>,
     Json(req): Json<AiAssistRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let member = require_project_editor(&state.db, &headers, &project_id)?;
+    let member = require_project_member(&state.db, &headers, None, &project_id)?;
     let project = state
         .db
         .get_project(&project_id)?
@@ -362,13 +527,16 @@ pub async fn run_ai_assist(
 
     let (is_file_rewrite, is_selection, title, system_prompt, user_prompt) =
         build_task_prompts(&req, &file_text, &diags_str);
+    if is_file_rewrite {
+        let _editor = require_project_editor(&state.db, &headers, &project_id)?;
+    }
 
     let endpoint = format!("{}/chat/completions", base);
     let client = shared_http_client()?;
 
     let mut request_builder = client
         .post(&endpoint)
-        .timeout(Duration::from_secs(90))
+        .timeout(ai_request_timeout())
         .json(&json!({
         "model": req.model.trim(),
         "temperature": 0.2,
@@ -405,11 +573,11 @@ pub async fn run_ai_assist(
         .trim()
         .to_string();
 
-    if raw_reply.is_empty() {
+    let clean_tex = clean_ai_output(&raw_reply);
+    if clean_tex.is_empty() {
         return Err(ApiError::bad_request("AI provider returned an empty response"));
     }
 
-    let clean_tex = strip_markdown_fences(&raw_reply);
     let mut created_proposal = None;
     if is_file_rewrite && req.submit_as_proposal {
         let proposed_full = if is_selection {
@@ -456,15 +624,53 @@ pub async fn run_ai_assist(
     })))
 }
 
+fn process_sse_data_line(
+    data: &str,
+    accumulated: &mut String,
+    tx: &mpsc::UnboundedSender<String>,
+) -> Result<bool, String> {
+    if data == "[DONE]" {
+        return Ok(true);
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(data) {
+        if let Some(err_val) = v.get("error")
+            && !err_val.is_null()
+        {
+            let msg = err_val
+                .get("message")
+                .and_then(|m| m.as_str())
+                .or_else(|| err_val.as_str())
+                .unwrap_or("Upstream AI streaming error");
+            return Err(msg.to_string());
+        }
+        let delta_obj = &v["choices"][0]["delta"];
+        if let Some(reasoning) = delta_obj["reasoning"]
+            .as_str()
+            .or_else(|| delta_obj["reasoning_content"].as_str())
+            && !reasoning.is_empty()
+        {
+            let _ = tx.send(json!({ "thinking": reasoning }).to_string());
+        }
+        if let Some(delta) = delta_obj["content"].as_str()
+            && !delta.is_empty()
+        {
+            accumulated.push_str(delta);
+            let _ = tx.send(json!({ "delta": delta }).to_string());
+        }
+    }
+    Ok(false)
+}
+
 /// Real-time Server-Sent Events (SSE) Streaming AI Copilot endpoint (`POST /api/projects/{id}/ai/stream`).
-/// Streams token deltas live (`data: {"delta":"..."}`) and emits `data: {"done":true,"reply":...,"proposal":...}` on completion.
+/// Streams token deltas live (`data: {"delta":"..."}`), optional reasoning tokens (`data: {"thinking":"..."}`),
+/// and emits `data: {"done":true,"reply":...,"proposal":...}` on completion.
 pub async fn stream_ai_assist(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(project_id): Path<String>,
     Json(req): Json<AiAssistRequest>,
 ) -> Result<Response, ApiError> {
-    let member = require_project_editor(&state.db, &headers, &project_id)?;
+    let member = require_project_member(&state.db, &headers, None, &project_id)?;
     let project = state
         .db
         .get_project(&project_id)?
@@ -487,6 +693,9 @@ pub async fn stream_ai_assist(
 
     let (is_file_rewrite, is_selection, title, system_prompt, user_prompt) =
         build_task_prompts(&req, &file_text, &diags_str);
+    if is_file_rewrite {
+        let _editor = require_project_editor(&state.db, &headers, &project_id)?;
+    }
 
     let endpoint = format!("{}/chat/completions", base);
     let client = shared_http_client()?;
@@ -549,42 +758,35 @@ pub async fn stream_ai_assist(
                 let _ = tx.send(json!({ "delta": txt }).to_string());
             }
         } else {
-            let mut buf = String::new();
+            // Buffer raw bytes and split on '\n' so multi-byte UTF-8 characters split across chunks never corrupt.
+            let mut raw_buf: Vec<u8> = Vec::new();
             let mut stream_err: Option<String> = None;
             'stream: loop {
                 match upstream.chunk().await {
                     Ok(Some(chunk)) => {
-                        buf.push_str(&String::from_utf8_lossy(&chunk));
-                        while let Some(pos) = buf.find('\n') {
-                            let line = buf[..pos].trim().to_string();
-                            buf.drain(..=pos);
+                        raw_buf.extend_from_slice(&chunk);
+                        while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                            let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+                            let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
                             if let Some(data_raw) = line.strip_prefix("data:") {
-                                let data = data_raw.trim();
-                                if data == "[DONE]" {
-                                    break 'stream;
-                                }
-                                if let Ok(v) = serde_json::from_str::<Value>(data)
-                                    && let Some(delta) = v["choices"][0]["delta"]["content"].as_str()
-                                    && !delta.is_empty()
-                                {
-                                    accumulated.push_str(delta);
-                                    let _ = tx.send(json!({ "delta": delta }).to_string());
+                                match process_sse_data_line(data_raw.trim(), &mut accumulated, &tx) {
+                                    Ok(true) => break 'stream,
+                                    Ok(false) => {}
+                                    Err(err_msg) => {
+                                        stream_err = Some(err_msg);
+                                        break 'stream;
+                                    }
                                 }
                             }
                         }
                     }
                     Ok(None) => {
-                        let trailing = buf.trim();
-                        if let Some(data_raw) = trailing.strip_prefix("data:") {
-                            let data = data_raw.trim();
-                            if data != "[DONE]"
-                                && let Ok(v) = serde_json::from_str::<Value>(data)
-                                && let Some(delta) = v["choices"][0]["delta"]["content"].as_str()
-                                && !delta.is_empty()
-                            {
-                                accumulated.push_str(delta);
-                                let _ = tx.send(json!({ "delta": delta }).to_string());
-                            }
+                        let trailing = String::from_utf8_lossy(&raw_buf).trim().to_string();
+                        if let Some(data_raw) = trailing.strip_prefix("data:")
+                            && let Err(err_msg) =
+                                process_sse_data_line(data_raw.trim(), &mut accumulated, &tx)
+                        {
+                            stream_err = Some(err_msg);
                         }
                         break;
                     }
@@ -600,7 +802,7 @@ pub async fn stream_ai_assist(
             }
         }
 
-        let clean_tex = strip_markdown_fences(&accumulated);
+        let clean_tex = clean_ai_output(&accumulated);
         if clean_tex.is_empty() {
             let _ = tx.send(json!({ "error": "AI provider returned an empty response" }).to_string());
             return;
@@ -619,7 +821,7 @@ pub async fn stream_ai_assist(
             } else {
                 clean_tex.clone()
             };
-            if let Ok(prop) = state_clone.db.create_ai_proposal(
+            match state_clone.db.create_ai_proposal(
                 &project_id_clone,
                 &file_path,
                 &title,
@@ -628,17 +830,25 @@ pub async fn stream_ai_assist(
                 base_rev,
                 &proposed_full,
             ) {
-                state_clone
-                    .sync
-                    .broadcast_project_event(
-                        &project_id_clone,
-                        json!({
-                            "type": "proposal_created",
-                            "proposal": prop,
-                        }),
-                    )
-                    .await;
-                created_proposal = Some(prop);
+                Ok(prop) => {
+                    state_clone
+                        .sync
+                        .broadcast_project_event(
+                            &project_id_clone,
+                            json!({
+                                "type": "proposal_created",
+                                "proposal": prop,
+                            }),
+                        )
+                        .await;
+                    created_proposal = Some(prop);
+                }
+                Err(err) => {
+                    let _ = tx.send(
+                        json!({ "error": format!("Failed to save AI proposal: {err}") }).to_string(),
+                    );
+                    return;
+                }
             }
         }
 
@@ -700,7 +910,7 @@ pub async fn run_image_to_latex_ocr(
 
     let mut request_builder = client
         .post(&endpoint)
-        .timeout(Duration::from_secs(90))
+        .timeout(ai_request_timeout())
         .json(&json!({
         "model": req.model.trim(),
         "temperature": 0.1,
@@ -741,16 +951,37 @@ pub async fn run_image_to_latex_ocr(
         .unwrap_or("")
         .trim()
         .to_string();
-    if raw.is_empty() {
+    let latex = clean_ai_output(&raw);
+    if latex.is_empty() {
         return Err(ApiError::bad_request("Vision AI returned an empty transcription"));
     }
 
-    let latex = strip_markdown_fences(&raw);
     Ok(Json(json!({
         "latex": latex,
         "mode": req.mode,
         "model": req.model.trim(),
     })))
+}
+
+fn strip_think_tags(s: &str) -> String {
+    let mut out = s.to_string();
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(start) = lower.find("<think>") else {
+            break;
+        };
+        if let Some(rel_end) = lower[start + 7..].find("</think>") {
+            let end = start + 7 + rel_end + 8;
+            out.replace_range(start..end, "");
+        } else {
+            // Unclosed leading think tag without closing tag: drop from <think> to end only if text precedes it
+            if start > 0 {
+                out.truncate(start);
+            }
+            break;
+        }
+    }
+    out.trim().to_string()
 }
 
 fn strip_markdown_fences(s: &str) -> String {
@@ -768,4 +999,55 @@ fn strip_markdown_fences(s: &str) -> String {
             .to_string();
     }
     trimmed.to_string()
+}
+
+fn clean_ai_output(s: &str) -> String {
+    strip_markdown_fences(&strip_think_tags(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_splice_selection_uses_line_window_for_duplicate_text() {
+        let doc = "\\documentclass{article}\n\\begin{document}\nThis method is good.\n\\section{Experiments}\nWe evaluate.\nThis method is good.\n\\end{document}\n";
+        let spliced = splice_selection_into_file(
+            doc,
+            Some("This method is good."),
+            Some(6),
+            Some(6),
+            "Our approach achieves strong empirical performance.",
+        );
+        let lines: Vec<&str> = spliced.lines().collect();
+        assert_eq!(lines[2], "This method is good.");
+        assert_eq!(lines[5], "Our approach achieves strong empirical performance.");
+    }
+
+    #[test]
+    fn test_splice_selection_partial_inline_and_crlf() {
+        let doc = "Line one: alpha.\r\nLine two: alpha and beta.\r\n";
+        let spliced = splice_selection_into_file(
+            doc,
+            Some("alpha"),
+            Some(2),
+            Some(2),
+            "\\alpha",
+        );
+        assert_eq!(spliced, "Line one: alpha.\r\nLine two: \\alpha and beta.\r\n");
+    }
+
+    #[test]
+    fn test_clean_ai_output_strips_think_tags_and_fences() {
+        let raw = "<think>\nLet me derive this carefully...\n</think>\n\n```latex\n\\begin{equation}\nE = mc^2\n\\end{equation}\n```";
+        assert_eq!(clean_ai_output(raw), "\\begin{equation}\nE = mc^2\n\\end{equation}");
+    }
+
+    #[test]
+    fn test_validate_ai_base_url_rejects_invalid() {
+        assert!(validate_ai_base_url("http://localhost:11434/v1/").unwrap() == "http://localhost:11434/v1");
+        assert!(validate_ai_base_url("https://api.openai.com/v1").is_ok());
+        assert!(validate_ai_base_url("ftp://localhost:11434/v1").is_err());
+        assert!(validate_ai_base_url("http://local host/v1").is_err());
+    }
 }

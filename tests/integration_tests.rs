@@ -4317,3 +4317,386 @@ async fn test_mcp_stdio_bridge_end_to_end() {
         .unwrap();
     assert!(status.success(), "stdio bridge exited with {:?}", status);
 }
+
+#[tokio::test]
+async fn test_ai_copilot_ocr_context_security_and_edge_cases() {
+    use axum::{
+        Router,
+        body::{Body, Bytes},
+        http::HeaderMap as MockHeaders,
+        response::{IntoResponse, Response},
+        routing::{get, post},
+    };
+    use futures_util::stream;
+
+    // 1. Mock provider #1: full OpenAI-compatible server with reasoning tokens, split UTF-8 chunks,
+    //    <think> tag output, and Authorization verification.
+    let sentinel_key = "sk-rustlatex-zero-persist-audit-token-4242";
+    let expected_auth = format!("Bearer {}", sentinel_key);
+    let expected_auth_models = expected_auth.clone();
+    let expected_auth_chat = expected_auth.clone();
+
+    let mock_router = Router::new()
+        .route(
+            "/v1/models",
+            get(move |headers: MockHeaders| {
+                let auth_ok = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v == expected_auth_models)
+                    .unwrap_or(false);
+                async move {
+                    if !auth_ok {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({ "error": "unauthorized" })),
+                        )
+                            .into_response();
+                    }
+                    axum::Json(json!({
+                        "data": [
+                            { "id": "qwen3:1.7b" },
+                            { "id": "qwen3-vl:2b" }
+                        ]
+                    }))
+                    .into_response()
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |headers: MockHeaders, axum::Json(body): axum::Json<Value>| {
+                let auth_ok = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v == expected_auth_chat)
+                    .unwrap_or(false);
+                async move {
+                    if !auth_ok {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({ "error": "missing bearer key" })),
+                        )
+                            .into_response();
+                    }
+                    let is_stream = body["stream"].as_bool().unwrap_or(false);
+                    let is_vision = body["messages"][0]["content"].is_array();
+                    if is_vision {
+                        return axum::Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "content": "<think>Reading equation...</think>\n```latex\n\\begin{equation}\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n\\end{equation}\n```"
+                                }
+                            }]
+                        }))
+                        .into_response();
+                    }
+                    if is_stream {
+                        // Emit reasoning delta, then split a multi-byte UTF-8 Vietnamese word ("Tiếng Việt")
+                        // across two raw byte chunks to verify byte-safe SSE buffering.
+                        let line1 = format!(
+                            "data: {}\n\n",
+                            json!({ "choices": [{ "delta": { "content": "", "reasoning": "Thinking step 1" } }] })
+                        );
+                        let line2 = format!(
+                            "data: {}\n\n",
+                            json!({ "choices": [{ "delta": { "content": "Tiếng Việt — improved sentence." } }] })
+                        );
+                        let line2_bytes = line2.as_bytes();
+                        // Split right inside the UTF-8 sequence of 'ế'
+                        let split_at = line2
+                            .find('ế')
+                            .map(|idx| idx + 1)
+                            .unwrap_or(line2_bytes.len() / 2);
+                        let part_a = Bytes::copy_from_slice(&line2_bytes[..split_at]);
+                        let part_b = Bytes::copy_from_slice(&line2_bytes[split_at..]);
+                        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+                            Ok(Bytes::from(line1)),
+                            Ok(part_a),
+                            Ok(part_b),
+                            Ok(Bytes::from("data: [DONE]\n\n")),
+                        ];
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from_stream(stream::iter(chunks)))
+                            .unwrap();
+                    }
+                    axum::Json(json!({
+                        "choices": [{
+                            "message": { "content": "<think>Internal draft</think>\n\\begin{equation}\nE = mc^2\n\\end{equation}" }
+                        }]
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+    let mock_base = format!("http://{}/v1", mock_addr);
+
+    // 2. Mock provider #2: Ollama native `/api/tags` fallback when `/v1/models` returns empty
+    let tags_router = Router::new()
+        .route("/v1/models", get(|| async { axum::Json(json!({ "data": [] })) }))
+        .route(
+            "/api/tags",
+            get(|| async {
+                axum::Json(json!({
+                    "models": [
+                        { "name": "qwen3-coder:latest" },
+                        { "name": "qwen3-vl:2b" }
+                    ]
+                }))
+            }),
+        );
+    let tags_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tags_addr = tags_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(tags_listener, tags_router).await;
+    });
+    let tags_base = format!("http://{}/v1", tags_addr);
+
+    // Use a real on-disk SQLite file so we can audit the raw DB/WAL bytes for zero API-key persistence!
+    let tmp_db = NamedTempFile::new().unwrap();
+    let db_path = tmp_db.path().to_path_buf();
+    let db = Database::open(&db_path).unwrap();
+    let srv = TestServer::start_with_db(db).await;
+
+    let owner = client_with_cookies();
+    let viewer = client_with_cookies();
+
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({ "title": "AI Security & Edge Cases", "owner_name": "Alice", "template": "article" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+    // Create a viewer member via invite
+    let inv: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/invites", project_id)))
+        .json(&json!({ "label": "ReadOnly", "role": "viewer", "expires_in_seconds": 3600 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let redeemed = viewer
+        .post(srv.url(&format!("/api/invites/{}/redeem", inv["token"].as_str().unwrap())))
+        .json(&json!({ "display_name": "ViewerBob" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redeemed.status(), StatusCode::OK);
+
+    // Put duplicate text on lines 3 and 6 of main.tex to test line-windowed selection splicing
+    let dup_tex = "\\documentclass{article}\n\\begin{document}\nRepeated sentence.\n\\section{Results}\nSome body text.\nRepeated sentence.\n\\end{document}\n";
+    let up = owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "main.tex", "content": dup_tex }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up.status(), StatusCode::CREATED);
+
+    // A. Zero-Key AI Context Bundle includes project files, outline, bibliography, diagnostics, and source
+    let ctx: Value = viewer
+        .get(srv.url(&format!("/api/projects/{}/ai/context?file_path=main.tex", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bundle = ctx["bundle"].as_str().unwrap();
+    assert!(bundle.contains("## Project Files"), "bundle missing Project Files");
+    assert!(bundle.contains("`main.tex`"), "bundle missing main.tex in Project Files");
+    assert!(bundle.contains("## Outline"), "bundle missing Outline");
+    assert!(bundle.contains("Results"), "bundle missing Results section in Outline");
+    assert!(bundle.contains("## Bibliography"), "bundle missing Bibliography section");
+    assert!(bundle.contains("@"), "bundle missing BibTeX entry content");
+    assert!(bundle.contains("## Diagnostics"), "bundle missing Diagnostics");
+    assert!(bundle.contains("## Source (`main.tex`)"), "bundle missing Source");
+
+    // B. Model auto-detection: unreachable -> 400; 401 -> 400 (no key leak); Ollama /api/tags fallback -> 200
+    let unreach = owner
+        .post(srv.url(&format!("/api/projects/{}/ai/models", project_id)))
+        .json(&json!({ "base_url": "http://127.0.0.1:1/v1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unreach.status(), StatusCode::BAD_REQUEST);
+
+    let unauth = owner
+        .post(srv.url(&format!("/api/projects/{}/ai/models", project_id)))
+        .json(&json!({ "base_url": mock_base, "api_key": "wrong-key" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::BAD_REQUEST);
+    let unauth_text = unauth.text().await.unwrap();
+    assert!(!unauth_text.contains("wrong-key"));
+
+    let tags_res: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/ai/models", project_id)))
+        .json(&json!({ "base_url": tags_base }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tags_res["count"], 2);
+    assert!(tags_res["models"].as_array().unwrap().iter().any(|m| m == "qwen3-vl:2b"));
+
+    let authed_models: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/ai/models", project_id)))
+        .json(&json!({ "base_url": mock_base, "api_key": sentinel_key }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(authed_models["count"], 2);
+
+    // C. Streaming selection rewrite with reasoning tokens + split UTF-8 + duplicate line window
+    let stream_resp = owner
+        .post(srv.url(&format!("/api/projects/{}/ai/stream", project_id)))
+        .json(&json!({
+            "base_url": mock_base,
+            "api_key": sentinel_key,
+            "model": "qwen3:1.7b",
+            "task": "polish",
+            "file_path": "main.tex",
+            "selected_text": "Repeated sentence.",
+            "selection_start_line": 6,
+            "selection_end_line": 6,
+            "submit_as_proposal": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let stream_body = stream_resp.text().await.unwrap();
+    assert!(stream_body.contains("\"thinking\":\"Thinking step 1\""));
+    assert!(stream_body.contains("Tiếng Việt — improved sentence."));
+
+    let done_payload: Value = stream_body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+        .find(|v| v["done"] == true)
+        .expect("expected done SSE event");
+    let prop_id = done_payload["proposal"]["id"].as_str().unwrap().to_string();
+    let proposed_content = done_payload["proposal"]["proposed_content"].as_str().unwrap();
+    let prop_lines: Vec<&str> = proposed_content.lines().collect();
+    assert_eq!(prop_lines[2], "Repeated sentence.", "line 3 must stay untouched");
+    assert_eq!(prop_lines[5], "Tiếng Việt — improved sentence.", "line 6 must be rewritten");
+
+    // Diff + Accept proposal -> auto-snapshot + updates file
+    let diff_res: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/proposals/{}/diff", project_id, prop_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diff_res["additions"], 1);
+    assert_eq!(diff_res["deletions"], 1);
+
+    let acc_res = owner
+        .post(srv.url(&format!("/api/projects/{}/proposals/{}/accept", project_id, prop_id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(acc_res.status(), StatusCode::OK);
+
+    // D. Viewer permissions: read-only tasks (formula) allowed, file rewrite tasks (polish) -> 403
+    let viewer_formula = viewer
+        .post(srv.url(&format!("/api/projects/{}/ai/assist", project_id)))
+        .json(&json!({
+            "base_url": mock_base,
+            "api_key": sentinel_key,
+            "model": "qwen3:1.7b",
+            "task": "formula",
+            "file_path": "main.tex",
+            "instruction": "Einstein equation"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(viewer_formula.status(), StatusCode::OK);
+    let vf_json: Value = viewer_formula.json().await.unwrap();
+    assert_eq!(vf_json["reply"], "\\begin{equation}\nE = mc^2\n\\end{equation}");
+
+    let viewer_rewrite = viewer
+        .post(srv.url(&format!("/api/projects/{}/ai/stream", project_id)))
+        .json(&json!({
+            "base_url": mock_base,
+            "api_key": sentinel_key,
+            "model": "qwen3:1.7b",
+            "task": "polish",
+            "file_path": "main.tex"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(viewer_rewrite.status(), StatusCode::FORBIDDEN);
+
+    // E. Vision OCR strips <think> + fences and rejects invalid data URLs
+    let bad_ocr = owner
+        .post(srv.url(&format!("/api/projects/{}/ai/ocr", project_id)))
+        .json(&json!({
+            "base_url": mock_base,
+            "api_key": sentinel_key,
+            "model": "qwen3-vl:2b",
+            "image_data_url": "https://example.com/not-a-data-url.png",
+            "mode": "equation"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ocr.status(), StatusCode::BAD_REQUEST);
+
+    let good_ocr: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/ai/ocr", project_id)))
+        .json(&json!({
+            "base_url": mock_base,
+            "api_key": sentinel_key,
+            "model": "qwen3-vl:2b",
+            "image_data_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            "mode": "equation"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        good_ocr["latex"],
+        "\\begin{equation}\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n\\end{equation}"
+    );
+
+    // F. Zero-Persistence Privacy Audit: sentinel API key MUST NOT exist anywhere in SQLite (.db / -wal / -shm)
+    for suffix in ["", "-wal", "-shm"] {
+        let p = format!("{}{}", db_path.display(), suffix);
+        if let Ok(bytes) = std::fs::read(&p) {
+            assert!(
+                !bytes.windows(sentinel_key.len()).any(|w| w == sentinel_key.as_bytes()),
+                "API key leaked into SQLite file: {}",
+                p
+            );
+        }
+    }
+}

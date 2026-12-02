@@ -382,6 +382,9 @@ async function renderWorkspace(projectId) {
     return;
   }
 
+  // Never persist AI API keys to browser storage; scrub any legacy key from older builds.
+  localStorage.removeItem('rustlatex.ai.apiKey');
+
   // Workspace live state
   const state = {
     project: boot.project,
@@ -397,8 +400,14 @@ async function renderWorkspace(projectId) {
     mcpTokens: boot.mcp_tokens || [],
     mcpAudit: boot.mcp_audit || [],
     aiSubTab: 'proposals', // 'proposals' | 'copilot' | 'ocr' | 'feed'
+    aiBaseUrl: localStorage.getItem('rustlatex.ai.baseUrl') || 'http://localhost:11434/v1',
+    aiModel: localStorage.getItem('rustlatex.ai.model') || 'qwen3-coder:latest',
+    aiVisionModel: localStorage.getItem('rustlatex.ai.visionModel') || 'qwen3-vl:latest',
+    aiApiKey: '', // Strictly in-memory for the active session; never written to disk/localStorage/SQLite
+    aiCustomInst: '',
     aiLastReply: '',
     aiStreamText: '',
+    aiThinkingText: '',
     aiModels: [],
     aiBusy: false,
     ocrImageUrl: '',
@@ -864,8 +873,25 @@ async function renderWorkspace(projectId) {
       updateSyncBadge();
     }
   };
+  const onGlobalOcrPaste = (ev) => {
+    if (state.sidebarTab !== 'ai' || state.aiSubTab !== 'ocr') return;
+    const items = Array.from(ev.clipboardData?.items || []);
+    const imgItem = items.find((it) => it.type.startsWith('image/'));
+    if (!imgItem) return;
+    const file = imgItem.getAsFile();
+    if (!file) return;
+    ev.preventDefault();
+    const reader = new FileReader();
+    reader.onload = () => {
+      state.ocrImageUrl = String(reader.result || '');
+      state.ocrResult = '';
+      renderSidebar();
+    };
+    reader.readAsDataURL(file);
+  };
   window.addEventListener('online', onBrowserOnline);
   window.addEventListener('offline', onBrowserOffline);
+  window.addEventListener('paste', onGlobalOcrPaste);
 
   activeWorkspaceCleanup = () => {
     disposed = true;
@@ -874,6 +900,7 @@ async function renderWorkspace(projectId) {
     if (autoCompileTimer) clearTimeout(autoCompileTimer);
     window.removeEventListener('online', onBrowserOnline);
     window.removeEventListener('offline', onBrowserOffline);
+    window.removeEventListener('paste', onGlobalOcrPaste);
     if (editorCtrl) {
       editorCtrl.destroy();
       editorCtrl = null;
@@ -980,6 +1007,7 @@ async function renderWorkspace(projectId) {
         const posEl = document.getElementById('sb-pos');
         if (posEl) posEl.textContent = `Ln ${pos.line}, Col ${pos.col}`;
         highlightPreviewForCursor(file.path, pos.line);
+        updateCopilotSelectionUi();
       },
       onMathAtCursor: (mathInfo) => {
         const floatEl = document.getElementById('math-float');
@@ -1500,6 +1528,58 @@ async function renderWorkspace(projectId) {
     if (!badge) return;
     badge.style.display = pendingCount > 0 ? 'grid' : 'none';
     badge.textContent = String(pendingCount);
+  }
+
+  function updateCopilotSelectionUi() {
+    if (state.sidebarTab !== 'ai' || state.aiSubTab !== 'copilot') return;
+    const selInfo = editorCtrl?.getSelectionInfo() || null;
+    const badge = document.getElementById('ai-selection-badge');
+    if (badge) {
+      if (selInfo) {
+        badge.textContent = `🎯 L${selInfo.startLine}–${selInfo.endLine}`;
+        badge.style.display = 'inline-flex';
+      } else {
+        badge.textContent = '';
+        badge.style.display = 'none';
+      }
+    }
+    const polishBtn = document.querySelector('.ai-run-task[data-task="polish"]');
+    if (polishBtn) {
+      polishBtn.textContent = selInfo ? '✍️ Polish Sel' : '✍️ Polish';
+    }
+  }
+
+  function prepareOcrKatexSource(rawLatex) {
+    let s = String(rawLatex || '').trim();
+    if (!s) return '';
+    // Strip optional <think> blocks and markdown code fences defensively
+    s = s.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    if (s.startsWith('```')) {
+      const nl = s.indexOf('\n');
+      s = nl >= 0 ? s.slice(nl + 1) : s.slice(3);
+      s = s.replace(/```$/, '').trim();
+    }
+    // Remove \label{...} which KaTeX renders as an error
+    s = s.replace(/\\label\{[^}]*\}/g, '').trim();
+    // Convert top-level align/gather environments to KaTeX-compatible aligned/gathered
+    s = s
+      .replace(/\\begin\{align\*?\}/g, '\\begin{aligned}')
+      .replace(/\\end\{align\*?\}/g, '\\end{aligned}')
+      .replace(/\\begin\{gather\*?\}/g, '\\begin{gathered}')
+      .replace(/\\end\{gather\*?\}/g, '\\end{gathered}');
+    // Unwrap outer equation / display / inline math delimiters
+    s = s
+      .replace(/^\\begin\{equation\*?\}\s*/i, '')
+      .replace(/\s*\\end\{equation\*?\}$/i, '')
+      .replace(/^\$\$\s*/, '')
+      .replace(/\s*\$\$$/, '')
+      .replace(/^\\\[\s*/, '')
+      .replace(/\s*\\\]$/, '')
+      .trim();
+    if (s.startsWith('$') && s.endsWith('$') && s.length > 2 && !s.slice(1, -1).includes('$')) {
+      s = s.slice(1, -1).trim();
+    }
+    return s;
   }
 
   function renderSidebar() {
@@ -2174,11 +2254,20 @@ async function renderWorkspace(projectId) {
           btn.onclick = () => openProposalDiffModal(btn.dataset.id);
         });
       } else if (state.aiSubTab === 'copilot') {
-        const savedBase = localStorage.getItem('rustlatex.ai.baseUrl') || 'http://localhost:11434/v1';
-        const savedModel = localStorage.getItem('rustlatex.ai.model') || 'qwen3-coder:latest';
-        const savedKey = localStorage.getItem('rustlatex.ai.apiKey') || '';
         const curFile = state.files.find((f) => f.id === state.activeFileId)?.path || state.project.main_file;
         const selInfo = editorCtrl?.getSelectionInfo() || null;
+        const modelChipsHtml =
+          state.aiModels.length > 0
+            ? `<div class="ai-model-chips" id="ai-model-chips">
+                 ${state.aiModels
+                   .slice(0, 12)
+                   .map(
+                     (m) =>
+                       `<button type="button" class="ai-model-chip ${state.aiModel === m ? 'active' : ''}" data-model="${esc(m)}">${esc(m)}</button>`
+                   )
+                   .join('')}
+               </div>`
+            : '';
 
         content.innerHTML = `
           ${subTabsHtml}
@@ -2194,15 +2283,16 @@ async function renderWorkspace(projectId) {
               <button class="sm ai-preset" data-url="https://openrouter.ai/api/v1" data-model="anthropic/claude-sonnet-4.6" style="justify-content:center">OpenRouter</button>
               <button class="sm ai-preset" data-url="https://generativelanguage.googleapis.com/v1beta/openai" data-model="gemini-2.5-flash" style="justify-content:center">Gemini</button>
             </div>
-            <input type="text" id="ai-base-url" value="${esc(savedBase)}" placeholder="Base URL (e.g. http://localhost:11434/v1)" style="font-size:11.5px;padding:5px 7px" />
-            <input type="text" id="ai-model" list="ai-models-datalist" value="${esc(savedModel)}" placeholder="Model (e.g. qwen3-coder:latest)" style="font-size:11.5px;padding:5px 7px" />
+            <input type="text" id="ai-base-url" value="${esc(state.aiBaseUrl)}" placeholder="Base URL (e.g. http://localhost:11434/v1)" style="font-size:11.5px;padding:5px 7px" />
+            <input type="text" id="ai-model" list="ai-models-datalist" value="${esc(state.aiModel)}" placeholder="Model (e.g. qwen3-coder:latest)" style="font-size:11.5px;padding:5px 7px" />
             <datalist id="ai-models-datalist">
               ${state.aiModels.map((m) => `<option value="${esc(m)}"></option>`).join('')}
             </datalist>
-            <input type="password" id="ai-key" value="${esc(savedKey)}" placeholder="API Key (optional for local Ollama)" style="font-size:11.5px;padding:5px 7px;background:var(--bg-input);border:1px solid var(--border);border-radius:7px" />
+            ${modelChipsHtml}
+            <input type="password" id="ai-key" value="${esc(state.aiApiKey)}" autocomplete="off" placeholder="API Key (session-only; optional for Ollama)" style="font-size:11.5px;padding:5px 7px;background:var(--bg-input);border:1px solid var(--border);border-radius:7px" />
             <div style="font-size:11px;color:var(--text-muted);display:flex;justify-content:space-between;align-items:center;gap:4px">
               <span>Target: <code>${esc(curFile)}</code></span>
-              ${selInfo ? `<span class="badge accent" style="font-size:10px;padding:0 5px">🎯 L${selInfo.startLine}–${selInfo.endLine}</span>` : ''}
+              <span id="ai-selection-badge" class="badge accent" style="font-size:10px;padding:0 5px;display:${selInfo ? 'inline-flex' : 'none'}">${selInfo ? `🎯 L${selInfo.startLine}–${selInfo.endLine}` : ''}</span>
             </div>
             <div class="ai-action-grid">
               <button class="ai-run-task" data-task="fix_errors" ${state.aiBusy || state.isReadOnly ? 'disabled' : ''}>🪄 Fix Errors</button>
@@ -2212,22 +2302,54 @@ async function renderWorkspace(projectId) {
               <button class="ai-run-task" data-task="peer_review" ${state.aiBusy ? 'disabled' : ''}>🔎 Peer Review</button>
               <button class="ai-run-task" data-task="formula" ${state.aiBusy ? 'disabled' : ''}>🧮 Formula</button>
             </div>
-            <textarea id="ai-custom-inst" rows="2" placeholder="Describe a formula, rewrite instruction, or question…" style="font-size:12px"></textarea>
+            <textarea id="ai-custom-inst" rows="2" placeholder="Describe a formula, rewrite instruction, or question…" style="font-size:12px">${esc(state.aiCustomInst)}</textarea>
             <button id="btn-ai-custom" class="primary sm" style="justify-content:center" ${state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? '⚡ Streaming…' : '✨ Stream AI Assist'}</button>
             <div id="ai-stream-slot">
               ${
                 state.aiBusy
-                  ? `<div class="ai-stream-box" id="ai-stream-live">${esc(state.aiStreamText || 'Connecting to AI stream…')}</div>`
+                  ? `<div class="ai-stream-box" id="ai-stream-live">${esc(state.aiStreamText || (state.aiThinkingText ? `🧠 Thinking… ${state.aiThinkingText.slice(-160)}` : 'Connecting to AI stream…'))}</div>`
                   : state.aiLastReply
                     ? `<div style="display:flex;flex-direction:column;gap:5px">
                          <pre class="code-block-copy" style="max-height:180px;white-space:pre-wrap">${esc(state.aiLastReply)}</pre>
-                         <button id="btn-insert-ai-reply" class="sm primary" style="justify-content:center">Insert at Cursor</button>
+                         <button id="btn-insert-ai-reply" class="sm primary" style="justify-content:center" ${state.isReadOnly ? 'disabled' : ''}>Insert at Cursor</button>
                        </div>`
                     : ''
               }
             </div>
           </div>
         `;
+
+        const baseInput = document.getElementById('ai-base-url');
+        const modelInput = document.getElementById('ai-model');
+        const keyInput = document.getElementById('ai-key');
+        const instInput = document.getElementById('ai-custom-inst');
+        baseInput.oninput = () => {
+          state.aiBaseUrl = baseInput.value.trim();
+          localStorage.setItem('rustlatex.ai.baseUrl', state.aiBaseUrl);
+        };
+        modelInput.oninput = () => {
+          state.aiModel = modelInput.value.trim();
+          localStorage.setItem('rustlatex.ai.model', state.aiModel);
+        };
+        keyInput.oninput = () => {
+          // Strictly in-memory; never saved to localStorage or disk!
+          state.aiApiKey = keyInput.value;
+        };
+        instInput.oninput = () => {
+          state.aiCustomInst = instInput.value;
+        };
+
+        content.querySelectorAll('.ai-model-chip').forEach((chip) => {
+          chip.onclick = () => {
+            const chosen = chip.dataset.model || '';
+            state.aiModel = chosen;
+            modelInput.value = chosen;
+            localStorage.setItem('rustlatex.ai.model', chosen);
+            content.querySelectorAll('.ai-model-chip').forEach((c) => {
+              c.classList.toggle('active', c.dataset.model === chosen);
+            });
+          };
+        });
 
         document.getElementById('btn-copy-ai-ctx').onclick = async () => {
           try {
@@ -2242,8 +2364,13 @@ async function renderWorkspace(projectId) {
         };
 
         document.getElementById('btn-detect-models').onclick = async () => {
-          const base_url = document.getElementById('ai-base-url').value.trim();
-          const api_key = document.getElementById('ai-key').value.trim();
+          const base_url = baseInput.value.trim();
+          const api_key = keyInput.value.trim();
+          state.aiBaseUrl = base_url;
+          state.aiModel = modelInput.value.trim();
+          state.aiApiKey = keyInput.value;
+          localStorage.setItem('rustlatex.ai.baseUrl', base_url);
+          localStorage.setItem('rustlatex.ai.model', state.aiModel);
           try {
             const res = await api(`/api/projects/${encodeURIComponent(projectId)}/ai/models`, {
               method: 'POST',
@@ -2253,33 +2380,43 @@ async function renderWorkspace(projectId) {
             showToast(`Detected ${state.aiModels.length} model(s) from provider`);
             renderSidebar();
           } catch (err) {
-            showToast(err.message);
+            showToast(err.message, 4500);
           }
         };
 
         content.querySelectorAll('.ai-preset').forEach((btn) => {
           btn.onclick = () => {
-            document.getElementById('ai-base-url').value = btn.dataset.url;
-            document.getElementById('ai-model').value = btn.dataset.model;
-            localStorage.setItem('rustlatex.ai.baseUrl', btn.dataset.url);
-            localStorage.setItem('rustlatex.ai.model', btn.dataset.model);
+            state.aiBaseUrl = btn.dataset.url;
+            state.aiModel = btn.dataset.model;
+            baseInput.value = state.aiBaseUrl;
+            modelInput.value = state.aiModel;
+            localStorage.setItem('rustlatex.ai.baseUrl', state.aiBaseUrl);
+            localStorage.setItem('rustlatex.ai.model', state.aiModel);
           };
         });
 
         const runAi = async (task) => {
-          const base_url = document.getElementById('ai-base-url').value.trim();
-          const model = document.getElementById('ai-model').value.trim();
-          const api_key = document.getElementById('ai-key').value.trim();
-          const instruction = document.getElementById('ai-custom-inst').value.trim();
+          const base_url = baseInput.value.trim();
+          const model = modelInput.value.trim();
+          const api_key = keyInput.value.trim();
+          const instruction = instInput.value.trim();
           const liveSel = editorCtrl?.getSelectionInfo() || null;
+          state.aiBaseUrl = base_url;
+          state.aiModel = model;
+          state.aiApiKey = keyInput.value;
+          state.aiCustomInst = instInput.value;
           localStorage.setItem('rustlatex.ai.baseUrl', base_url);
           localStorage.setItem('rustlatex.ai.model', model);
-          localStorage.setItem('rustlatex.ai.apiKey', api_key);
           state.aiBusy = true;
           state.aiStreamText = '';
+          state.aiThinkingText = '';
           renderSidebar();
 
           try {
+            const effectiveTask =
+              task === 'custom' && liveSel && instruction && !state.isReadOnly
+                ? 'selection_rewrite'
+                : task;
             const resp = await fetch(`/api/projects/${encodeURIComponent(projectId)}/ai/stream`, {
               method: 'POST',
               credentials: 'same-origin',
@@ -2288,10 +2425,10 @@ async function renderWorkspace(projectId) {
                 base_url,
                 api_key,
                 model,
-                task: task === 'custom' && liveSel && instruction ? 'selection_rewrite' : task,
+                task: effectiveTask,
                 file_path: curFile,
                 instruction,
-                submit_as_proposal: true,
+                submit_as_proposal: !state.isReadOnly,
                 selected_text: liveSel?.text || null,
                 selection_start_line: liveSel?.startLine || null,
                 selection_end_line: liveSel?.endLine || null,
@@ -2306,35 +2443,54 @@ async function renderWorkspace(projectId) {
             let buf = '';
             let finalProposal = null;
             let finalReply = '';
+            const handleSseLine = (rawLine) => {
+              const line = rawLine.trim();
+              if (!line.startsWith('data:')) return;
+              const raw = line.slice(5).trim();
+              if (!raw) return;
+              let ev;
+              try {
+                ev = JSON.parse(raw);
+              } catch {
+                return;
+              }
+              if (ev.error) throw new Error(ev.error);
+              if (ev.thinking) {
+                state.aiThinkingText += ev.thinking;
+                if (!state.aiStreamText) {
+                  const liveBox = document.getElementById('ai-stream-live');
+                  if (liveBox) {
+                    liveBox.textContent = `🧠 Thinking… ${state.aiThinkingText.slice(-160)}`;
+                    liveBox.scrollTop = liveBox.scrollHeight;
+                  }
+                }
+              }
+              if (ev.delta) {
+                state.aiStreamText += ev.delta;
+                const liveBox = document.getElementById('ai-stream-live');
+                if (liveBox) {
+                  liveBox.textContent = state.aiStreamText;
+                  liveBox.scrollTop = liveBox.scrollHeight;
+                }
+              }
+              if (ev.done) {
+                finalReply = ev.reply || state.aiStreamText;
+                finalProposal = ev.proposal || null;
+              }
+            };
             while (true) {
               const { value, done } = await reader.read();
-              if (done) break;
+              if (done) {
+                buf += decoder.decode();
+                if (buf.trim()) handleSseLine(buf);
+                break;
+              }
               buf += decoder.decode(value, { stream: true });
               let nl;
               while ((nl = buf.indexOf('\n')) >= 0) {
-                const line = buf.slice(0, nl).trim();
+                const line = buf.slice(0, nl);
                 buf = buf.slice(nl + 1);
-                if (!line.startsWith('data:')) continue;
-                const raw = line.slice(5).trim();
-                if (!raw) continue;
-                try {
-                  const ev = JSON.parse(raw);
-                  if (ev.error) throw new Error(ev.error);
-                  if (ev.delta) {
-                    state.aiStreamText += ev.delta;
-                    const liveBox = document.getElementById('ai-stream-live');
-                    if (liveBox) {
-                      liveBox.textContent = state.aiStreamText;
-                      liveBox.scrollTop = liveBox.scrollHeight;
-                    }
-                  }
-                  if (ev.done) {
-                    finalReply = ev.reply || state.aiStreamText;
-                    finalProposal = ev.proposal || null;
-                  }
-                } catch (parseErr) {
-                  if (parseErr.message && !parseErr.message.includes('JSON')) throw parseErr;
-                }
+                handleSseLine(line);
               }
             }
             state.aiLastReply = finalReply || state.aiStreamText;
@@ -2362,33 +2518,45 @@ async function renderWorkspace(projectId) {
         const insBtn = document.getElementById('btn-insert-ai-reply');
         if (insBtn) {
           insBtn.onclick = () => {
+            if (state.isReadOnly) return;
             editorCtrl?.insertText(state.aiLastReply);
             showToast('Inserted AI output at cursor');
           };
         }
       } else if (state.aiSubTab === 'ocr') {
-        const savedBase = localStorage.getItem('rustlatex.ai.baseUrl') || 'http://localhost:11434/v1';
-        const savedVisionModel =
-          localStorage.getItem('rustlatex.ai.visionModel') ||
-          localStorage.getItem('rustlatex.ai.model') ||
-          'qwen3-vl:latest';
-        const savedKey = localStorage.getItem('rustlatex.ai.apiKey') || '';
-        const katexPreview =
+        const ocrKatexTex =
           state.ocrResult && state.ocrMode === 'equation'
-            ? renderMathSnippetHtml(
-                state.ocrResult
-                  .replace(/\\begin\{equation\*?\}|\\end\{equation\*?\}|^\$\$|\$\$$|^\\\[|\\\]$/g, '')
-                  .trim(),
-                true,
-                extractMathMacros(state.filesContentMap)
-              )
+            ? prepareOcrKatexSource(state.ocrResult)
+            : '';
+        const katexPreview = ocrKatexTex
+          ? renderMathSnippetHtml(ocrKatexTex, true, extractMathMacros(state.filesContentMap))
+          : '';
+        const visionChipsHtml =
+          state.aiModels.length > 0
+            ? `<div class="ai-model-chips" id="ocr-model-chips">
+                 ${state.aiModels
+                   .slice(0, 12)
+                   .map(
+                     (m) =>
+                       `<button type="button" class="ai-model-chip ocr-model-chip ${state.aiVisionModel === m ? 'active' : ''}" data-model="${esc(m)}">${esc(m)}</button>`
+                   )
+                   .join('')}
+               </div>`
             : '';
 
         content.innerHTML = `
           ${subTabsHtml}
           <div style="display:flex;flex-direction:column;gap:8px">
             <div style="font-size:11.5px;color:var(--text-muted)">Convert screenshots of handwritten math, equations, or tables to LaTeX via any Vision LLM (Ollama Qwen3-VL / GPT-5 / Gemini).</div>
-            <input type="text" id="ocr-model" value="${esc(savedVisionModel)}" placeholder="Vision model (e.g. qwen3-vl:latest, gpt-5-mini)" style="font-size:11.5px;padding:5px 7px" />
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
+              <span style="font-size:10.5px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(state.aiBaseUrl)}">Provider: <code>${esc(state.aiBaseUrl)}</code></span>
+              <button id="btn-ocr-detect-models" class="ghost sm" style="padding:1px 6px;font-size:10.5px;flex-shrink:0">🔍 Models</button>
+            </div>
+            <input type="text" id="ocr-model" list="ocr-models-datalist" value="${esc(state.aiVisionModel)}" placeholder="Vision model (e.g. qwen3-vl:latest, qwen3-vl:2b, gpt-5-mini)" style="font-size:11.5px;padding:5px 7px" />
+            <datalist id="ocr-models-datalist">
+              ${state.aiModels.map((m) => `<option value="${esc(m)}"></option>`).join('')}
+            </datalist>
+            ${visionChipsHtml}
             <div style="display:flex;gap:4px">
               <button class="sm ocr-mode-btn ${state.ocrMode === 'equation' ? 'primary' : ''}" data-mode="equation" style="flex:1;justify-content:center">∑ Equation</button>
               <button class="sm ocr-mode-btn ${state.ocrMode === 'table' ? 'primary' : ''}" data-mode="table" style="flex:1;justify-content:center">⊞ Table</button>
@@ -2412,11 +2580,43 @@ async function renderWorkspace(projectId) {
             ${
               state.ocrResult
                 ? `<pre class="code-block-copy" style="max-height:140px;white-space:pre-wrap">${esc(state.ocrResult)}</pre>
-                   <button id="btn-insert-ocr" class="primary sm" style="justify-content:center">Insert LaTeX at Cursor</button>`
+                   <button id="btn-insert-ocr" class="primary sm" style="justify-content:center" ${state.isReadOnly ? 'disabled' : ''}>Insert LaTeX at Cursor</button>`
                 : ''
             }
           </div>
         `;
+
+        const ocrModelInput = document.getElementById('ocr-model');
+        ocrModelInput.oninput = () => {
+          state.aiVisionModel = ocrModelInput.value.trim();
+          localStorage.setItem('rustlatex.ai.visionModel', state.aiVisionModel);
+        };
+        content.querySelectorAll('.ocr-model-chip').forEach((chip) => {
+          chip.onclick = () => {
+            const chosen = chip.dataset.model || '';
+            state.aiVisionModel = chosen;
+            ocrModelInput.value = chosen;
+            localStorage.setItem('rustlatex.ai.visionModel', chosen);
+            content.querySelectorAll('.ocr-model-chip').forEach((c) => {
+              c.classList.toggle('active', c.dataset.model === chosen);
+            });
+          };
+        });
+        document.getElementById('btn-ocr-detect-models').onclick = async () => {
+          state.aiVisionModel = ocrModelInput.value.trim();
+          localStorage.setItem('rustlatex.ai.visionModel', state.aiVisionModel);
+          try {
+            const res = await api(`/api/projects/${encodeURIComponent(projectId)}/ai/models`, {
+              method: 'POST',
+              body: { base_url: state.aiBaseUrl, api_key: state.aiApiKey.trim() },
+            });
+            state.aiModels = res.models || [];
+            showToast(`Detected ${state.aiModels.length} model(s) from provider`);
+            renderSidebar();
+          } catch (err) {
+            showToast(err.message, 4500);
+          }
+        };
 
         const readImageFile = (file) => {
           if (!file || !file.type.startsWith('image/')) return;
@@ -2446,7 +2646,10 @@ async function renderWorkspace(projectId) {
         dz.onpaste = (e) => {
           const items = Array.from(e.clipboardData?.items || []);
           const imgItem = items.find((it) => it.type.startsWith('image/'));
-          if (imgItem) readImageFile(imgItem.getAsFile());
+          if (imgItem) {
+            e.preventDefault();
+            readImageFile(imgItem.getAsFile());
+          }
         };
         content.querySelectorAll('.ocr-mode-btn').forEach((btn) => {
           btn.onclick = () => {
@@ -2455,7 +2658,8 @@ async function renderWorkspace(projectId) {
           };
         });
         document.getElementById('btn-run-ocr').onclick = async () => {
-          const model = document.getElementById('ocr-model').value.trim();
+          const model = ocrModelInput.value.trim();
+          state.aiVisionModel = model;
           localStorage.setItem('rustlatex.ai.visionModel', model);
           state.ocrBusy = true;
           renderSidebar();
@@ -2463,8 +2667,8 @@ async function renderWorkspace(projectId) {
             const res = await api(`/api/projects/${encodeURIComponent(projectId)}/ai/ocr`, {
               method: 'POST',
               body: {
-                base_url: savedBase,
-                api_key: savedKey,
+                base_url: state.aiBaseUrl,
+                api_key: state.aiApiKey.trim(),
                 model,
                 image_data_url: state.ocrImageUrl,
                 mode: state.ocrMode,
@@ -2482,6 +2686,7 @@ async function renderWorkspace(projectId) {
         const insOcr = document.getElementById('btn-insert-ocr');
         if (insOcr) {
           insOcr.onclick = () => {
+            if (state.isReadOnly) return;
             editorCtrl?.insertText(state.ocrResult);
             showToast('Inserted OCR LaTeX at cursor!');
           };
