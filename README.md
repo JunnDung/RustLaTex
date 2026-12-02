@@ -157,6 +157,35 @@ The included [`Dockerfile`](Dockerfile) (Node 24 LTS + Rust + Tectonic 0.17.0) a
 docker compose up --build -d
 ```
 
+### External TeX Engine Setup (Windows & Native Hosts)
+
+RustLaTex works out of the box with **zero external TeX binaries** using its built-in Rust Fast-PDF engine, and automatically upgrades to full TeX typesetting + `.synctex.gz` SyncTeX whenever an external engine is installed.
+
+#### Engine Discovery, Selection & Fallback
+
+- **Discovery order (`auto`)**: `tectonic` (`RUSTLATEX_TECTONIC_BIN` if set, otherwise `PATH`) → `xelatex` → `pdflatex` → `lualatex` → `builtin` (Rust Fast-PDF).
+- **UI & API transparency**: `GET /api/capabilities` reports every engine's availability plus `resolved_auto_engine`, and the toolbar selector labels `auto` dynamically (e.g. `Auto (Tectonic)` or `Auto (Fast-PDF)`). Both REST builds (`POST /api/projects/{id}/builds`) and MCP `compile_pdf` (sync and async `io.modelcontextprotocol/tasks`) honor the requested `engine` or project compiler.
+- **No external engine installed**: `auto` transparently falls back to `builtin` (Rust Fast-PDF, `<5 ms`, zero dependencies, with line-level SyncTeX). Unavailable engines appear disabled as `(N/A)` in the UI and return HTTP `400` if explicitly requested via API or MCP.
+
+#### Installing Tectonic on Windows (Official Release Binary, MIT)
+
+Install the official prebuilt Windows x64 binary (`tectonic 0.17.0`, matching the [`Dockerfile`](Dockerfile)) into `%USERPROFILE%\.cargo\bin` (already on `PATH` for Rust installs; no administrator privileges required):
+
+```powershell
+$url = "https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%400.17.0/tectonic-0.17.0-x86_64-pc-windows-msvc.zip"
+$zip = Join-Path $env:TEMP "tectonic.zip"
+$dir = Join-Path $env:TEMP "tectonic-extract"
+Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+Expand-Archive -Path $zip -DestinationPath $dir -Force
+Copy-Item (Join-Path $dir "tectonic.exe") (Join-Path $env:USERPROFILE ".cargo\bin\tectonic.exe") -Force
+Remove-Item -Force $zip; Remove-Item -Recurse -Force $dir
+tectonic --version
+```
+
+Alternatively, place `tectonic.exe` anywhere and point `RUSTLATEX_TECTONIC_BIN` to its full file path.
+
+> **First-run cache warm-up:** Tectonic downloads its LaTeX format and requested TeX packages on the very first compilation (~2–4 minutes depending on network speed, which can exceed the default `RUSTLATEX_BUILD_TIMEOUT_SECS=45`). Run `tectonic` once on a sample `.tex` file (or temporarily raise `RUSTLATEX_BUILD_TIMEOUT_SECS=300`) to warm the local cache. Subsequent builds reuse the cache in ~0.7–1.7 seconds, and you can set `RUSTLATEX_TECTONIC_OFFLINE=1` to enforce cached-only offline builds.
+
 ---
 
 ## Configuration (Environment Variables)
@@ -166,7 +195,7 @@ docker compose up --build -d
 | `RUSTLATEX_ADDR` | `127.0.0.1:3000` | Listen address (`0.0.0.0:3000` for LAN/Docker) |
 | `RUSTLATEX_DB_PATH` | `data/rustlatex.db` | SQLite database file path (WAL mode) |
 | `RUSTLATEX_BUILD_TIMEOUT_SECS` | `45` | Hard timeout for isolated external compiler runs |
-| `RUSTLATEX_TECTONIC_BIN` | *(auto from PATH)* | Explicit path to `tectonic` binary |
+| `RUSTLATEX_TECTONIC_BIN` | *(auto from PATH)* | Explicit path to `tectonic` binary (when set non-empty, used strictly without `PATH` fallback) |
 | `RUSTLATEX_TECTONIC_BUNDLE` | *(unset)* | Path to local offline Tectonic bundle (`-b`) |
 | `RUSTLATEX_TECTONIC_OFFLINE` | `0` | Set `1` to pass `--only-cached` and block network during builds |
 | `RUSTLATEX_MCP_URL` | *(CLI flag `--url`)* | Target `/api/projects/{id}/mcp` URL when running `rustlatex --mcp-stdio` |
@@ -195,13 +224,14 @@ npm run test:e2e
 
 ### Playwright E2E Suite (`frontend/playwright.config.ts`, `frontend/e2e/`)
 
-The Chromium E2E suite automatically builds stale frontend assets (via `npm run build`), launches the release binary (`cargo run --release --locked`) on `127.0.0.1:3133` with an isolated SQLite database under `target/playwright-e2e/`, and verifies all five core user flows end-to-end without requiring external TeX binaries:
+The Chromium E2E suite automatically builds stale frontend assets (via `npm run build`), launches the release binary (`cargo run --release --locked`) on `127.0.0.1:3133` with an isolated SQLite database under `target/playwright-e2e/`, and verifies all six user flows end-to-end:
 
 - `frontend/e2e/editor-katex.spec.ts` — Opening the app, editing LaTeX in CodeMirror 6, live KaTeX 0.19 preview, word counter, and floating math preview card.
-- `frontend/e2e/fast-pdf.spec.ts` — Compiling to a valid PDF via the built-in Rust Fast-PDF fallback path (`auto` → `builtin`), diagnostics drawer, and last-good PDF preservation on syntax error.
-- `frontend/e2e/synctex.spec.ts` — Multi-page forward SyncTeX (`Sync Cursor → PDF`) and reverse SyncTeX (`PDF → Source`) jumps.
+- `frontend/e2e/fast-pdf.spec.ts` — Compiling to a valid PDF via the built-in Rust Fast-PDF fallback path (`auto` → `builtin` when TeX is absent, or explicit `builtin`), diagnostics drawer, and last-good PDF preservation on syntax error.
+- `frontend/e2e/synctex.spec.ts` — Multi-page forward SyncTeX (`Sync Cursor → PDF`) and reverse SyncTeX (`PDF → Source`) jumps on Built-in Fast-PDF.
 - `frontend/e2e/collaboration.spec.ts` — Two isolated browser contexts joining via invite link, live online avatars, Yjs awareness cursors, and bidirectional CRDT edit convergence.
 - `frontend/e2e/persistence.spec.ts` — SQLite WAL durability across browser reload and a cold browser context without IndexedDB.
+- `frontend/e2e/external-tex.spec.ts` — Live external TeX compilation (`auto` → `tectonic`/TeX Live), engine switching (`auto` / `builtin` / explicit external), deduplicated error diagnostics with last-good PDF preservation, and multi-page forward/reverse SyncTeX. Skips gracefully with an explicit reason when no external TeX binary is installed (e.g. TeX-free CI).
 
 Optional environment variables: `RUSTLATEX_E2E_PORT` (default `3133`), `RUSTLATEX_E2E_BASE_URL` (attach to an already-running server), `RUSTLATEX_E2E_FORCE_FRONTEND_BUILD=1` (force a fresh Vite build before launch).
 

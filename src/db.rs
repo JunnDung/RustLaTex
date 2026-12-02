@@ -170,6 +170,7 @@ pub struct McpAuditEntry {
 
 pub struct SyncTexIndex {
     pub build_id: String,
+    pub engine: String,
     pub source_revision: i64,
     pub page_count: usize,
     pub entries: Vec<SyncTexEntry>,
@@ -1644,18 +1645,19 @@ impl Database {
     ) -> Result<Option<SyncTexIndex>, rusqlite::Error> {
         let conn = self.lock_conn();
         conn.query_row(
-            "SELECT b.id, b.source_revision, b.page_count, b.synctex_json
+            "SELECT b.id, b.engine, b.source_revision, b.page_count, b.synctex_json
              FROM projects p
              JOIN builds b ON b.id = p.last_good_build_id
              WHERE p.id = ?1",
             params![project_id],
             |row| {
-                let raw: String = row.get(3)?;
+                let raw: String = row.get(4)?;
                 let entries: Vec<SyncTexEntry> = serde_json::from_str(&raw).unwrap_or_default();
-                let pc = row.get::<_, i64>(2).unwrap_or(0).max(0) as usize;
+                let pc = row.get::<_, i64>(3).unwrap_or(0).max(0) as usize;
                 Ok(SyncTexIndex {
                     build_id: row.get(0)?,
-                    source_revision: row.get(1)?,
+                    engine: row.get(1)?,
+                    source_revision: row.get(2)?,
                     page_count: pc,
                     entries,
                 })

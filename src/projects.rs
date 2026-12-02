@@ -13,7 +13,7 @@ use crate::{
         ApiError, SESSION_COOKIE, extract_cookie, require_project_member, require_project_owner,
         resolve_existing_session, session_cookie_header,
     },
-    build::detect_available_engines,
+    build::{detect_available_engines, resolve_engine},
     templates::list_templates,
 };
 
@@ -47,9 +47,11 @@ pub struct RedeemInviteRequest {
 }
 
 pub async fn get_capabilities() -> impl IntoResponse {
+    let resolved_auto = resolve_engine("auto").unwrap_or_else(|_| "builtin".to_string());
     Json(json!({
         "templates": list_templates(),
         "engines": detect_available_engines(),
+        "resolved_auto_engine": resolved_auto,
         "version": env!("CARGO_PKG_VERSION"),
         "license": "MIT",
     }))

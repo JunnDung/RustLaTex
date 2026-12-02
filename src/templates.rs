@@ -499,6 +499,8 @@ const NEURIPS_MAIN_TEX: &str = r#"\documentclass[10pt]{article}
 \usepackage{booktabs}
 \usepackage{hyperref}
 
+\newtheorem{theorem}{Theorem}
+
 \newcommand{\R}{\mathbb{R}}
 \newcommand{\E}{\mathbb{E}}
 

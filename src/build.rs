@@ -100,11 +100,11 @@ pub struct TriggerBuildRequest {
 fn find_binary(env_override: Option<&str>, name: &str) -> Option<PathBuf> {
     if let Some(var) = env_override
         && let Ok(p) = env::var(var)
-        && !p.trim().is_empty()
     {
-        let pb = PathBuf::from(p.trim());
-        if pb.exists() {
-            return Some(pb);
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            let pb = PathBuf::from(trimmed);
+            return pb.is_file().then_some(pb);
         }
     }
     let path_var = env::var_os("PATH")?;
@@ -129,13 +129,24 @@ pub fn detect_available_engines() -> Vec<EngineInfo> {
     let has_xelatex = find_binary(None, "xelatex").is_some();
     let has_pdflatex = find_binary(None, "pdflatex").is_some();
     let has_lualatex = find_binary(None, "lualatex").is_some();
+    let auto_target_label = if has_tectonic {
+        "Tectonic"
+    } else if has_xelatex {
+        "XeLaTeX"
+    } else if has_pdflatex {
+        "pdfLaTeX"
+    } else if has_lualatex {
+        "LuaLaTeX"
+    } else {
+        "Fast-PDF"
+    };
 
     vec![
         EngineInfo {
             id: "auto".to_string(),
-            name: "Auto (Best Available)".to_string(),
+            name: format!("Auto ({})", auto_target_label),
             available: true,
-            description: "Uses Tectonic / XeLaTeX / pdfLaTeX if installed, else built-in Rust Fast-PDF engine.".to_string(),
+            description: "Uses Tectonic / XeLaTeX / pdfLaTeX / LuaLaTeX if installed, else built-in Rust Fast-PDF engine.".to_string(),
         },
         EngineInfo {
             id: "tectonic".to_string(),
@@ -170,7 +181,7 @@ pub fn detect_available_engines() -> Vec<EngineInfo> {
     ]
 }
 
-fn resolve_engine(requested: &str) -> Result<String, ApiError> {
+pub fn resolve_engine(requested: &str) -> Result<String, ApiError> {
     match requested {
         "auto" => {
             if find_binary(Some("RUSTLATEX_TECTONIC_BIN"), "tectonic").is_some() {
@@ -390,6 +401,7 @@ pub async fn lookup_synctex(
         return Err(ApiError::not_found("No compiled PDF SyncTeX index available yet"));
     };
     let build_id = idx.build_id;
+    let engine = idx.engine;
     let build_rev = idx.source_revision;
     let page_count = idx.page_count;
     let entries = idx.entries;
@@ -403,7 +415,7 @@ pub async fn lookup_synctex(
         let mut best: Option<&SyncTexEntry> = None;
         let mut best_dist = usize::MAX;
         for e in &entries {
-            if e.file == norm || e.file.ends_with(&norm) {
+            if e.file == norm || e.file.ends_with(&format!("/{}", norm)) {
                 let dist = e.line.abs_diff(target_line);
                 // Prefer the closest line <= target_line on ties
                 let better = dist < best_dist
@@ -419,6 +431,7 @@ pub async fn lookup_synctex(
         return Ok(Json(json!({
             "mode": "forward",
             "build_id": build_id,
+            "engine": engine,
             "build_revision": build_rev,
             "total_pages": total_pages,
             "file": norm,
@@ -440,6 +453,7 @@ pub async fn lookup_synctex(
         return Ok(Json(json!({
             "mode": "reverse",
             "build_id": build_id,
+            "engine": engine,
             "build_revision": build_rev,
             "total_pages": total_pages,
             "page": clamped,
@@ -453,6 +467,7 @@ pub async fn lookup_synctex(
     Ok(Json(json!({
         "mode": "summary",
         "build_id": build_id,
+        "engine": engine,
         "build_revision": build_rev,
         "total_pages": total_pages,
         "entries_count": entries.len(),
@@ -460,16 +475,16 @@ pub async fn lookup_synctex(
     })))
 }
 
-struct CompileResult {
-    succeeded: bool,
-    pdf: Option<Vec<u8>>,
-    log: String,
-    diagnostics: Vec<Diagnostic>,
-    synctex: Vec<SyncTexEntry>,
-    page_count: usize,
+pub struct CompileResult {
+    pub succeeded: bool,
+    pub pdf: Option<Vec<u8>>,
+    pub log: String,
+    pub diagnostics: Vec<Diagnostic>,
+    pub synctex: Vec<SyncTexEntry>,
+    pub page_count: usize,
 }
 
-async fn run_isolated_compile(
+pub async fn run_isolated_compile(
     engine: &str,
     main_file: &str,
     files: &HashMap<String, Vec<u8>>,
@@ -649,6 +664,11 @@ async fn run_isolated_compile(
             };
         }
         Err(_) => {
+            let hint = if engine == "tectonic" {
+                "First Tectonic build downloads TeX packages (warm the cache once or raise RUSTLATEX_BUILD_TIMEOUT_SECS); also check for infinite TeX macro loops."
+            } else {
+                "Check for infinite TeX macro loops or raise RUSTLATEX_BUILD_TIMEOUT_SECS."
+            };
             return CompileResult {
                 succeeded: false,
                 pdf: None,
@@ -662,7 +682,7 @@ async fn run_isolated_compile(
                     severity: "error".to_string(),
                     message: format!("Build exceeded {}s timeout limit", timeout_secs),
                     context: None,
-                    hint: Some("Check for infinite TeX macro loops or raise RUSTLATEX_BUILD_TIMEOUT_SECS.".to_string()),
+                    hint: Some(hint.to_string()),
                     quick_fix: None,
                 }],
                 synctex: vec![],
@@ -755,16 +775,51 @@ fn read_synctex_text(gz_path: &StdPath, plain_path: &StdPath) -> Option<String> 
 
 /// Parses standard SyncTeX v1 text (from `tectonic --synctex`, `pdflatex/xelatex/lualatex -synctex=1`)
 /// into deduplicated `(file, line, page)` anchors for bidirectional PDF/Source navigation.
+///
+/// Filters TeX output-routine shipout wrapper boxes (`[tag,line:...` opened at the start of each
+/// page when `\clearpage`, `\end{document}`, or page overflow triggers `\shipout`) so reverse
+/// SyncTeX jumps to the first real typeset content on each page and forward SyncTeX does not
+/// attribute overflow trigger lines to the previous page.
 pub fn parse_synctex_text(
     raw: &str,
     known_files: &HashSet<String>,
     main_file: &str,
 ) -> (Vec<SyncTexEntry>, usize) {
+    const MAX_ENTRIES: usize = 4000;
     let mut tag_to_file: HashMap<usize, String> = HashMap::new();
     let mut entries: Vec<SyncTexEntry> = Vec::new();
-    let mut seen: HashSet<(String, usize, usize)> = HashSet::new();
     let mut current_page: usize = 0;
     let mut max_page: usize = 1;
+
+    let mut shipout_wrapper: Option<(usize, usize)> = None;
+    let mut page_primary: Vec<SyncTexEntry> = Vec::new();
+    let mut page_primary_seen: HashSet<(String, usize)> = HashSet::new();
+    let mut page_wrapper: Vec<SyncTexEntry> = Vec::new();
+    let mut page_wrapper_seen: HashSet<(String, usize)> = HashSet::new();
+
+    let flush_page = |entries: &mut Vec<SyncTexEntry>,
+                      primary: &mut Vec<SyncTexEntry>,
+                      primary_seen: &mut HashSet<(String, usize)>,
+                      wrapper: &mut Vec<SyncTexEntry>,
+                      wrapper_seen: &mut HashSet<(String, usize)>,
+                      shipout: &mut Option<(usize, usize)>| {
+        let source = if !primary.is_empty() {
+            primary.drain(..)
+        } else {
+            wrapper.drain(..)
+        };
+        for item in source {
+            if entries.len() >= MAX_ENTRIES {
+                break;
+            }
+            entries.push(item);
+        }
+        primary.clear();
+        primary_seen.clear();
+        wrapper.clear();
+        wrapper_seen.clear();
+        *shipout = None;
+    };
 
     for raw_line in raw.lines() {
         let line = raw_line.trim();
@@ -775,7 +830,7 @@ pub fn parse_synctex_text(
                 let norm = path_str.trim().replace('\\', "/");
                 if let Some(matched) = resolve_known_file_opt(&norm, known_files) {
                     tag_to_file.insert(tag, matched);
-                } else if norm.ends_with(main_file) {
+                } else if path_matches_suffix(&norm, main_file) {
                     tag_to_file.insert(tag, main_file.to_string());
                 }
             }
@@ -784,13 +839,35 @@ pub fn parse_synctex_text(
         if let Some(rest) = line.strip_prefix('{')
             && let Ok(p) = rest.trim().parse::<usize>()
         {
+            flush_page(
+                &mut entries,
+                &mut page_primary,
+                &mut page_primary_seen,
+                &mut page_wrapper,
+                &mut page_wrapper_seen,
+                &mut shipout_wrapper,
+            );
             current_page = p;
             if p > max_page {
                 max_page = p;
             }
             continue;
         }
-        if current_page == 0 {
+        if let Some(rest) = line.strip_prefix('}')
+            && rest.trim().parse::<usize>().is_ok()
+        {
+            flush_page(
+                &mut entries,
+                &mut page_primary,
+                &mut page_primary_seen,
+                &mut page_wrapper,
+                &mut page_wrapper_seen,
+                &mut shipout_wrapper,
+            );
+            current_page = 0;
+            continue;
+        }
+        if current_page == 0 || entries.len() >= MAX_ENTRIES {
             continue;
         }
         // Standard SyncTeX node records: h<tag>,<line>:..., v<tag>,<line>:..., x<tag>,<line>:..., (<tag>,<line>:..., [<tag>,<line>:...
@@ -802,21 +879,58 @@ pub fn parse_synctex_text(
             if let Some((tag_s, line_s)) = head.split_once(',')
                 && let (Ok(tag), Ok(src_line)) = (tag_s.parse::<usize>(), line_s.parse::<usize>())
                 && src_line > 0
-                && let Some(file) = tag_to_file.get(&tag)
-                && seen.insert((file.clone(), src_line, current_page))
             {
-                entries.push(SyncTexEntry {
-                    file: file.clone(),
-                    line: src_line,
-                    page: current_page,
-                });
-                if entries.len() >= 4000 {
-                    break;
+                // TeX's page shipout container opens with `[tag,line:` immediately under `{p`.
+                if first == b'['
+                    && shipout_wrapper.is_none()
+                    && page_primary.is_empty()
+                    && page_wrapper.is_empty()
+                {
+                    shipout_wrapper = Some((tag, src_line));
+                }
+                if let Some(file) = tag_to_file.get(&tag) {
+                    let is_leaf_content = matches!(first, b'g' | b'x' | b'$' | b'v');
+                    let is_wrapper = !is_leaf_content && shipout_wrapper == Some((tag, src_line));
+                    if is_wrapper {
+                        if page_wrapper_seen.insert((file.clone(), src_line)) {
+                            page_wrapper.push(SyncTexEntry {
+                                file: file.clone(),
+                                line: src_line,
+                                page: current_page,
+                            });
+                        }
+                    } else if page_primary_seen.insert((file.clone(), src_line)) {
+                        page_primary.push(SyncTexEntry {
+                            file: file.clone(),
+                            line: src_line,
+                            page: current_page,
+                        });
+                    }
                 }
             }
         }
     }
+
+    flush_page(
+        &mut entries,
+        &mut page_primary,
+        &mut page_primary_seen,
+        &mut page_wrapper,
+        &mut page_wrapper_seen,
+        &mut shipout_wrapper,
+    );
     (entries, max_page)
+}
+
+fn path_matches_suffix(normalized_path: &str, candidate: &str) -> bool {
+    let trimmed = normalized_path.trim_start_matches("./");
+    let cand = candidate.trim_start_matches("./");
+    if trimmed == cand {
+        return true;
+    }
+    trimmed
+        .strip_suffix(cand)
+        .is_some_and(|prefix| prefix.ends_with('/'))
 }
 
 fn resolve_known_file_opt(raw: &str, known: &HashSet<String>) -> Option<String> {
@@ -824,19 +938,50 @@ fn resolve_known_file_opt(raw: &str, known: &HashSet<String>) -> Option<String> 
     if known.contains(trimmed) {
         return Some(trimmed.to_string());
     }
-    for k in known {
-        if trimmed.ends_with(k) {
-            return Some(k.clone());
-        }
-    }
-    None
+    known
+        .iter()
+        .filter(|k| path_matches_suffix(trimmed, k))
+        .max_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+        .cloned()
 }
 
-static RE_LOG_FILE_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:error:\s*)?([^\s:]+\.tex):(\d+):\s*(.+)$").unwrap());
+static RE_LOG_FILE_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:error:\s*)?((?:[A-Za-z]:[\\/][^:\r\n]+\.tex|[^\s:]+\.tex)):(\d+):\s*(.+)$")
+        .unwrap()
+});
 static RE_LOG_WARN_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"Warning:\s*(.+?)\s+on input line\s+(\d+)").unwrap());
 static RE_LOG_LNUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^l\.(\d+)\s*(.*)$").unwrap());
+
+fn normalize_diag_msg(msg: &str) -> String {
+    msg.trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn push_dedup_diagnostic(diagnostics: &mut Vec<Diagnostic>, incoming: Diagnostic, main_file: &str) {
+    let incoming_norm = normalize_diag_msg(&incoming.message);
+    if let Some(existing) = diagnostics.iter_mut().find(|d| {
+        d.severity == incoming.severity
+            && d.line == incoming.line
+            && normalize_diag_msg(&d.message) == incoming_norm
+    }) {
+        if existing.file == main_file && incoming.file != main_file {
+            existing.file = incoming.file;
+        }
+        if existing.context.is_none() && incoming.context.is_some() {
+            existing.context = incoming.context;
+        }
+        if existing.hint.is_none() && incoming.hint.is_some() {
+            existing.hint = incoming.hint;
+        }
+        if existing.quick_fix.is_none() && incoming.quick_fix.is_some() {
+            existing.quick_fix = incoming.quick_fix;
+        }
+        return;
+    }
+    diagnostics.push(incoming);
+}
 
 /// Parses TeX, pdfLaTeX, XeLaTeX, LuaLaTeX, and Tectonic compiler logs into clickable
 /// file:line diagnostics, including engine incompatibility hints.
@@ -861,15 +1006,19 @@ pub fn parse_tex_log(
             let line_num = cap[2].parse::<usize>().ok();
             let msg = cap[3].trim().to_string();
             let hint = suggest_tex_hint(&msg);
-            diagnostics.push(Diagnostic {
-                file,
-                line: line_num,
-                severity: "error".to_string(),
-                message: msg,
-                context: None,
-                hint,
-                quick_fix: None,
-            });
+            push_dedup_diagnostic(
+                &mut diagnostics,
+                Diagnostic {
+                    file,
+                    line: line_num,
+                    severity: "error".to_string(),
+                    message: msg,
+                    context: None,
+                    hint,
+                    quick_fix: None,
+                },
+                main_file,
+            );
             i += 1;
             continue;
         }
@@ -890,15 +1039,19 @@ pub fn parse_tex_log(
             }
             let msg = err_msg.trim().to_string();
             let hint = suggest_tex_hint(&msg);
-            diagnostics.push(Diagnostic {
-                file: main_file.to_string(),
-                line: found_line,
-                severity: "error".to_string(),
-                message: msg,
-                context,
-                hint,
-                quick_fix: None,
-            });
+            push_dedup_diagnostic(
+                &mut diagnostics,
+                Diagnostic {
+                    file: main_file.to_string(),
+                    line: found_line,
+                    severity: "error".to_string(),
+                    message: msg,
+                    context,
+                    hint,
+                    quick_fix: None,
+                },
+                main_file,
+            );
             i += 1;
             continue;
         }
@@ -906,15 +1059,19 @@ pub fn parse_tex_log(
         if let Some(cap) = re_warn_line.captures(line) {
             let msg = cap[1].trim().to_string();
             let hint = suggest_tex_hint(&msg);
-            diagnostics.push(Diagnostic {
-                file: main_file.to_string(),
-                line: cap[2].parse::<usize>().ok(),
-                severity: "warning".to_string(),
-                message: msg,
-                context: None,
-                hint,
-                quick_fix: None,
-            });
+            push_dedup_diagnostic(
+                &mut diagnostics,
+                Diagnostic {
+                    file: main_file.to_string(),
+                    line: cap[2].parse::<usize>().ok(),
+                    severity: "warning".to_string(),
+                    message: msg,
+                    context: None,
+                    hint,
+                    quick_fix: None,
+                },
+                main_file,
+            );
         }
 
         i += 1;
@@ -924,21 +1081,25 @@ pub fn parse_tex_log(
     if log.contains("fontspec requires XeTeX or LuaTeX")
         || log.contains("Fatal Package fontspec Error")
     {
-        diagnostics.push(Diagnostic {
-            file: main_file.to_string(),
-            line: Some(1),
-            severity: "error".to_string(),
-            message: "Engine incompatibility: this template requires XeLaTeX, LuaLaTeX, or Tectonic (fontspec is not supported by pdfLaTeX).".to_string(),
-            context: None,
-            hint: Some("Switch your project's compiler engine to Tectonic, XeLaTeX, or LuaLaTeX.".to_string()),
-            quick_fix: Some(QuickFix {
-                label: "Switch engine to auto (Tectonic/XeLaTeX)".to_string(),
-                action: "switch_engine".to_string(),
+        push_dedup_diagnostic(
+            &mut diagnostics,
+            Diagnostic {
                 file: main_file.to_string(),
-                line: None,
-                text: "auto".to_string(),
-            }),
-        });
+                line: Some(1),
+                severity: "error".to_string(),
+                message: "Engine incompatibility: this template requires XeLaTeX, LuaLaTeX, or Tectonic (fontspec is not supported by pdfLaTeX).".to_string(),
+                context: None,
+                hint: Some("Switch your project's compiler engine to Tectonic, XeLaTeX, or LuaLaTeX.".to_string()),
+                quick_fix: Some(QuickFix {
+                    label: "Switch engine to auto (Tectonic/XeLaTeX)".to_string(),
+                    action: "switch_engine".to_string(),
+                    file: main_file.to_string(),
+                    line: None,
+                    text: "auto".to_string(),
+                }),
+            },
+            main_file,
+        );
     }
 
     diagnostics
@@ -962,14 +1123,5 @@ fn suggest_tex_hint(msg: &str) -> Option<String> {
 }
 
 fn resolve_known_file(raw: &str, known: &HashSet<String>, fallback: &str) -> String {
-    let trimmed = raw.trim_start_matches("./");
-    if known.contains(trimmed) {
-        return trimmed.to_string();
-    }
-    for k in known {
-        if trimmed.ends_with(k) {
-            return k.clone();
-        }
-    }
-    fallback.to_string()
+    resolve_known_file_opt(raw, known).unwrap_or_else(|| fallback.to_string())
 }

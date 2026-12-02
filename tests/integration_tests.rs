@@ -2703,7 +2703,7 @@ async fn test_mcp_2026_07_28_tasks_extension_mrtr_and_new_tools() {
     let task_id = create_task["result"]["task"]["taskId"].as_str().unwrap().to_string();
 
     let mut final_task = Value::Null;
-    for _ in 0..30 {
+    for _ in 0..300 {
         let poll: Value = http
             .post(&mcp_url)
             .bearer_auth(&secret)
@@ -2719,11 +2719,11 @@ async fn test_mcp_2026_07_28_tasks_extension_mrtr_and_new_tools() {
             .json()
             .await
             .unwrap();
-        if poll["result"]["status"] == "completed" {
+        if poll["result"]["status"] == "completed" || poll["result"]["status"] == "failed" {
             final_task = poll["result"].clone();
             break;
         }
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(final_task["status"], "completed");
     assert_eq!(final_task["result"]["structuredContent"]["status"], "succeeded");
@@ -3178,4 +3178,384 @@ Mô hình đề xuất cải tiến với cơ chế chú ý đa tầng & 98.76\%
         .unwrap();
     assert!(ok_res.get("error").is_none());
     assert!(ok_res["result"]["contents"][0]["text"].is_string());
+}
+
+#[tokio::test]
+async fn test_external_tex_engine_compile_synctex_fallback_and_diagnostics() {
+    use rustlatex::build::{detect_available_engines, parse_synctex_text};
+
+    // 1. Unit-verify SyncTeX shipout-wrapper filtering & Windows paths
+    let real_tectonic_synctex = "\
+SyncTeX Version:1
+Input:1:C:\\Temp\\probe\\src\\main.tex
+Input:2:
+{1
+[1,26:4736287,45984661:27131904,41248374,0
+(1,26:8275231,6898975:23592960,0,0
+h1,26:8275231,6898975:23592960,0,0
+)
+(1,14:8275231,12135301:23592960,794988,231021
+g1,14:11586739,12135301
+)
+(1,18:8275231,22171998:23592960,538214,179404
+g1,18:10786897,22171998
+)
+}1
+Input:49:C:\\Temp\\probe\\src\\sections/details.tex
+{2
+[1,29:4736287,45984661:27131904,41248374,0
+(1,29:8275231,6898975:23592960,0,0
+h1,29:8275231,6898975:23592960,0,0
+)
+(49,1:8275231,9258271:23592960,660603,188743
+g49,1:8275231,9258271
+)
+(49,12:8275231,15327083:6830861,623900,267389
+g49,12:16656281,15327083
+)
+}2
+";
+    let known: HashSet<String> = ["main.tex", "sections/details.tex"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let (parsed_st, parsed_pages) = parse_synctex_text(real_tectonic_synctex, &known, "main.tex");
+    assert_eq!(parsed_pages, 2);
+    let page1_first = parsed_st.iter().find(|e| e.page == 1).expect("page 1 anchor");
+    assert_eq!(page1_first.file, "main.tex");
+    assert_eq!(page1_first.line, 14, "shipout wrapper line 26 must not shadow page 1 start");
+    let page2_first = parsed_st.iter().find(|e| e.page == 2).expect("page 2 anchor");
+    assert_eq!(page2_first.file, "sections/details.tex");
+    assert_eq!(page2_first.line, 1, "shipout wrapper line 29 must not shadow page 2 start");
+
+    // 2. Unit-verify Tectonic duplicate error deduplication + Windows drive-letter paths
+    let dup_log = "\
+error: C:\\Users\\demo\\src\\sections\\details.tex:6: Undefined control sequence
+! Undefined control sequence.
+l.6 Bad macro \\nonexistentmacro
+--- TeX Log ---
+! Undefined control sequence.
+l.6 Bad macro \\nonexistentmacro
+";
+    let diags = parse_tex_log(dup_log, "main.tex", &known);
+    let errors: Vec<_> = diags.iter().filter(|d| d.severity == "error").collect();
+    assert_eq!(errors.len(), 1, "expected 1 deduplicated error, got {:?}", errors);
+    assert_eq!(errors[0].file, "sections/details.tex");
+    assert_eq!(errors[0].line, Some(6));
+    assert!(errors[0].context.as_deref().unwrap_or("").contains("\\nonexistentmacro"));
+    assert!(errors[0].hint.is_some());
+
+    // 3. Server capabilities & engine selector behavior
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+    let caps: Value = owner
+        .get(srv.url("/api/capabilities"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resolved_auto = caps["resolved_auto_engine"].as_str().unwrap().to_string();
+
+    let engines = detect_available_engines();
+    let first_external = engines
+        .iter()
+        .find(|e| !matches!(e.id.as_str(), "auto" | "builtin") && e.available)
+        .map(|e| e.id.clone());
+
+    if let Some(ref ext) = first_external {
+        assert_eq!(&resolved_auto, ext);
+    } else {
+        assert_eq!(resolved_auto, "builtin");
+    }
+
+    // Create project for live engine verification
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({
+            "title": "External TeX Verification",
+            "owner_name": "Alice",
+            "template": "blank"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+    let owner_token = created["member_token"].as_str().unwrap().to_string();
+
+    // Unsupported engine name returns 400 cleanly
+    let bad_eng = owner
+        .post(srv.url(&format!("/api/projects/{}/builds", project_id)))
+        .json(&json!({ "engine": "nonexistent_engine" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_eng.status(), StatusCode::BAD_REQUEST);
+
+    // Unavailable external engine returns 400 cleanly
+    if let Some(unavail) = engines
+        .iter()
+        .find(|e| !matches!(e.id.as_str(), "auto" | "builtin") && !e.available)
+    {
+        let unavail_resp = owner
+            .post(srv.url(&format!("/api/projects/{}/builds", project_id)))
+            .json(&json!({ "engine": unavail.id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unavail_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // If no external TeX engine is installed on this host, verify `auto` falls back to `builtin` and return.
+    let Some(ext_engine) = first_external else {
+        let fallback_build: Value = owner
+            .post(srv.url(&format!("/api/projects/{}/builds", project_id)))
+            .json(&json!({ "engine": "auto" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(fallback_build["build"]["status"], "succeeded");
+        assert_eq!(fallback_build["build"]["engine"], "builtin");
+        return;
+    };
+
+    // 4. Write a real multi-page, multi-file document with math, packages, and cross-references
+    let main_tex = r#"\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+\newtheorem{theorem}{Theorem}
+
+\title{External Engine Multi-Page Verification}
+\author{RustLaTex QA}
+\date{2026}
+
+\begin{document}
+\maketitle
+
+\section{Introduction}\label{sec:intro}
+This paper tests live compilation, cross-references to Section~\ref{sec:details} and Equation~\eqref{eq:euler}, and bidirectional SyncTeX.
+
+\begin{equation}\label{eq:euler}
+e^{i\pi} + 1 = 0
+\end{equation}
+
+\begin{theorem}[Spectral Symmetry]
+Every real symmetric matrix has real eigenvalues.
+\end{theorem}
+
+\clearpage
+\input{sections/details}
+
+\end{document}
+"#;
+    let details_tex = r#"\section{Detailed Analysis}\label{sec:details}
+As introduced in Section~\ref{sec:intro}, Equation~\eqref{eq:euler} connects fundamental constants.
+
+\begin{table}[h]
+\centering
+\caption{Engine Comparison}
+\label{tab:engines}
+\begin{tabular}{lr}
+\toprule
+Engine & Mode \\
+\midrule
+Tectonic & External \\
+Fast-PDF & Built-in \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:engines} confirms multi-file cross-reference and SyncTeX fidelity.
+"#;
+
+    owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "main.tex", "content": main_tex }))
+        .send()
+        .await
+        .unwrap();
+    owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "sections/details.tex", "content": details_tex }))
+        .send()
+        .await
+        .unwrap();
+
+    // 5. Compile via `auto` -> must pick external engine, produce >= 2-page PDF + SyncTeX
+    let ext_build: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/builds", project_id)))
+        .json(&json!({ "engine": "auto" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ext_build["build"]["status"], "succeeded", "log: {}", ext_build["build"]["log"]);
+    assert_eq!(ext_build["build"]["engine"], ext_engine);
+    assert!(ext_build["build"]["page_count"].as_u64().unwrap() >= 2);
+    assert_eq!(ext_build["build"]["has_synctex"], true);
+
+    let ext_pdf_bytes = owner
+        .get(srv.url(&format!("/api/projects/{}/pdf", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert!(ext_pdf_bytes.starts_with(b"%PDF-"));
+    assert!(ext_pdf_bytes.len() > 2000);
+
+    // 6. Forward & Reverse SyncTeX via external engine
+    let fwd_p1: Value = owner
+        .get(srv.url(&format!(
+            "/api/projects/{}/synctex?file=main.tex&line=16",
+            project_id
+        )))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fwd_p1["engine"], ext_engine);
+    assert_eq!(fwd_p1["page"], 1);
+
+    let fwd_p2: Value = owner
+        .get(srv.url(&format!(
+            "/api/projects/{}/synctex?file=sections/details.tex&line=1",
+            project_id
+        )))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fwd_p2["engine"], ext_engine);
+    assert_eq!(fwd_p2["page"], 2);
+
+    let rev_p1: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/synctex?page=1", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev_p1["engine"], ext_engine);
+    assert_eq!(rev_p1["file"], "main.tex");
+    assert!(rev_p1["line"].as_u64().unwrap() < 26, "page 1 reverse SyncTeX must not land on \\clearpage");
+
+    let rev_p2: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/synctex?page=2", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev_p2["engine"], ext_engine);
+    assert_eq!(rev_p2["file"], "sections/details.tex");
+    assert_eq!(rev_p2["line"], 1);
+
+    // 7. MCP `compile_pdf` respects `engine` parameter (`auto` -> external, `builtin` -> Fast-PDF)
+    let mcp_url = srv.url(&format!("/api/projects/{}/mcp", project_id));
+    let mcp_ext: Value = Client::new()
+        .post(&mcp_url)
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "mcp-ext",
+            "method": "tools/call",
+            "params": { "name": "compile_pdf", "arguments": { "engine": "auto" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_ext["result"]["isError"], false);
+    assert_eq!(mcp_ext["result"]["structuredContent"]["engine"], ext_engine);
+
+    let mcp_builtin: Value = Client::new()
+        .post(&mcp_url)
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "mcp-builtin",
+            "method": "tools/call",
+            "params": { "name": "compile_pdf", "arguments": { "engine": "builtin" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_builtin["result"]["isError"], false);
+    assert_eq!(mcp_builtin["result"]["structuredContent"]["engine"], "builtin");
+
+    // 8. Re-compile with external engine, then introduce syntax error -> clean diagnostics + last-good PDF preserved
+    let good_ext: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/builds", project_id)))
+        .json(&json!({ "engine": ext_engine }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(good_ext["build"]["status"], "succeeded");
+    let good_rev = good_ext["build"]["source_revision"].as_i64().unwrap();
+
+    let broken_tex = "\\documentclass{article}\n\\begin{document}\n\\section{Broken}\nBoom \\nonexistentmacro{x}\n\\end{document}\n";
+    owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "main.tex", "content": broken_tex }))
+        .send()
+        .await
+        .unwrap();
+
+    let fail_ext: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/builds", project_id)))
+        .json(&json!({ "engine": ext_engine }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fail_ext["build"]["status"], "failed");
+    assert_eq!(fail_ext["build"]["engine"], ext_engine);
+    let fail_diags = fail_ext["build"]["diagnostics"].as_array().unwrap();
+    assert!(!fail_diags.is_empty());
+    assert!(
+        fail_diags.iter().any(|d| d["severity"] == "error" && d["line"] == 4),
+        "expected line 4 error diagnostic, got {:?}",
+        fail_diags
+    );
+
+    // Last-good external PDF is preserved intact
+    let preserved = owner
+        .get(srv.url(&format!("/api/projects/{}/pdf", project_id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preserved.status(), StatusCode::OK);
+    assert_eq!(
+        preserved.headers()["x-rustlatex-build-revision"],
+        good_rev.to_string().as_str()
+    );
 }

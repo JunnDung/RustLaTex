@@ -30,10 +30,10 @@ use crate::{
     bibtex::{
         append_bibtex_entry_to_project, parse_arxiv_atom, parse_crossref_json, query_openalex,
     },
+    build::{resolve_engine, run_isolated_compile},
     db::{Member, now_iso},
     export::{analyze_manuscript_readiness, build_arxiv_package, readiness_summary_json},
     files::{MAX_SINGLE_FILE_BYTES, detect_file_type, normalize_project_path},
-    latex_pdf::compile_latex_builtin,
     shared_http_client,
 };
 
@@ -1703,10 +1703,23 @@ pub async fn mcp_endpoint(
                 let pid_bg = project_id.clone();
                 let actor_name = actor.name.clone();
                 let tid_bg = task_id.clone();
+                let req_engine_arg = args["engine"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 tokio::spawn(async move {
                     let Ok(Some(proj)) = state_bg.db.get_project(&pid_bg) else {
                         state_bg.tasks.fail(&tid_bg, "Project not found").await;
                         return;
+                    };
+                    let requested_engine = req_engine_arg.unwrap_or_else(|| proj.compiler.clone());
+                    let engine = match resolve_engine(&requested_engine) {
+                        Ok(e) => e,
+                        Err(err) => {
+                            state_bg.tasks.fail(&tid_bg, err.message).await;
+                            return;
+                        }
                     };
                     let Ok(files) = state_bg.db.list_files_with_content(&pid_bg) else {
                         state_bg.tasks.fail(&tid_bg, "Failed reading project files").await;
@@ -1717,31 +1730,20 @@ pub async fn mcp_endpoint(
                     let Ok(build_row) = state_bg.db.create_build(
                         &pid_bg,
                         proj.revision,
-                        "builtin",
+                        &engine,
                         Some(&actor_name),
                     ) else {
                         state_bg.tasks.fail(&tid_bg, "Failed creating build record").await;
                         return;
                     };
                     let t0 = Instant::now();
-                    let main_owned = proj.main_file.clone();
-                    let out = match tokio::task::spawn_blocking(move || {
-                        compile_latex_builtin(&map, &main_owned)
-                    })
-                    .await
-                    {
-                        Ok(o) => o,
-                        Err(e) => {
-                            state_bg.tasks.fail(&tid_bg, format!("Build worker panic: {e}")).await;
-                            return;
-                        }
-                    };
+                    let out = run_isolated_compile(&engine, &proj.main_file, &map).await;
                     let ms = t0.elapsed().as_millis() as i64;
                     let Ok(finished) = state_bg.db.finish_build_with_synctex(
                         &build_row.id,
                         &pid_bg,
                         proj.revision,
-                        "builtin",
+                        &engine,
                         out.succeeded,
                         out.pdf.as_deref(),
                         &out.log,
@@ -2939,24 +2941,28 @@ async fn execute_mcp_tool(
                 .db
                 .get_project(project_id)?
                 .ok_or_else(|| ApiError::not_found("Project not found"))?;
+            let requested_engine = args["engine"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| project.compiler.clone());
+            let engine = resolve_engine(&requested_engine)?;
             let files = state.db.list_files_with_content(project_id)?;
             let map: HashMap<String, Vec<u8>> =
                 files.into_iter().map(|f| (f.meta.path, f.content)).collect();
             let build_row =
                 state
                     .db
-                    .create_build(project_id, project.revision, "builtin", Some(&actor.name))?;
+                    .create_build(project_id, project.revision, &engine, Some(&actor.name))?;
             let t0 = Instant::now();
-            let main_owned = project.main_file.clone();
-            let out = tokio::task::spawn_blocking(move || compile_latex_builtin(&map, &main_owned))
-                .await
-                .map_err(|e| ApiError::internal(format!("Build worker panic: {e}")))?;
+            let out = run_isolated_compile(&engine, &project.main_file, &map).await;
             let ms = t0.elapsed().as_millis() as i64;
             let finished = state.db.finish_build_with_synctex(
                 &build_row.id,
                 project_id,
                 project.revision,
-                "builtin",
+                &engine,
                 out.succeeded,
                 out.pdf.as_deref(),
                 &out.log,
@@ -2986,7 +2992,8 @@ async fn execute_mcp_tool(
                     !out.succeeded,
                 ),
                 format!(
-                    "Compiled ({}, {}ms)",
+                    "Compiled with {} ({}, {}ms)",
+                    engine,
                     if out.succeeded { "succeeded" } else { "failed" },
                     ms
                 ),
