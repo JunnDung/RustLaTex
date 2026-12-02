@@ -894,3 +894,217 @@ async fn test_snapshots_diff_restore_and_comments() {
         .unwrap();
     assert_eq!(del.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn test_25_concurrent_users_crdt_stress_and_convergence() {
+    use std::time::Instant;
+
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({ "title": "25-User Stress Test", "owner_name": "Lead", "template": "blank" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+    let owner_token = created["member_token"].as_str().unwrap().to_string();
+
+    let files_resp: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let file_id = files_resp["files"][0]["id"].as_str().unwrap().to_string();
+
+    let inv: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/invites", project_id)))
+        .json(&json!({ "label": "Stress Invite", "expires_in_seconds": 3600 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let inv_token = inv["token"].as_str().unwrap().to_string();
+
+    let num_users: usize = 25;
+    let edits_per_user: usize = 12; // 300 concurrent CRDT SQLite WAL persist-before-ack writes!
+
+    let mut tokens = vec![owner_token.clone()];
+    for i in 1..num_users {
+        let c = client_with_cookies();
+        let joined: Value = c
+            .post(srv.url(&format!("/api/invites/{}/redeem", inv_token)))
+            .json(&json!({ "display_name": format!("Member{}", i + 1) }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        tokens.push(joined["member_token"].as_str().unwrap().to_string());
+    }
+
+    let mut handles = Vec::new();
+    let overall_start = Instant::now();
+
+    for (u_idx, tok) in tokens.into_iter().enumerate() {
+        let ws_url = srv.ws_url(&format!("/ws/projects/{}?token={}", project_id, tok));
+        let fid = file_id.clone();
+        handles.push(tokio::spawn(async move {
+            let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+            let doc = Doc::with_client_id(10_000 + u_idx as u64);
+            let _ = doc.get_or_insert_text("content");
+
+            let sv = doc.transact().state_vector().encode_v1();
+            ws.send(WsMsg::Text(
+                json!({
+                    "type": "subscribe_file",
+                    "file_id": fid,
+                    "state_vector_b64": B64.encode(sv),
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Wait for initial sync_state
+            loop {
+                let msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if let WsMsg::Text(txt) = msg {
+                    let v: Value = serde_json::from_str(&txt).unwrap();
+                    if v["type"] == "sync_state" && v["file_id"] == fid {
+                        let diff = B64.decode(v["update_b64"].as_str().unwrap()).unwrap();
+                        let u = Update::decode_v1(&diff).unwrap();
+                        doc.transact_mut().apply_update(u).unwrap();
+                        break;
+                    }
+                }
+            }
+
+            let mut ack_latencies_ms = Vec::with_capacity(edits_per_user);
+            for step in 0..edits_per_user {
+                let sv_before = doc.transact().state_vector();
+                {
+                    let ytext = doc.get_or_insert_text("content");
+                    let mut txn = doc.transact_mut();
+                    ytext.insert(&mut txn, 0, &format!("% U{}_S{}\n", u_idx, step));
+                }
+                let delta = doc.transact().encode_state_as_update_v1(&sv_before);
+                let msg_id = format!("u{}-s{}", u_idx, step);
+                let t_send = Instant::now();
+                ws.send(WsMsg::Text(
+                    json!({
+                        "type": "doc_update",
+                        "file_id": fid,
+                        "update_b64": B64.encode(&delta),
+                        "client_msg_id": msg_id,
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+
+                loop {
+                    let msg = tokio::time::timeout(Duration::from_secs(15), ws.next())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    if let WsMsg::Text(txt) = msg {
+                        let v: Value = serde_json::from_str(&txt).unwrap();
+                        if v["type"] == "doc_update" && v["file_id"] == fid {
+                            let bytes = B64.decode(v["update_b64"].as_str().unwrap()).unwrap();
+                            let u = Update::decode_v1(&bytes).unwrap();
+                            doc.transact_mut().apply_update(u).unwrap();
+                        } else if v["type"] == "ack" && v["client_msg_id"] == msg_id {
+                            ack_latencies_ms.push(t_send.elapsed().as_secs_f64() * 1000.0);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Drain remaining broadcasts briefly
+            let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+            while tokio::time::Instant::now() < drain_deadline {
+                match tokio::time::timeout(Duration::from_millis(120), ws.next()).await {
+                    Ok(Some(Ok(WsMsg::Text(txt)))) => {
+                        let v: Value = serde_json::from_str(&txt).unwrap();
+                        if v["type"] == "doc_update" && v["file_id"] == fid {
+                            let bytes = B64.decode(v["update_b64"].as_str().unwrap()).unwrap();
+                            let u = Update::decode_v1(&bytes).unwrap();
+                            doc.transact_mut().apply_update(u).unwrap();
+                        }
+                    }
+                    _ => break,
+                }
+            }
+
+            let final_text = doc.get_or_insert_text("content").get_string(&doc.transact());
+            (final_text, ack_latencies_ms)
+        }));
+    }
+
+    let mut all_latencies = Vec::new();
+    let mut client_texts = Vec::new();
+    for h in handles {
+        let (txt, lats) = h.await.unwrap();
+        client_texts.push(txt);
+        all_latencies.extend(lats);
+    }
+    let total_secs = overall_start.elapsed().as_secs_f64();
+
+    // Verify exact server materialized SQLite text contains ALL 300 concurrent edits!
+    let server_file: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/files/{}", project_id, file_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let server_text = server_file["content"].as_str().unwrap();
+
+    for u in 0..num_users {
+        for s in 0..edits_per_user {
+            let marker = format!("% U{}_S{}", u, s);
+            assert!(
+                server_text.contains(&marker),
+                "Server SQLite missing concurrent edit {}",
+                marker
+            );
+        }
+    }
+    for (idx, ct) in client_texts.iter().enumerate() {
+        assert_eq!(ct, server_text, "Client {} diverged from server SQLite state!", idx);
+    }
+
+    all_latencies.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let p50 = all_latencies[all_latencies.len() / 2];
+    let p95 = all_latencies[(all_latencies.len() * 95) / 100];
+    let p99 = all_latencies[(all_latencies.len() * 99) / 100];
+    println!(
+        "25-USER STRESS PASS: {} concurrent persisted CRDT writes in {:.2}s ({:.1} writes/s) | persist-ack p50={:.2}ms p95={:.2}ms p99={:.2}ms",
+        all_latencies.len(),
+        total_secs,
+        all_latencies.len() as f64 / total_secs,
+        p50,
+        p95,
+        p99
+    );
+}

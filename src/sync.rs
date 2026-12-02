@@ -499,28 +499,33 @@ async fn handle_socket(socket: WebSocket, state: AppState, project_id: String, m
                             continue;
                         };
 
-                        // Apply CRDT update and materialize text under the document lock
-                        let materialized = {
+                        // CRITICAL INVARIANT: Keep the per-file Yrs Doc lock across apply + SQLite persist
+                        // so concurrent peers can NEVER overwrite materialized content out-of-order,
+                        // and ALWAYS persist to SQLite BEFORE acknowledging or broadcasting!
+                        let persist_result = {
                             let doc = doc_mutex.lock().await;
                             let ytext = doc.get_or_insert_text("content");
-                            {
+                            let apply_ok = {
                                 let mut txn = doc.transact_mut();
-                                if txn.apply_update(update).is_err() {
-                                    continue;
-                                }
+                                txn.apply_update(update).is_ok()
+                            };
+                            if !apply_ok {
+                                continue;
                             }
-                            let txn = doc.transact();
-                            ytext.get_string(&txn)
+                            let materialized = {
+                                let txn = doc.transact();
+                                ytext.get_string(&txn)
+                            };
+                            state.db.persist_yrs_update(
+                                &project_id,
+                                &file_id,
+                                &raw_bytes,
+                                &materialized,
+                                &member.id,
+                            )
                         };
 
-                        // CRITICAL INVARIANT: Persist in SQLite BEFORE acknowledging or broadcasting!
-                        match state.db.persist_yrs_update(
-                            &project_id,
-                            &file_id,
-                            &raw_bytes,
-                            &materialized,
-                            &member.id,
-                        ) {
+                        match persist_result {
                             Ok(new_revision) => {
                                 // 1. Acknowledge sender that update is durably stored
                                 let _ = tx.send(WsOutbound::Text(

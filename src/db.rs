@@ -200,6 +200,10 @@ impl Database {
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA cache_size = -16000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA mmap_size = 67108864;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
 

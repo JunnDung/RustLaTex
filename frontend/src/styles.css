@@ -24,7 +24,7 @@
   --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
   --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: "JetBrains Mono", "Fira Code", "Cascadia Code", Consolas, monospace;
-  --font-serif: "Computer Modern Serif", Georgia, "Times New Roman", serif;
+  --font-serif: "Cambria", "Times New Roman", "Noto Serif", "Liberation Serif", serif;
 }
 
 [data-theme="light"] {
@@ -1323,4 +1323,67 @@ input:focus, select:focus, textarea:focus {
 .cmd-item:hover {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+.paper-src-active {
+  background: rgba(16, 185, 129, 0.14) !important;
+  outline: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+.sidebar-content.drop-active {
+  outline: 2px dashed var(--accent);
+  outline-offset: -6px;
+  background: var(--accent-soft);
+}
+
+.auto-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.auto-toggle input {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+@media print {
+  body, html {
+    background: #fff !important;
+    height: auto !important;
+  }
+  .topbar, .activity-rail, .sidebar, .editor-pane, .splitter,
+  .preview-header, #preview-banner-slot, .statusbar, .revoked-alert,
+  #modal-root, .toast {
+    display: none !important;
+  }
+  .ide-shell, .ide-body, .workspace-split, .preview-pane, #preview-body, .preview-scroll {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #fff !important;
+    border: none !important;
+  }
+  .paper-sheet {
+    max-width: none !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    min-height: 0 !important;
+  }
+  .paper-src-active {
+    background: transparent !important;
+    outline: none !important;
+  }
 }

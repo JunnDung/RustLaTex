@@ -452,6 +452,8 @@ export class CollabEditorController {
     this.awareness = new awarenessProtocol.Awareness(this.doc);
     this.undoManager = new Y.UndoManager(this.ytext);
     this.pendingAcks = new Map(); // clientMsgId -> { update, resolve }
+    this.queuedUpdates = []; // micro-batched local Yjs updates
+    this.batchTimer = null;
     this.syncResolvers = [];
     this.destroyed = false;
     this.idbReady = false;
@@ -481,7 +483,7 @@ export class CollabEditorController {
         return;
       }
       this.onTextChange(this.ytext.toString());
-      this.pushUpdateToServer(update);
+      this.enqueueLocalUpdate(update);
     };
     this.doc.on('update', this._onDocUpdate);
 
@@ -671,6 +673,25 @@ export class CollabEditorController {
     }
   }
 
+  enqueueLocalUpdate(update) {
+    this.queuedUpdates.push(update);
+    this.onSyncStateChange('syncing');
+    if (!this.batchTimer) {
+      this.batchTimer = setTimeout(() => this.flushQueuedUpdates(), 18);
+    }
+  }
+
+  flushQueuedUpdates() {
+    if (this.batchTimer) {
+      clearTimeout(this.batchTimer);
+      this.batchTimer = null;
+    }
+    if (this.queuedUpdates.length === 0) return;
+    const batch = this.queuedUpdates.splice(0, this.queuedUpdates.length);
+    const merged = batch.length === 1 ? batch[0] : Y.mergeUpdates(batch);
+    this.pushUpdateToServer(merged);
+  }
+
   pushUpdateToServer(update) {
     const clientMsgId = `${this.doc.clientID}-${++this.msgCounter}-${Date.now()}`;
     this.pendingAcks.set(clientMsgId, update);
@@ -691,7 +712,7 @@ export class CollabEditorController {
     if (clientMsgId) {
       this.pendingAcks.delete(clientMsgId);
     }
-    if (this.pendingAcks.size === 0) {
+    if (this.pendingAcks.size === 0 && this.queuedUpdates.length === 0) {
       this.onSyncStateChange('synced');
       this._resolveWaiters();
     }
@@ -702,10 +723,11 @@ export class CollabEditorController {
   }
 
   hasPendingEdits() {
-    return this.pendingAcks.size > 0;
+    return this.pendingAcks.size > 0 || this.queuedUpdates.length > 0;
   }
 
   waitForPersisted(timeoutMs = 6000) {
+    this.flushQueuedUpdates();
     if (this.pendingAcks.size === 0 && this.wsSynced) {
       return Promise.resolve(true);
     }
@@ -757,6 +779,7 @@ export class CollabEditorController {
   }
 
   destroy() {
+    this.flushQueuedUpdates();
     this.destroyed = true;
     this.doc.off('update', this._onDocUpdate);
     this.awareness.off('update', this._onAwarenessUpdate);

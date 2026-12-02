@@ -404,6 +404,7 @@ async function renderWorkspace(projectId) {
     diagCollapsed: true,
     diagShowRaw: false,
     zenMode: false,
+    autoCompile: false,
     tbRows: 3,
     tbCols: 3,
     pdfCacheBust: Date.now(),
@@ -457,6 +458,10 @@ async function renderWorkspace(projectId) {
               )
               .join('')}
           </select>
+          <label class="auto-toggle" title="Auto-compile PDF after edits settle">
+            <input type="checkbox" id="toggle-autocompile" />
+            <span>${esc(t('autoCompile'))}</span>
+          </label>
           <button id="btn-compile" class="primary sm">▶ ${esc(t('compile'))}</button>
           <button id="btn-theme" class="ghost sm" title="Theme">◐</button>
           <button id="btn-lang" class="ghost sm">${getLang().toUpperCase()}</button>
@@ -490,7 +495,7 @@ async function renderWorkspace(projectId) {
                 <button class="ghost sm" id="fmt-italic" title="Italic (Ctrl+I)"><i>I</i></button>
                 <button class="ghost sm" id="fmt-math" title="Inline Math">$x$</button>
                 <button class="ghost sm" id="fmt-eq" title="Equation Block">Eq</button>
-                <button class="ghost sm" id="fmt-cite" title="Insert Citation">\cite</button>
+                <button class="ghost sm" id="fmt-cite" title="Insert Citation">\\cite</button>
                 <button class="ghost sm" id="fmt-comment" title="${esc(t('addComment'))}">💬+</button>
               </div>
               <div class="editor-toolbar-group">
@@ -514,7 +519,10 @@ async function renderWorkspace(projectId) {
                 <button id="mode-instant" class="active">⚡ ${esc(t('instantPreview'))}</button>
                 <button id="mode-pdf">📄 ${esc(t('compiledPdf'))}</button>
               </div>
-              <div id="preview-meta" style="display:flex;align-items:center;gap:6px"></div>
+              <div style="display:flex;align-items:center;gap:6px">
+                <div id="preview-meta" style="display:flex;align-items:center;gap:6px"></div>
+                <button id="btn-print-katex" class="ghost sm" title="${esc(t('printPdf'))}">🖨</button>
+              </div>
             </div>
             <div id="preview-banner-slot"></div>
             <div id="preview-body" style="flex:1;display:flex;min-height:0;overflow:hidden"></div>
@@ -542,9 +550,12 @@ async function renderWorkspace(projectId) {
 
   let ws = null;
   let reconnectTimer = null;
+  let autoCompileTimer = null;
   let reconnectAttempts = 0;
   let editorCtrl = null;
   let disposed = false;
+
+  window.__rustlatexGetFullDoc = () => (editorCtrl ? editorCtrl.getText() : null);
 
   function sendWs(payload) {
     if (state.accessRevoked || !ws || ws.readyState !== WebSocket.OPEN) {
@@ -772,7 +783,9 @@ async function renderWorkspace(projectId) {
 
   activeWorkspaceCleanup = () => {
     disposed = true;
+    delete window.__rustlatexGetFullDoc;
     if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (autoCompileTimer) clearTimeout(autoCompileTimer);
     window.removeEventListener('online', onBrowserOnline);
     window.removeEventListener('offline', onBrowserOffline);
     if (editorCtrl) {
@@ -860,11 +873,18 @@ async function renderWorkspace(projectId) {
         if (state.sidebarTab === 'outline' || state.sidebarTab === 'bibtex') {
           scheduleSidebarRefresh();
         }
+        if (state.autoCompile && !state.accessRevoked) {
+          clearTimeout(autoCompileTimer);
+          autoCompileTimer = setTimeout(() => {
+            if (!state.isCompiling && !disposed) triggerCompile(true);
+          }, 1200);
+        }
       },
       onCursorChange: (pos) => {
         state.cursor = pos;
         const posEl = document.getElementById('sb-pos');
         if (posEl) posEl.textContent = `Ln ${pos.line}, Col ${pos.col}`;
+        highlightPreviewForCursor(file.path, pos.line);
       },
       onSyncStateChange: (status) => {
         if (!state.accessRevoked) {
@@ -930,7 +950,28 @@ async function renderWorkspace(projectId) {
     clearTimeout(previewTimer);
     previewTimer = setTimeout(() => {
       renderPreviewBody();
-    }, 65);
+    }, 20);
+  }
+
+  function highlightPreviewForCursor(filePath, lineNum) {
+    if (state.previewMode !== 'instant') return;
+    const sheet = document.querySelector('#preview-body .paper-sheet');
+    if (!sheet) return;
+    const nodes = sheet.querySelectorAll('[data-src-file][data-src-line]');
+    let best = null;
+    let bestLine = -1;
+    for (const el of nodes) {
+      if (el.getAttribute('data-src-file') !== filePath) continue;
+      const ln = Number(el.getAttribute('data-src-line'));
+      if (ln <= lineNum && ln >= bestLine) {
+        bestLine = ln;
+        best = el;
+      }
+    }
+    sheet.querySelectorAll('.paper-src-active').forEach((n) => n.classList.remove('paper-src-active'));
+    if (best) {
+      best.classList.add('paper-src-active');
+    }
   }
 
   function renderPreviewBannerAndMeta() {
@@ -1034,7 +1075,7 @@ async function renderWorkspace(projectId) {
     btn.textContent = state.isCompiling ? `⏳ ${t('compiling')}` : `▶ ${t('compile')}`;
   }
 
-  async function triggerCompile() {
+  async function triggerCompile(silent = false) {
     if (state.isCompiling || state.accessRevoked) return;
     state.isCompiling = true;
     updateCompileButton();
@@ -1049,14 +1090,20 @@ async function renderWorkspace(projectId) {
         method: 'POST',
         body: { engine },
       });
+      if (res.status === 'joined_in_flight') {
+        if (!silent) showToast('Joining active team build…');
+        return;
+      }
       state.latestBuild = res.build;
       if (res.project) state.project = res.project;
       state.pdfCacheBust = Date.now();
       if (res.build.status === 'succeeded') {
-        state.previewMode = 'pdf';
-        document.getElementById('mode-instant')?.classList.remove('active');
-        document.getElementById('mode-pdf')?.classList.add('active');
-        showToast(`PDF compiled in ${res.build.duration_ms}ms (${res.build.engine})`);
+        if (!silent) {
+          state.previewMode = 'pdf';
+          document.getElementById('mode-instant')?.classList.remove('active');
+          document.getElementById('mode-pdf')?.classList.add('active');
+          showToast(`PDF compiled in ${res.build.duration_ms}ms (${res.build.engine})`);
+        }
       } else {
         showToast('Build failed — check diagnostics below');
       }
@@ -1950,9 +1997,48 @@ async function renderWorkspace(projectId) {
   document.getElementById('btn-lang').onclick = toggleLang;
   document.getElementById('btn-share').onclick = openShareModal;
   document.getElementById('btn-history').onclick = openHistoryModal;
-  document.getElementById('btn-compile').onclick = triggerCompile;
+  document.getElementById('btn-compile').onclick = () => triggerCompile(false);
+  document.getElementById('toggle-autocompile').onchange = (e) => {
+    state.autoCompile = e.target.checked;
+    showToast(state.autoCompile ? 'Auto-compile enabled' : 'Auto-compile disabled');
+  };
+  document.getElementById('btn-print-katex').onclick = () => {
+    if (state.previewMode !== 'instant') {
+      state.previewMode = 'instant';
+      document.getElementById('mode-instant')?.classList.add('active');
+      document.getElementById('mode-pdf')?.classList.remove('active');
+      renderPreviewBody();
+    }
+    setTimeout(() => window.print(), 60);
+  };
   document.getElementById('btn-cmd-palette').onclick = openCommandPalette;
   document.getElementById('btn-zen').onclick = toggleZen;
+
+  // Drag & Drop file/image upload onto sidebar
+  const sidebarDrop = document.getElementById('sidebar-content');
+  sidebarDrop.ondragover = (e) => {
+    e.preventDefault();
+    sidebarDrop.classList.add('drop-active');
+  };
+  sidebarDrop.ondragleave = () => sidebarDrop.classList.remove('drop-active');
+  sidebarDrop.ondrop = async (e) => {
+    e.preventDefault();
+    sidebarDrop.classList.remove('drop-active');
+    const dropped = Array.from(e.dataTransfer?.files || []);
+    if (dropped.length === 0) return;
+    const fd = new FormData();
+    for (const f of dropped) fd.append('file', f);
+    try {
+      await api(`/api/projects/${encodeURIComponent(projectId)}/files/upload`, {
+        method: 'POST',
+        body: fd,
+      });
+      await reloadProjectFiles();
+      showToast(`Uploaded ${dropped.length} dropped file(s)`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
 
   document.getElementById('btn-export-zip').onclick = () => {
     window.location.href = `/api/projects/${encodeURIComponent(projectId)}/export.zip`;

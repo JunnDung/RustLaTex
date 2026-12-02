@@ -74,6 +74,8 @@ const MESSAGES = {
     engine: 'Engine',
     zenMode: 'Zen Mode',
     commandPalette: 'Quick Command (Ctrl+K)',
+    autoCompile: 'Auto',
+    printPdf: 'Print KaTeX PDF',
     revokedBanner: 'Your access to this project was revoked by the owner. Your unsynced local edits remain safely stored in this browser.',
   },
   vi: {
@@ -151,6 +153,8 @@ const MESSAGES = {
     engine: 'Trình biên dịch',
     zenMode: 'Chế độ tập trung',
     commandPalette: 'Lệnh nhanh (Ctrl+K)',
+    autoCompile: 'Tự động',
+    printPdf: 'In PDF KaTeX',
     revokedBanner: 'Quyền truy cập dự án của bạn đã bị chủ sở hữu thu hồi. Các thay đổi chưa đồng bộ vẫn được giữ an toàn trên trình duyệt này.',
   },
 };

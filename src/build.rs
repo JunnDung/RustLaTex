@@ -12,7 +12,7 @@ use std::{
     env,
     path::{Path as StdPath, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 use tokio::{process::Command, sync::Mutex};
@@ -200,12 +200,17 @@ pub async fn trigger_build(
         .unwrap_or_else(|| project.compiler.clone());
     let engine = resolve_engine(&requested_engine)?;
 
-    // Enforce ONE active build per project
-    if let Some(active_id) = state.builds.try_acquire(&project_id, "pending").await {
-        return Err(ApiError::conflict(format!(
-            "A build ({}) is already in progress for this project",
-            active_id
-        )));
+    // Enforce ONE active build per project; if already building, seamlessly join the active build
+    if let Some(_active_id) = state.builds.try_acquire(&project_id, "pending").await {
+        let latest = state.db.get_latest_build(&project_id)?;
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "joined_in_flight",
+                "build": latest,
+                "project": project,
+            })),
+        ));
     }
 
     // Snapshot committed files & revision atomically from SQLite
@@ -575,6 +580,12 @@ async fn run_isolated_compile(
     }
 }
 
+static RE_LOG_FILE_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:error:\s*)?([^\s:]+\.tex):(\d+):\s*(.+)$").unwrap());
+static RE_LOG_WARN_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"Warning:\s*(.+?)\s+on input line\s+(\d+)").unwrap());
+static RE_LOG_LNUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^l\.(\d+)\s*(.*)$").unwrap());
+
 /// Parses TeX, pdfLaTeX, XeLaTeX, LuaLaTeX, and Tectonic compiler logs into clickable
 /// file:line diagnostics, including engine incompatibility hints.
 pub fn parse_tex_log(
@@ -583,9 +594,9 @@ pub fn parse_tex_log(
     known_files: &HashSet<String>,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
-    let re_file_line = Regex::new(r"^(?:error:\s*)?([^\s:]+\.tex):(\d+):\s*(.+)$").unwrap();
-    let re_warn_line = Regex::new(r"Warning:\s*(.+?)\s+on input line\s+(\d+)").unwrap();
-    let re_lnum = Regex::new(r"^l\.(\d+)\s*(.*)$").unwrap();
+    let re_file_line = &*RE_LOG_FILE_LINE;
+    let re_warn_line = &*RE_LOG_WARN_LINE;
+    let re_lnum = &*RE_LOG_LNUM;
 
     let lines: Vec<&str> = log.lines().collect();
     let mut i = 0;

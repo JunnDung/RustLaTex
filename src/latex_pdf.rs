@@ -1,8 +1,31 @@
 use chrono::Utc;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use crate::db::Diagnostic;
+
+static RE_INPUT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\(?:input|include)\{([^}]+)\}").unwrap());
+static RE_BEGIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\begin\{([^}]+)\}").unwrap());
+static RE_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\end\{([^}]+)\}").unwrap());
+static RE_ERR_CMD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\(undefined\w*|errmessage|PackageError|ClassError|invalidcommand)\b").unwrap());
+static RE_IMG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}").unwrap());
+static RE_BIB_ENTRY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)@\w+\s*\{\s*([^,\s]+)\s*,(.*?)\n\s*\}").unwrap());
+static RE_BIB_FIELD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)(\w+)\s*=\s*(?:\{((?:[^{}]|\{[^{}]*\})*)\}|"([^"]*)")"#).unwrap());
+static RE_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\label\{([^}]+)\}").unwrap());
+static RE_CITE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\cite(?:\[[^\]]*\])?\{([^}]+)\}").unwrap());
+static RE_EQREF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\eqref\{([^}]+)\}").unwrap());
+static RE_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\ref\{([^}]+)\}").unwrap());
+static RE_FMT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\\(?:textbf|textit|texttt|emph|underline|text|mathrm|mathbf|mathcal|mathbb|url)\{([^{}]*)\}").unwrap()
+});
+static RE_HREF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\href\{[^}]*\}\{([^{}]*)\}").unwrap());
+static RE_INLINE_MATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$([^$]+)\$").unwrap());
+static RE_ACCENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\\['`^"~c]\{?([a-zA-Z])\}?"#).unwrap());
+static RE_SPACES2: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s{2,}").unwrap());
+static RE_FRAC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\frac\{([^{}]*)\}\{([^{}]*)\}").unwrap());
+static RE_MATH_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\(?:text|mathrm|mathbf|mathcal|mathbb)\{([^{}]*)\}").unwrap());
+static RE_SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
 
 pub struct BuiltinCompileOutput {
     pub succeeded: bool,
@@ -189,7 +212,7 @@ fn expand_file_lines(
     out: &mut Vec<SourceLine>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let re_input = Regex::new(r"\\(?:input|include)\{([^}]+)\}").unwrap();
+    let re_input = &*RE_INPUT;
     for (idx, raw_line) in text.lines().enumerate() {
         let line_num = idx + 1;
         let active = strip_comment(raw_line);
@@ -244,11 +267,10 @@ fn validate_latex_structure(
     files: &HashMap<String, Vec<u8>>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let re_begin = Regex::new(r"\\begin\{([^}]+)\}").unwrap();
-    let re_end = Regex::new(r"\\end\{([^}]+)\}").unwrap();
-    let re_err_cmd =
-        Regex::new(r"\\(undefined\w*|errmessage|PackageError|ClassError|invalidcommand)\b").unwrap();
-    let re_img = Regex::new(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}").unwrap();
+    let re_begin = &*RE_BEGIN;
+    let re_end = &*RE_END;
+    let re_err_cmd = &*RE_ERR_CMD;
+    let re_img = &*RE_IMG;
 
     let mut has_begin_doc = false;
     let mut has_end_doc = false;
@@ -435,8 +457,8 @@ fn resolve_image_path(raw: &str, files: &HashMap<String, Vec<u8>>) -> Option<Str
 
 fn parse_all_bib_files(files: &HashMap<String, Vec<u8>>) -> HashMap<String, BibEntry> {
     let mut map = HashMap::new();
-    let re_entry = Regex::new(r"(?s)@\w+\s*\{\s*([^,\s]+)\s*,(.*?)\n\s*\}").unwrap();
-    let re_field = Regex::new(r#"(?is)(\w+)\s*=\s*(?:\{((?:[^{}]|\{[^{}]*\})*)\}|"([^"]*)")"#).unwrap();
+    let re_entry = &*RE_BIB_ENTRY;
+    let re_field = &*RE_BIB_FIELD;
 
     for (path, bytes) in files {
         if !path.to_ascii_lowercase().ends_with(".bib") {
@@ -545,7 +567,7 @@ fn parse_document_blocks(
     let mut current_anchor = "1".to_string();
     let mut in_doc = false;
 
-    let re_label = Regex::new(r"\\label\{([^}]+)\}").unwrap();
+    let re_label = &*RE_LABEL;
     for sl in lines {
         let active = strip_comment(&sl.text).trim();
         if active.contains("\\begin{document}") {
@@ -609,7 +631,7 @@ fn parse_document_blocks(
     let mut tab = 0usize;
     let mut fig = 0usize;
 
-    let re_img = Regex::new(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}").unwrap();
+    let re_img = &*RE_IMG;
     let mut in_body = false;
     let mut para_buf = String::new();
     let mut i = 0usize;
@@ -1113,9 +1135,9 @@ fn resolve_inline_refs(
     cited_set: &mut HashSet<String>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> String {
-    let re_cite = Regex::new(r"\\cite(?:\[[^\]]*\])?\{([^}]+)\}").unwrap();
-    let re_eqref = Regex::new(r"\\eqref\{([^}]+)\}").unwrap();
-    let re_ref = Regex::new(r"\\ref\{([^}]+)\}").unwrap();
+    let re_cite = &*RE_CITE;
+    let re_eqref = &*RE_EQREF;
+    let re_ref = &*RE_REF;
 
     let s = re_cite
         .replace_all(raw, |caps: &regex::Captures| {
@@ -1199,10 +1221,7 @@ fn clean_inline_tex(input: &str) -> String {
         .replace("--", "-");
 
     // Unwrap common formatting commands recursively
-    let re_fmt = Regex::new(
-        r"\\(?:textbf|textit|texttt|emph|underline|text|mathrm|mathbf|mathcal|mathbb|url)\{([^{}]*)\}",
-    )
-    .unwrap();
+    let re_fmt = &*RE_FMT;
     for _ in 0..4 {
         let next = re_fmt.replace_all(&s, "$1").to_string();
         if next == s {
@@ -1210,29 +1229,29 @@ fn clean_inline_tex(input: &str) -> String {
         }
         s = next;
     }
-    let re_href = Regex::new(r"\\href\{[^}]*\}\{([^{}]*)\}").unwrap();
+    let re_href = &*RE_HREF;
     s = re_href.replace_all(&s, "$1").to_string();
 
-    let re_label = Regex::new(r"\\label\{[^}]*\}").unwrap();
+    let re_label = &*RE_LABEL;
     s = re_label.replace_all(&s, "").to_string();
 
     // Format inline math $...$
-    let re_inline_math = Regex::new(r"\$([^$]+)\$").unwrap();
+    let re_inline_math = &*RE_INLINE_MATH;
     s = re_inline_math
         .replace_all(&s, |caps: &regex::Captures| format_math_readable(&caps[1]))
         .to_string();
 
     // Clean stray LaTeX spacing/accents
-    let re_accent = Regex::new(r#"\\['`^"~c]\{?([a-zA-Z])\}?"#).unwrap();
+    let re_accent = &*RE_ACCENT;
     s = re_accent.replace_all(&s, "$1").to_string();
 
-    let re_spaces = Regex::new(r"\s{2,}").unwrap();
+    let re_spaces = &*RE_SPACES2;
     re_spaces.replace_all(s.trim(), " ").to_string()
 }
 
 fn format_math_readable(expr: &str) -> String {
     let mut s = expr.to_string();
-    let re_frac = Regex::new(r"\\frac\{([^{}]*)\}\{([^{}]*)\}").unwrap();
+    let re_frac = &*RE_FRAC;
     for _ in 0..3 {
         let next = re_frac.replace_all(&s, "($1)/($2)").to_string();
         if next == s {
@@ -1240,7 +1259,7 @@ fn format_math_readable(expr: &str) -> String {
         }
         s = next;
     }
-    let re_text = Regex::new(r"\\(?:text|mathrm|mathbf|mathcal|mathbb)\{([^{}]*)\}").unwrap();
+    let re_text = &*RE_MATH_TEXT;
     s = re_text.replace_all(&s, "$1").to_string();
 
     let replacements = [
@@ -1284,7 +1303,7 @@ fn format_math_readable(expr: &str) -> String {
     for (from, to) in replacements {
         s = s.replace(from, to);
     }
-    let re_spaces = Regex::new(r"\s+").unwrap();
+    let re_spaces = &*RE_SPACES;
     re_spaces.replace_all(s.trim(), " ").to_string()
 }
 
