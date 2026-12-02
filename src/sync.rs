@@ -14,7 +14,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use uuid::Uuid;
 use yrs::{
     Doc, GetString, ReadTxn, StateVector, Text, Transact, Update,
@@ -58,13 +58,16 @@ struct PeerEntry {
 struct ProjectRoom {
     docs: RwLock<HashMap<String, Arc<Mutex<Doc>>>>,
     peers: RwLock<HashMap<String, PeerEntry>>,
+    events_tx: broadcast::Sender<Value>,
 }
 
 impl ProjectRoom {
     fn new() -> Self {
+        let (events_tx, _) = broadcast::channel(128);
         Self {
             docs: RwLock::new(HashMap::new()),
             peers: RwLock::new(HashMap::new()),
+            events_tx,
         }
     }
 }
@@ -165,11 +168,17 @@ impl SyncHub {
         }
     }
 
+    pub async fn subscribe_project_events(&self, project_id: &str) -> broadcast::Receiver<Value> {
+        let room = self.get_or_create_room(project_id).await;
+        room.events_tx.subscribe()
+    }
+
     pub async fn broadcast_project_event(&self, project_id: &str, payload: Value) {
         let rooms = self.rooms.read().await;
         let Some(room) = rooms.get(project_id) else {
             return;
         };
+        let _ = room.events_tx.send(payload.clone());
         let msg = payload.to_string();
         let peers = room.peers.read().await;
         for peer in peers.values() {

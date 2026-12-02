@@ -2,19 +2,19 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange.svg)](Cargo.toml)
-[![MCP 2025-11-25](https://img.shields.io/badge/MCP-Full%20Spec%20%2815%20Tools%20%C2%B7%205%20Resources%20%C2%B7%206%20Prompts%29-10b981.svg)](#mcp-model-context-protocol--ai-native-workflows)
+[![MCP 2026-07-28](https://img.shields.io/badge/MCP-2026--07--28%20Stateless%20%2815%20Tools%20%C2%B7%20SSE%20%C2%B7%206%20Prompts%29-10b981.svg)](#mcp-model-context-protocol--ai-native-workflows)
 
 **RustLaTex** is a blazing-fast, lightweight, **100% open-source and forever free (MIT)** collaborative, **AI-native & MCP-first** LaTeX IDE built with **Rust**, **Axum**, **SQLite**, **Yrs/Yjs CRDT**, **CodeMirror 6**, and **KaTeX**.
 
-Self-host it on your own laptop, lab server, or Docker container as a single **14 MB** native binary — no MongoDB, no Redis, no collaborator limits, no 10-second compile timeout paywalls, and full first-class **Model Context Protocol (MCP)** support for Claude Code, Claude Desktop, Cursor, Antigravity, and local Ollama models.
+Self-host it on your own laptop, lab server, or Docker container as a single **14.6 MB** native binary — no MongoDB, no Redis, no collaborator limits, no 10-second compile timeout paywalls, and full first-class **Model Context Protocol (`2026-07-28` / MCP 2.0 Stateless + `2025-xx` dual-era compat)** support for Claude Code, Claude Desktop, Cursor, Antigravity, and local Ollama models.
 
 ---
 
-## Why RustLaTex v0.4.0?
+## Why RustLaTex v0.5.0?
 
-| Capability | Overleaf Free / Pro | Aldine (AGPL) | VS Code + LaTeX Workshop | **RustLaTex v0.4.0 (MIT)** |
+| Capability | Overleaf Free / Pro | Aldine (AGPL) | VS Code + LaTeX Workshop | **RustLaTex v0.5.0 (MIT)** |
 |---|---|---|---|---|
-| **Full-Spec MCP Server (AI Agents)** | Proprietary AI only | Basic MCP | Extensions | **Streamable HTTP (`2025-11-25`) + Built-in `--mcp-stdio` Bridge (15 Tools · 5+ Resources · 6 Prompts)** |
+| **Full-Spec MCP Server (AI Agents)** | Proprietary AI only | Basic MCP | Extensions | **MCP `2026-07-28` Stateless (`server/discover`, `subscriptions/listen` SSE, `completion/complete`, `outputSchema` + `structuredContent`, `annotations`) + `--mcp-stdio` Bridge + `2025-11-25` Compat** |
 | **Human-in-the-Loop AI Diff Review** | No | No | Manual git diff | **Visual Line-by-Line AI Proposals (`propose_edit` → Diff Modal → Auto-Snapshot + Live CRDT Apply)** |
 | **MCP Security & Auditability** | No | No | No | **Scoped & Revocable Agent Keys (`rlt_mcp_*`, `read`/`write`) + Live WebSocket Audit Feed + Live Inspector** |
 | **Built-in AI Copilot (Local / BYOK)** | Paid Pro AI | No | Paid Copilot | **100% Free BYOK / Local Ollama Copilot (Zero Disk Key Storage) + Zero-Key AI Context Bundle** |
@@ -24,40 +24,51 @@ Self-host it on your own laptop, lab server, or Docker container as a single **1
 | **Error Assist & One-Click Auto-Fix** | Paid Pro AI only | Manual | Log only | **Built-in & Free (Plain hints + 1-click Auto-Fix)** |
 | **DOI & arXiv BibTeX Importer + Formatter** | Paid Zotero sync | Zotero | Extension | **Built-in 1-click DOI / arXiv fetch + `.bib` formatter & duplicate detector** |
 | **Git Repository & History** | Paid Pro ($200+/yr) | Native Git | Native Git | **Free Snapshots + Diff + Restore + Cloneable `.bundle` Git Repo Export** |
-| **Resource Footprint** | SaaS / ~1,800 MB CE | 2 containers | ~680 MB (1 user) | **Single 14.05 MB Rust binary (8.15 MB idle / 14.65 MB for 8 active browsers)** |
+| **Resource Footprint** | SaaS / ~1,800 MB CE | 2 containers | ~680 MB (1 user) | **Single 14.6 MB Rust binary (8.2 MB idle / 14.7 MB for 8 active browsers)** |
 | **License** | Proprietary / AGPL+Pro | AGPL-3.0 | MIT | **MIT (100% Free & Open Source)** |
 
-### Measured Release Benchmarks (v0.4.0 Windows x64, 8 Concurrent Browsers & 25-User WS Load)
+### Measured Release Benchmarks (v0.5.0 Windows x64, 8 Concurrent Browsers & 25-User WS Load)
 
 | Metric | Measured Result |
 |---|---|
-| Single portable release binary (embedded CodeMirror 6 + Yjs + KaTeX + Full MCP + `--mcp-stdio` + Copilot) | **14.05 MB** |
+| Single portable release binary (embedded CodeMirror 6 + Yjs + KaTeX + MCP `2026-07-28` + SSE `--mcp-stdio` + Copilot) | **14.63 MB** |
 | Server RAM at idle / with 8 concurrent browsers | **8.15 MB / 14.65 MB** |
 | Keystroke → Instant KaTeX live preview (p50 / p95) | **61.6 ms / 70.8 ms** |
 | Keystroke → Remote browser peer CRDT sync (p50 / p95) | **78.4 ms / 101.8 ms** |
-| 25-user concurrent CRDT stress test (300 persisted SQLite WAL writes) | **630.5 writes/s** (`p50=22.4 ms`, `p99=39.0 ms`, 100% convergence) |
+| 25-user concurrent CRDT stress test (300 persisted SQLite WAL writes) | **588–630 writes/s** (`p50=23 ms`, `p99=40–49 ms`, 100% convergence) |
 | 20-section / 20-equation / 10-table PDF build (Built-in Rust Fast-PDF) | **3 ms server / 7.7 ms E2E HTTP** |
 
 ---
 
 ## MCP (Model Context Protocol) & AI-Native Workflows
 
-Open **⚡ MCP Studio** in the top toolbar (or the **🤖 AI & MCP Hub** sidebar) to generate scoped agent keys, inspect the live MCP server, review AI diff proposals, and watch real-time MCP tool calls.
+Open **⚡ MCP Studio** in the top toolbar (or the **🤖 AI & MCP Hub** sidebar) to generate scoped agent keys, inspect the live MCP `2026-07-28` server, review AI diff proposals, and watch real-time MCP tool calls.
 
-### Full MCP Spec (`2025-11-25` Streamable HTTP & Native `--mcp-stdio`)
+### Full MCP `2026-07-28` (MCP 2.0 Stateless) + `2025-xx` Dual-Era Compatibility
 
-- **15 MCP Tools**:
+- **Stateless Core & Discovery (`server/discover`)**:
+  - Works completely statelessly with per-request `_meta["io.modelcontextprotocol/protocolVersion"]` (and `MCP-Protocol-Version` HTTP header) — no session state or `Mcp-Session-Id` required.
+  - Mandatory `server/discover` advertises `supportedVersions` (`["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]`), capabilities, project-tailored `instructions`, caching hints (`ttlMs`, `cacheScope`), and `_meta["io.modelcontextprotocol/serverInfo"]`.
+  - Unknown protocol versions return strict MCP `2026-07-28` **`UnsupportedProtocolVersionError` (`-32022`, HTTP `400`)** with supported version list, while OpenTelemetry `traceparent` metadata propagates cleanly through `_meta` and audit logs.
+  - Dual-era backward compatibility keeps `initialize`, `notifications/initialized`, and `ping` working seamlessly for `2025-xx` clients.
+- **Unified Live Push Subscriptions (`subscriptions/listen` SSE)**:
+  - Clients open a single POST-response SSE stream (`subscriptions/listen`) specifying `resourcesListChanged` and `resourceSubscriptions` URIs.
+  - Server immediately emits `notifications/subscriptions/acknowledged` with `io.modelcontextprotocol/subscriptionId`, then pushes live `notifications/resources/updated` and `notifications/resources/list_changed` events whenever files, builds, or review comments change — works over both Streamable HTTP AND `rustlatex --mcp-stdio`!
+- **15 Annotated Tools with `outputSchema` & `structuredContent`**:
+  - Every tool declares JSON Schema Draft `2020-12` **`outputSchema`** and **`annotations`** (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), returning both human-readable `content` (plus `resource_link` references) and typed **`structuredContent`**.
   - **Read & Navigate**: `list_files`, `read_file` (with `start_line`/`end_line` pagination), `search_project`, `get_outline_and_labels` (full TOC + broken `\ref`/`\cite` audit), `get_diagnostics`.
   - **Safe Editing & Human-in-the-Loop Diffs**: `propose_edit` (submits a visual diff proposal for human approval — even allowed on `read` keys!), `list_proposals`, `patch_file` (surgical search-and-replace with automatic pre-edit snapshot), `write_file` (full file write with automatic pre-edit snapshot).
   - **Build, Citations & Collaboration**: `compile_pdf`, `fetch_citation` (verified Crossref DOI / arXiv BibTeX — zero hallucinated references), `add_review_comment` (line-anchored live review), `post_team_chat`, `create_snapshot`, `restore_snapshot`.
-- **5+ MCP Resources & Template**:
+- **5+ MCP Resources, URI Template & Argument Autocomplete (`completion/complete`)**:
   - `rustlatex://project/summary` — Project metadata, file list, outline, word count, broken refs/cites.
   - `rustlatex://project/diagnostics` — Latest build status, log, and structured `file:line` errors.
   - `rustlatex://project/bibliography` — Combined `.bib` sources across the project.
   - `rustlatex://project/comments` — All active & resolved review comments.
   - `rustlatex://project/files/{path}` — Dynamic URI template for any text file in the workspace.
+  - `completion/complete` provides smart autocomplete for workspace file paths, academic languages, and publication venues.
 - **6 Academic MCP Prompts**:
   - `fix_latex_errors`, `peer_review_manuscript`, `polish_academic_writing`, `verify_citations_and_refs`, `summarize_abstract`, `translate_academic_paper`.
+- **Cache Hints**: `server/discover`, `tools/list`, `resources/list`, `resources/templates/list`, `resources/read`, and `prompts/list` return explicit `ttlMs` and `cacheScope` hints.
 
 ### Connecting Your AI Client (1-Click Config in MCP Studio)
 
@@ -171,7 +182,7 @@ Then open **http://127.0.0.1:3000** (or place Caddy / Nginx with HTTPS in front 
 ## Development & Testing
 
 ```sh
-# Run all 10 Rust release integration tests (MCP full spec, scoped keys, proposals, CRDT stress, ZIP, Git, PDF)
+# Run all 11 Rust release integration tests (MCP 2026-07-28 stateless/SSE, scoped keys, proposals, CRDT stress, ZIP, Git, PDF)
 cargo test --release
 
 # Strict Clippy lint check (0 warnings)

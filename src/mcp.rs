@@ -2,17 +2,23 @@ use axum::{
     Json,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
-    response::{IntoResponse, Response},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
 };
+use futures_util::stream;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
 use std::{
     collections::{HashMap, HashSet},
+    convert::Infallible,
     sync::LazyLock,
     time::{Duration, Instant},
 };
+use uuid::Uuid;
 
 use crate::{
     AppState,
@@ -490,7 +496,16 @@ pub async fn reject_proposal(
     Ok(Json(json!({ "proposal": updated })))
 }
 
-// ---------------- Full-Spec MCP (2025/2026 Streamable HTTP) Server ----------------
+// ---------------- Full-Spec MCP 2026-07-28 (MCP 2.0 Stateless) + Legacy Dual-Era Server ----------------
+
+pub const LATEST_MCP_VERSION: &str = "2026-07-28";
+pub const SUPPORTED_MCP_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
 
 struct McpActor {
     name: String,
@@ -534,23 +549,92 @@ pub struct JsonRpcRequest {
     pub method: String,
     #[serde(default)]
     pub params: Value,
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<Value>,
 }
 
-fn rpc_ok_response(id: Option<Value>, result: Value) -> Response {
+fn extract_requested_version<'a>(headers: &'a HeaderMap, req: &'a JsonRpcRequest) -> Option<&'a str> {
+    req.params
+        .get("_meta")
+        .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            req.meta
+                .as_ref()
+                .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| {
+            headers
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok())
+        })
+}
+
+fn extract_traceparent<'a>(headers: &'a HeaderMap, req: &'a JsonRpcRequest) -> Option<&'a str> {
+    req.params
+        .get("_meta")
+        .and_then(|m| m.get("traceparent"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            req.meta
+                .as_ref()
+                .and_then(|m| m.get("traceparent"))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| headers.get("traceparent").and_then(|v| v.to_str().ok()))
+}
+
+fn server_info_meta() -> Value {
+    json!({
+        "name": "rustlatex-mcp",
+        "version": env!("CARGO_PKG_VERSION"),
+        "title": "RustLaTex Collaborative LaTeX MCP Server",
+    })
+}
+
+fn protocol_header_value(version: &str) -> HeaderValue {
+    HeaderValue::from_str(version).unwrap_or_else(|_| HeaderValue::from_static(LATEST_MCP_VERSION))
+}
+
+fn rpc_ok_response(
+    id: Option<Value>,
+    version: &str,
+    mut result: Value,
+    traceparent: Option<&str>,
+) -> Response {
+    if let Some(obj) = result.as_object_mut() {
+        let meta = obj
+            .entry("_meta".to_string())
+            .or_insert_with(|| json!({}));
+        if let Some(meta_obj) = meta.as_object_mut() {
+            meta_obj
+                .entry("io.modelcontextprotocol/serverInfo".to_string())
+                .or_insert_with(server_info_meta);
+            if let Some(tp) = traceparent {
+                meta_obj
+                    .entry("traceparent".to_string())
+                    .or_insert_with(|| Value::String(tp.to_string()));
+            }
+        }
+    }
     let mut resp = Json(json!({
         "jsonrpc": "2.0",
         "id": id.unwrap_or(Value::Null),
         "result": result,
     }))
     .into_response();
-    resp.headers_mut().insert(
-        "Mcp-Protocol-Version",
-        HeaderValue::from_static("2025-11-25"),
-    );
+    resp.headers_mut()
+        .insert("MCP-Protocol-Version", protocol_header_value(version));
     resp
 }
 
-fn rpc_err_response(id: Option<Value>, code: i64, message: impl Into<String>) -> Response {
+fn rpc_err_response(
+    id: Option<Value>,
+    version: &str,
+    code: i64,
+    message: impl Into<String>,
+) -> Response {
     let mut resp = Json(json!({
         "jsonrpc": "2.0",
         "id": id.unwrap_or(Value::Null),
@@ -560,9 +644,32 @@ fn rpc_err_response(id: Option<Value>, code: i64, message: impl Into<String>) ->
         }
     }))
     .into_response();
+    resp.headers_mut()
+        .insert("MCP-Protocol-Version", protocol_header_value(version));
+    resp
+}
+
+/// MCP 2026-07-28 UnsupportedProtocolVersionError (JSON-RPC code -32022, HTTP 400 Bad Request)
+fn rpc_unsupported_version_response(id: Option<Value>, requested: &str) -> Response {
+    let mut resp = (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": id.unwrap_or(Value::Null),
+            "error": {
+                "code": -32022,
+                "message": "Unsupported protocol version",
+                "data": {
+                    "supported": SUPPORTED_MCP_VERSIONS,
+                    "requested": requested,
+                }
+            }
+        })),
+    )
+        .into_response();
     resp.headers_mut().insert(
-        "Mcp-Protocol-Version",
-        HeaderValue::from_static("2025-11-25"),
+        "MCP-Protocol-Version",
+        HeaderValue::from_static(LATEST_MCP_VERSION),
     );
     resp
 }
@@ -570,6 +677,27 @@ fn rpc_err_response(id: Option<Value>, code: i64, message: impl Into<String>) ->
 fn tool_text_result(text: String, is_error: bool) -> Value {
     json!({
         "content": [{ "type": "text", "text": text }],
+        "isError": is_error,
+    })
+}
+
+fn tool_structured_result(
+    text: String,
+    structured: Value,
+    resource_link: Option<(&str, &str)>,
+    is_error: bool,
+) -> Value {
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    if let Some((uri, name)) = resource_link {
+        content.push(json!({
+            "type": "resource_link",
+            "uri": uri,
+            "name": name,
+        }));
+    }
+    json!({
+        "content": content,
+        "structuredContent": structured,
         "isError": is_error,
     })
 }
@@ -603,7 +731,9 @@ async fn log_and_broadcast_audit(
     }
 }
 
-/// Full-Spec Streamable HTTP MCP Endpoint supporting Tools (15), Resources (5), and Prompts (6).
+/// Full-Spec Streamable HTTP MCP 2026-07-28 (Stateless Core + Dual-Era 2025 Backward Compatibility)
+/// Supports `server/discover`, `subscriptions/listen` (SSE), `completion/complete`, 15 Annotated Tools
+/// with `outputSchema` & `structuredContent`, 5+ Resources, and 6 Academic Prompts.
 pub async fn mcp_endpoint(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -611,46 +741,325 @@ pub async fn mcp_endpoint(
     Json(req): Json<JsonRpcRequest>,
 ) -> Result<Response, ApiError> {
     let actor = authenticate_mcp(&state, &headers, &project_id)?;
-    let _project = state
+    let project = state
         .db
         .get_project(&project_id)?
         .ok_or_else(|| ApiError::not_found("Project not found"))?;
     let started = Instant::now();
 
-    match req.method.as_str() {
-        // Streamable HTTP notification acknowledgement
-        "notifications/initialized" | "notifications/cancelled" => {
-            Ok(StatusCode::ACCEPTED.into_response())
+    let traceparent = extract_traceparent(&headers, &req).map(|s| s.to_string());
+    let explicit_ver = extract_requested_version(&headers, &req).map(|s| s.to_string());
+
+    // MCP 2026-07-28 stateless per-request version validation:
+    // Reject unknown explicit protocol versions with UnsupportedProtocolVersionError (-32022)
+    // (except on `initialize` / `server/discover` which perform version negotiation / discovery).
+    let negotiated_ver: String = if let Some(ref v) = explicit_ver {
+        if SUPPORTED_MCP_VERSIONS.contains(&v.as_str()) {
+            v.clone()
+        } else if matches!(req.method.as_str(), "initialize" | "server/discover") {
+            LATEST_MCP_VERSION.to_string()
+        } else {
+            return Ok(rpc_unsupported_version_response(req.id, v));
         }
-        "ping" => Ok(rpc_ok_response(req.id, json!({}))),
+    } else {
+        LATEST_MCP_VERSION.to_string()
+    };
+
+    let tp_ref = traceparent.as_deref();
+
+    match req.method.as_str() {
+        // Legacy Streamable HTTP notification acknowledgement (2025-xx clients)
+        "notifications/initialized" | "notifications/cancelled" => {
+            let mut resp = StatusCode::ACCEPTED.into_response();
+            resp.headers_mut()
+                .insert("MCP-Protocol-Version", protocol_header_value(&negotiated_ver));
+            Ok(resp)
+        }
+        "ping" => {
+            let mut resp = Json(json!({
+                "jsonrpc": "2.0",
+                "id": req.id.unwrap_or(Value::Null),
+                "result": {},
+            }))
+            .into_response();
+            resp.headers_mut()
+                .insert("MCP-Protocol-Version", protocol_header_value(&negotiated_ver));
+            Ok(resp)
+        }
+
+        // ---------------- MCP 2026-07-28 Mandatory Stateless Server Discovery ----------------
+        "server/discover" => {
+            let result = json!({
+                "supportedVersions": SUPPORTED_MCP_VERSIONS,
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "resources": { "subscribe": true, "listChanged": true },
+                    "prompts": { "listChanged": false },
+                    "completions": {},
+                    "subscriptions": {
+                        "resourcesListChanged": true,
+                        "resourceSubscriptions": true,
+                        "toolsListChanged": false,
+                        "promptsListChanged": false,
+                    }
+                },
+                "instructions": format!(
+                    "RustLaTex MCP 2026-07-28 server for project '{}'. Prefer `propose_edit` for substantive prose or translation changes so human co-authors review visual diffs; use `patch_file` for surgical syntax fixes and always verify with `compile_pdf`. Use `fetch_citation` for verified DOI/arXiv BibTeX.",
+                    project.title
+                ),
+                "ttlMs": 300000,
+                "cacheScope": "private",
+            });
+            Ok(rpc_ok_response(req.id, &negotiated_ver, result, tp_ref))
+        }
+
+        // ---------------- Legacy 2025-xx Handshake (Dual-Era Backward Compatibility) ----------------
         "initialize" => {
             let requested = req.params["protocolVersion"]
                 .as_str()
-                .unwrap_or("2025-11-25");
-            let negotiated = match requested {
-                "2026-07-28" | "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" => {
-                    requested
-                }
-                _ => "2025-11-25",
+                .or(explicit_ver.as_deref())
+                .unwrap_or(LATEST_MCP_VERSION);
+            let negotiated = if SUPPORTED_MCP_VERSIONS.contains(&requested) {
+                requested
+            } else {
+                LATEST_MCP_VERSION
             };
             Ok(rpc_ok_response(
                 req.id,
+                negotiated,
                 json!({
                     "protocolVersion": negotiated,
                     "capabilities": {
                         "tools": { "listChanged": false },
-                        "resources": { "subscribe": false, "listChanged": false },
+                        "resources": { "subscribe": true, "listChanged": true },
                         "prompts": { "listChanged": false },
+                        "completions": {},
                     },
                     "serverInfo": {
                         "name": "rustlatex-mcp",
                         "version": env!("CARGO_PKG_VERSION"),
-                        "description": "RustLaTex AI-native collaborative LaTeX MCP server with 15 tools, live resources, academic prompts, and human-in-the-loop diff proposals."
+                        "title": "RustLaTex Collaborative LaTeX MCP Server",
+                        "description": "RustLaTex AI-native collaborative LaTeX MCP server (MCP 2026-07-28 stateless + 2025-11-25 compat) with 15 annotated tools, structured outputs, live subscriptions, resources, academic prompts, and human-in-the-loop diff proposals."
                     },
-                    "instructions": "Prefer `propose_edit` when making substantive prose or translation changes so human co-authors can review the visual diff. Use `patch_file` for surgical typo/syntax fixes and always verify with `compile_pdf`."
+                    "instructions": format!(
+                        "Prefer `propose_edit` when making substantive prose or translation changes to '{}' so human co-authors can review visual diffs. Use `patch_file` for surgical syntax fixes and always verify with `compile_pdf`.",
+                        project.title
+                    )
                 }),
+                tp_ref,
             ))
         }
+
+        // ---------------- MCP 2026-07-28 Unified Live Subscriptions Stream (SSE) ----------------
+        "subscriptions/listen" => {
+            let want_res_list = req.params["resourcesListChanged"].as_bool().unwrap_or(false);
+            let want_tools_list = req.params["toolsListChanged"].as_bool().unwrap_or(false);
+            let want_prompts_list = req.params["promptsListChanged"].as_bool().unwrap_or(false);
+            let subscribed_uris: Vec<String> = req.params["resourceSubscriptions"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let sub_id = req
+                .id
+                .clone()
+                .unwrap_or_else(|| Value::String(Uuid::new_v4().to_string()));
+            let rx = state.sync.subscribe_project_events(&project_id).await;
+
+            log_and_broadcast_audit(
+                &state,
+                &project_id,
+                &actor.name,
+                "subscriptions/listen",
+                &format!("{} uri(s)", subscribed_uris.len()),
+                "ok",
+                "Opened MCP 2026-07-28 live subscription SSE stream",
+                started,
+            )
+            .await;
+
+            let ack_msg = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/subscriptions/acknowledged",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/subscriptionId": sub_id,
+                    },
+                    "notifications": {
+                        "resourcesListChanged": want_res_list,
+                        "resourceSubscriptions": subscribed_uris,
+                        "toolsListChanged": false,
+                        "promptsListChanged": false,
+                    }
+                }
+            });
+            let _ = (want_tools_list, want_prompts_list);
+
+            let sub_set: HashSet<String> = subscribed_uris.into_iter().collect();
+            let sse_stream = stream::unfold(
+                (Some(ack_msg), rx, sub_id, want_res_list, sub_set),
+                |(mut pending_ack, mut rx, sub_id, want_res_list, sub_set)| async move {
+                    if let Some(ack) = pending_ack.take() {
+                        let ev = Event::default().data(ack.to_string());
+                        return Some((
+                            Ok::<Event, Infallible>(ev),
+                            (None, rx, sub_id, want_res_list, sub_set),
+                        ));
+                    }
+
+                    loop {
+                        match rx.recv().await {
+                            Ok(evt) => {
+                                let ev_type = evt["type"].as_str().unwrap_or("");
+                                let mut out_notif: Option<Value> = None;
+                                match ev_type {
+                                    "file_changed" => {
+                                        let path = evt["file"]["path"].as_str().unwrap_or("");
+                                        let file_uri = format!("rustlatex://project/files/{}", path);
+                                        if sub_set.contains(&file_uri) || sub_set.contains("rustlatex://project/summary") {
+                                            let uri = if sub_set.contains(&file_uri) {
+                                                file_uri
+                                            } else {
+                                                "rustlatex://project/summary".to_string()
+                                            };
+                                            out_notif = Some(json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "notifications/resources/updated",
+                                                "params": {
+                                                    "uri": uri,
+                                                    "_meta": { "io.modelcontextprotocol/subscriptionId": sub_id }
+                                                }
+                                            }));
+                                        } else if want_res_list {
+                                            out_notif = Some(json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "notifications/resources/list_changed",
+                                                "params": {
+                                                    "_meta": { "io.modelcontextprotocol/subscriptionId": sub_id }
+                                                }
+                                            }));
+                                        }
+                                    }
+                                    "project_restored" => {
+                                        if want_res_list {
+                                            out_notif = Some(json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "notifications/resources/list_changed",
+                                                "params": {
+                                                    "_meta": { "io.modelcontextprotocol/subscriptionId": sub_id }
+                                                }
+                                            }));
+                                        } else if sub_set.contains("rustlatex://project/summary") {
+                                            out_notif = Some(json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "notifications/resources/updated",
+                                                "params": {
+                                                    "uri": "rustlatex://project/summary",
+                                                    "_meta": { "io.modelcontextprotocol/subscriptionId": sub_id }
+                                                }
+                                            }));
+                                        }
+                                    }
+                                    "build_finished"
+                                        if sub_set.contains("rustlatex://project/diagnostics") =>
+                                    {
+                                        out_notif = Some(json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "notifications/resources/updated",
+                                            "params": {
+                                                "uri": "rustlatex://project/diagnostics",
+                                                "_meta": { "io.modelcontextprotocol/subscriptionId": sub_id }
+                                            }
+                                        }));
+                                    }
+                                    "comment_added" | "comment_updated"
+                                        if sub_set.contains("rustlatex://project/comments") =>
+                                    {
+                                        out_notif = Some(json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "notifications/resources/updated",
+                                            "params": {
+                                                "uri": "rustlatex://project/comments",
+                                                "_meta": { "io.modelcontextprotocol/subscriptionId": sub_id }
+                                            }
+                                        }));
+                                    }
+                                    _ => {}
+                                }
+                                if let Some(msg) = out_notif {
+                                    let ev = Event::default().data(msg.to_string());
+                                    return Some((
+                                        Ok::<Event, Infallible>(ev),
+                                        (None, rx, sub_id, want_res_list, sub_set),
+                                    ));
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                },
+            );
+
+            let mut resp = Sse::new(sse_stream)
+                .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+                .into_response();
+            resp.headers_mut()
+                .insert("MCP-Protocol-Version", protocol_header_value(&negotiated_ver));
+            Ok(resp)
+        }
+
+        // ---------------- MCP Argument Completions ----------------
+        "completion/complete" => {
+            let ref_type = req.params["ref"]["type"].as_str().unwrap_or("");
+            let arg_name = req.params["argument"]["name"].as_str().unwrap_or("");
+            let prefix = req.params["argument"]["value"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase();
+
+            let mut candidates: Vec<String> = Vec::new();
+            if arg_name == "file_path" || arg_name == "path" || ref_type == "ref/resource" {
+                let files = state.db.list_files(&project_id)?;
+                candidates.extend(files.into_iter().filter(|f| !f.is_binary).map(|f| f.path));
+            } else if arg_name == "target_language" {
+                candidates.extend(
+                    ["English", "Vietnamese", "French", "German", "Japanese", "Chinese", "Spanish"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            } else if arg_name == "venue" {
+                candidates.extend(
+                    ["NeurIPS", "ICML", "ICLR", "CVPR", "IEEE Transactions", "ACM", "Nature", "Master/PhD Thesis"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            }
+
+            let matched: Vec<String> = candidates
+                .into_iter()
+                .filter(|c| prefix.is_empty() || c.to_lowercase().contains(&prefix))
+                .take(20)
+                .collect();
+            let total = matched.len();
+            Ok(rpc_ok_response(
+                req.id,
+                &negotiated_ver,
+                json!({
+                    "completion": {
+                        "values": matched,
+                        "total": total,
+                        "hasMore": false,
+                    }
+                }),
+                tp_ref,
+            ))
+        }
+
         // ---------------- MCP Resources ----------------
         "resources/list" => {
             let files = state.db.list_files(&project_id)?;
@@ -659,25 +1068,29 @@ pub async fn mcp_endpoint(
                     "uri": "rustlatex://project/summary",
                     "name": "Project Summary & Outline",
                     "description": "Metadata, revision, section outline, labels, broken refs, and word count.",
-                    "mimeType": "application/json"
+                    "mimeType": "application/json",
+                    "annotations": { "audience": ["assistant", "user"], "priority": 0.9 }
                 }),
                 json!({
                     "uri": "rustlatex://project/diagnostics",
                     "name": "Latest Build Diagnostics",
                     "description": "Errors, warnings, plain-language hints, quick fixes, and build log.",
-                    "mimeType": "application/json"
+                    "mimeType": "application/json",
+                    "annotations": { "audience": ["assistant"], "priority": 0.9 }
                 }),
                 json!({
                     "uri": "rustlatex://project/bibliography",
                     "name": "Project Bibliography (.bib)",
                     "description": "Combined BibTeX entries across all project .bib files.",
-                    "mimeType": "application/x-bibtex"
+                    "mimeType": "application/x-bibtex",
+                    "annotations": { "audience": ["assistant"], "priority": 0.7 }
                 }),
                 json!({
                     "uri": "rustlatex://project/comments",
                     "name": "Open Review Comments",
                     "description": "Line-anchored collaborative peer review comments.",
-                    "mimeType": "application/json"
+                    "mimeType": "application/json",
+                    "annotations": { "audience": ["assistant", "user"], "priority": 0.8 }
                 }),
             ];
             for f in files {
@@ -686,14 +1099,25 @@ pub async fn mcp_endpoint(
                         "uri": format!("rustlatex://project/files/{}", f.path),
                         "name": f.path,
                         "description": format!("LaTeX project file ({} bytes)", f.size_bytes),
-                        "mimeType": f.mime_type
+                        "mimeType": f.mime_type,
+                        "size": f.size_bytes,
                     }));
                 }
             }
-            Ok(rpc_ok_response(req.id, json!({ "resources": resources })))
+            Ok(rpc_ok_response(
+                req.id,
+                &negotiated_ver,
+                json!({
+                    "resources": resources,
+                    "ttlMs": 15000,
+                    "cacheScope": "private",
+                }),
+                tp_ref,
+            ))
         }
         "resources/templates/list" => Ok(rpc_ok_response(
             req.id,
+            &negotiated_ver,
             json!({
                 "resourceTemplates": [
                     {
@@ -702,12 +1126,16 @@ pub async fn mcp_endpoint(
                         "description": "Read any text file in the project by relative path (e.g. main.tex, sections/intro.tex, references.bib).",
                         "mimeType": "application/x-tex"
                     }
-                ]
+                ],
+                "ttlMs": 300000,
+                "cacheScope": "private",
             }),
+            tp_ref,
         )),
         "resources/read" => {
             let uri = req.params["uri"].as_str().unwrap_or("");
             let content = read_mcp_resource(&state, &project_id, uri)?;
+            let trace_note = tp_ref.map(|t| format!(" (trace {})", &t[..t.len().min(16)])).unwrap_or_default();
             log_and_broadcast_audit(
                 &state,
                 &project_id,
@@ -715,24 +1143,36 @@ pub async fn mcp_endpoint(
                 "resources/read",
                 uri,
                 "ok",
-                "Read project resource",
+                &format!("Read project resource{}", trace_note),
                 started,
             )
             .await;
-            Ok(rpc_ok_response(req.id, json!({ "contents": [content] })))
+            Ok(rpc_ok_response(
+                req.id,
+                &negotiated_ver,
+                json!({
+                    "contents": [content],
+                    "ttlMs": 5000,
+                    "cacheScope": "private",
+                }),
+                tp_ref,
+            ))
         }
         // ---------------- MCP Prompts ----------------
         "prompts/list" => Ok(rpc_ok_response(
             req.id,
+            &negotiated_ver,
             json!({
                 "prompts": [
                     {
                         "name": "fix_latex_errors",
+                        "title": "Fix LaTeX Errors",
                         "description": "Analyze latest LaTeX compilation errors and fix them surgically with patch_file + compile_pdf verification.",
                         "arguments": []
                     },
                     {
                         "name": "peer_review_manuscript",
+                        "title": "Academic Peer Review",
                         "description": "Perform a rigorous academic peer review and post constructive line-anchored comments via add_review_comment.",
                         "arguments": [
                             { "name": "venue", "description": "Target venue (e.g., NeurIPS, IEEE, Thesis)", "required": false }
@@ -740,6 +1180,7 @@ pub async fn mcp_endpoint(
                     },
                     {
                         "name": "polish_academic_writing",
+                        "title": "Polish Academic Prose",
                         "description": "Improve clarity, conciseness, and academic tone while preserving all math and citations via a reviewable propose_edit diff.",
                         "arguments": [
                             { "name": "file_path", "description": "Target .tex file path (defaults to main_file)", "required": false }
@@ -747,11 +1188,13 @@ pub async fn mcp_endpoint(
                     },
                     {
                         "name": "verify_citations_and_refs",
+                        "title": "Verify Citations & Cross-Refs",
                         "description": "Audit every \\cite and \\ref across all files, fix broken labels, and fetch authentic BibTeX via fetch_citation (never hallucinate citations).",
                         "arguments": []
                     },
                     {
                         "name": "summarize_abstract",
+                        "title": "Draft / Tighten Abstract",
                         "description": "Draft or tighten an academic abstract based on the manuscript outline and content.",
                         "arguments": [
                             { "name": "max_words", "description": "Maximum word count (default 180)", "required": false }
@@ -759,14 +1202,18 @@ pub async fn mcp_endpoint(
                     },
                     {
                         "name": "translate_academic_paper",
+                        "title": "Translate Academic Paper",
                         "description": "Translate a LaTeX file between languages (e.g. Vietnamese <-> English) preserving every command, equation, label, and citation via propose_edit.",
                         "arguments": [
                             { "name": "file_path", "description": "Target .tex file", "required": false },
                             { "name": "target_language", "description": "Target language (e.g. English, Vietnamese)", "required": true }
                         ]
                     }
-                ]
+                ],
+                "ttlMs": 300000,
+                "cacheScope": "public",
             }),
+            tp_ref,
         )),
         "prompts/get" => {
             let name = req.params["name"].as_str().unwrap_or("");
@@ -783,10 +1230,19 @@ pub async fn mcp_endpoint(
                 started,
             )
             .await;
-            Ok(rpc_ok_response(req.id, prompt_resp))
+            Ok(rpc_ok_response(req.id, &negotiated_ver, prompt_resp, tp_ref))
         }
         // ---------------- MCP Tools ----------------
-        "tools/list" => Ok(rpc_ok_response(req.id, json!({ "tools": mcp_tool_definitions() }))),
+        "tools/list" => Ok(rpc_ok_response(
+            req.id,
+            &negotiated_ver,
+            json!({
+                "tools": mcp_tool_definitions(),
+                "ttlMs": 300000,
+                "cacheScope": "public",
+            }),
+            tp_ref,
+        )),
         "tools/call" => {
             let tool_name = req.params["name"].as_str().unwrap_or("");
             let args = &req.params["arguments"];
@@ -797,6 +1253,7 @@ pub async fn mcp_endpoint(
             } else {
                 "ok"
             };
+            let trace_note = tp_ref.map(|t| format!(" [trace:{}]", &t[..t.len().min(16)])).unwrap_or_default();
             log_and_broadcast_audit(
                 &state,
                 &project_id,
@@ -804,14 +1261,15 @@ pub async fn mcp_endpoint(
                 "tools/call",
                 tool_name,
                 status,
-                &audit_summary,
+                &format!("{}{}", audit_summary, trace_note),
                 started,
             )
             .await;
-            Ok(rpc_ok_response(req.id, result_val))
+            Ok(rpc_ok_response(req.id, &negotiated_ver, result_val, tp_ref))
         }
         other => Ok(rpc_err_response(
             req.id,
+            &negotiated_ver,
             -32601,
             format!("Unsupported MCP method '{}'", other),
         )),
@@ -971,11 +1429,28 @@ fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "list_files",
+            "title": "List Project Files",
             "description": "List all files in the RustLaTex project along with main_file, revision, and last_good_revision.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": { "type": "object", "properties": {} },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "object" },
+                    "files": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["project", "files"]
+            },
+            "annotations": {
+                "title": "List Project Files",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
         },
         {
             "name": "read_file",
+            "title": "Read Project File",
             "description": "Read a project text file by relative path. Optionally pass start_line and end_line (1-based) to read a slice cleanly.",
             "inputSchema": {
                 "type": "object",
@@ -985,10 +1460,27 @@ fn mcp_tool_definitions() -> Value {
                     "end_line": { "type": "integer" }
                 },
                 "required": ["path"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "total_lines": { "type": "integer" }
+                },
+                "required": ["path", "content", "total_lines"]
+            },
+            "annotations": {
+                "title": "Read Project File",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
             }
         },
         {
             "name": "patch_file",
+            "title": "Surgically Patch File",
             "description": "Surgically patch a .tex/.bib file by replacing an exact old_text substring with new_text (auto-snapshots before writing and syncs live to all browsers).",
             "inputSchema": {
                 "type": "object",
@@ -999,10 +1491,28 @@ fn mcp_tool_definitions() -> Value {
                     "summary": { "type": "string" }
                 },
                 "required": ["path", "old_text", "new_text"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "patched": { "type": "boolean" },
+                    "path": { "type": "string" },
+                    "revision": { "type": "integer" },
+                    "matches_found": { "type": "integer" }
+                },
+                "required": ["patched", "path", "revision"]
+            },
+            "annotations": {
+                "title": "Surgically Patch File",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false
             }
         },
         {
             "name": "write_file",
+            "title": "Write / Overwrite File",
             "description": "Create or overwrite an entire .tex/.bib file. Automatically creates a revertible snapshot first and broadcasts live to all browsers.",
             "inputSchema": {
                 "type": "object",
@@ -1012,10 +1522,27 @@ fn mcp_tool_definitions() -> Value {
                     "summary": { "type": "string" }
                 },
                 "required": ["path", "content"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "saved": { "type": "boolean" },
+                    "path": { "type": "string" },
+                    "revision": { "type": "integer" }
+                },
+                "required": ["saved", "path", "revision"]
+            },
+            "annotations": {
+                "title": "Write / Overwrite File",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": true,
+                "openWorldHint": false
             }
         },
         {
             "name": "propose_edit",
+            "title": "Submit Human-in-the-Loop AI Diff Proposal",
             "description": "Submit a Human-in-the-Loop AI Diff Proposal for a file. Teammates see a visual green/red diff in RustLaTex and can Accept or Reject with one click.",
             "inputSchema": {
                 "type": "object",
@@ -1026,39 +1553,142 @@ fn mcp_tool_definitions() -> Value {
                     "proposed_content": { "type": "string" }
                 },
                 "required": ["path", "title", "proposed_content"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "proposal_id": { "type": "string" },
+                    "status": { "type": "string" },
+                    "path": { "type": "string" },
+                    "message": { "type": "string" }
+                },
+                "required": ["proposal_id", "status", "path"]
+            },
+            "annotations": {
+                "title": "Submit AI Diff Proposal",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
             }
         },
         {
             "name": "list_proposals",
+            "title": "List AI Diff Proposals",
             "description": "List AI Diff Proposals and their current human review status (pending, accepted, rejected).",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": { "type": "object", "properties": {} },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "proposals": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["proposals"]
+            },
+            "annotations": {
+                "title": "List AI Diff Proposals",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
         },
         {
             "name": "compile_pdf",
+            "title": "Compile LaTeX to PDF",
             "description": "Compile the project and return build status, duration, and clickable diagnostics with hints and quick fixes.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": { "type": "object", "properties": {} },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "status": { "type": "string" },
+                    "engine": { "type": "string" },
+                    "duration_ms": { "type": ["integer", "null"] },
+                    "diagnostics": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["id", "status", "diagnostics"]
+            },
+            "annotations": {
+                "title": "Compile LaTeX to PDF",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
         },
         {
             "name": "get_diagnostics",
+            "title": "Get Latest Build Diagnostics",
             "description": "Get structured diagnostics, hints, quick fixes, and raw log from the latest build.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": { "type": "object", "properties": {} },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "latest_build": { "type": ["object", "null"] }
+                },
+                "required": ["latest_build"]
+            },
+            "annotations": {
+                "title": "Get Latest Build Diagnostics",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
         },
         {
             "name": "search_project",
+            "title": "Search Across All Project Files",
             "description": "Search across all text files in the project and return matching file:line snippets.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "query": { "type": "string" } },
                 "required": ["query"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "hits": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["query", "hits"]
+            },
+            "annotations": {
+                "title": "Search Project",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
             }
         },
         {
             "name": "get_outline_and_labels",
+            "title": "Analyze Outline, Labels & Citations",
             "description": "Return the full section outline, defined \\label keys, broken \\ref keys, .bib keys, undefined \\cite keys, and word count.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": { "type": "object", "properties": {} },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "outline": { "type": "array", "items": { "type": "object" } },
+                    "labels": { "type": "array", "items": { "type": "string" } },
+                    "broken_refs": { "type": "array", "items": { "type": "string" } },
+                    "bib_keys": { "type": "array", "items": { "type": "string" } },
+                    "undefined_cites": { "type": "array", "items": { "type": "string" } },
+                    "total_words": { "type": "integer" }
+                },
+                "required": ["outline", "broken_refs", "undefined_cites", "total_words"]
+            },
+            "annotations": {
+                "title": "Analyze Outline & Citations",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
         },
         {
             "name": "fetch_citation",
+            "title": "Fetch Verified BibTeX (DOI / arXiv)",
             "description": "Fetch verified BibTeX from Crossref (DOI) or arXiv API so you never hallucinate citations. Optionally appends directly to references.bib.",
             "inputSchema": {
                 "type": "object",
@@ -1067,10 +1697,28 @@ fn mcp_tool_definitions() -> Value {
                     "append_to_bib": { "type": "boolean" }
                 },
                 "required": ["query"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" },
+                    "title": { "type": "string" },
+                    "year": { "type": "string" },
+                    "bibtex": { "type": "string" }
+                },
+                "required": ["key", "bibtex"]
+            },
+            "annotations": {
+                "title": "Fetch Verified BibTeX",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
             }
         },
         {
             "name": "add_review_comment",
+            "title": "Add Line-Anchored Review Comment",
             "description": "Attach a collaborative peer-review comment to a specific file and line number visible live to the team.",
             "inputSchema": {
                 "type": "object",
@@ -1080,32 +1728,98 @@ fn mcp_tool_definitions() -> Value {
                     "body": { "type": "string" }
                 },
                 "required": ["file_path", "line_number", "body"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "file_path": { "type": "string" },
+                    "line_number": { "type": "integer" },
+                    "body": { "type": "string" }
+                },
+                "required": ["id", "file_path", "line_number", "body"]
+            },
+            "annotations": {
+                "title": "Add Review Comment",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
             }
         },
         {
             "name": "post_team_chat",
+            "title": "Post to Live Team Chat",
             "description": "Post a status update or question to the project's live Team Chat.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "body": { "type": "string" } },
                 "required": ["body"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "body": { "type": "string" }
+                },
+                "required": ["id", "body"]
+            },
+            "annotations": {
+                "title": "Post Team Chat",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
             }
         },
         {
             "name": "create_snapshot",
+            "title": "Save Version Snapshot",
             "description": "Save a named project snapshot checkpoint in Version History.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "label": { "type": "string" } }
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "label": { "type": "string" },
+                    "revision": { "type": "integer" }
+                },
+                "required": ["id", "label", "revision"]
+            },
+            "annotations": {
+                "title": "Save Version Snapshot",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
             }
         },
         {
             "name": "restore_snapshot",
+            "title": "Restore Version Snapshot",
             "description": "Restore all project files to an earlier snapshot by snapshot_id.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "snapshot_id": { "type": "string" } },
                 "required": ["snapshot_id"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "restored": { "type": "boolean" },
+                    "revision": { "type": "integer" }
+                },
+                "required": ["restored", "revision"]
+            },
+            "annotations": {
+                "title": "Restore Version Snapshot",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": true,
+                "openWorldHint": false
             }
         }
     ])
@@ -1123,10 +1837,12 @@ async fn execute_mcp_tool(
             let project = state.db.get_project(project_id)?;
             let files = state.db.list_files(project_id)?;
             let count = files.len();
+            let structured = json!({ "project": project, "files": files });
             Ok((
-                tool_text_result(
-                    serde_json::to_string_pretty(&json!({ "project": project, "files": files }))
-                        .unwrap_or_default(),
+                tool_structured_result(
+                    serde_json::to_string_pretty(&structured).unwrap_or_default(),
+                    structured,
+                    Some(("rustlatex://project/summary", "Project Summary")),
                     false,
                 ),
                 format!("Listed {} files", count),
@@ -1139,6 +1855,7 @@ async fn execute_mcp_tool(
             match state.db.get_file_by_path(project_id, path)? {
                 Some(f) if !f.meta.is_binary => {
                     let full = String::from_utf8_lossy(&f.content).to_string();
+                    let total_lines = full.lines().count();
                     let start = args["start_line"].as_u64().map(|n| n.max(1) as usize);
                     let end = args["end_line"].as_u64().map(|n| n.max(1) as usize);
                     let out = if start.is_some() || end.is_some() {
@@ -1154,7 +1871,16 @@ async fn execute_mcp_tool(
                     } else {
                         full
                     };
-                    Ok((tool_text_result(out, false), format!("Read {}", path)))
+                    let file_uri = format!("rustlatex://project/files/{}", f.meta.path);
+                    let structured = json!({
+                        "path": f.meta.path,
+                        "content": out,
+                        "total_lines": total_lines,
+                    });
+                    Ok((
+                        tool_structured_result(out, structured, Some((&file_uri, &f.meta.path)), false),
+                        format!("Read {}", path),
+                    ))
                 }
                 Some(_) => Ok((tool_text_result(format!("'{}' is binary", path), true), format!("Binary {}", path))),
                 None => Ok((tool_text_result(format!("File '{}' not found", path), true), format!("Not found {}", path))),
@@ -1213,10 +1939,18 @@ async fn execute_mcp_tool(
                     }),
                 )
                 .await;
+            let file_uri = format!("rustlatex://project/files/{}", norm);
+            let structured = json!({
+                "patched": true,
+                "path": norm,
+                "revision": rev,
+                "matches_found": count,
+            });
             Ok((
-                tool_text_result(
-                    json!({ "patched": true, "path": norm, "revision": rev, "matches_found": count })
-                        .to_string(),
+                tool_structured_result(
+                    structured.to_string(),
+                    structured,
+                    Some((&file_uri, &norm)),
                     false,
                 ),
                 format!("Patched {} (rev #{})", norm, rev),
@@ -1260,9 +1994,13 @@ async fn execute_mcp_tool(
                     }),
                 )
                 .await;
+            let file_uri = format!("rustlatex://project/files/{}", norm);
+            let structured = json!({ "saved": true, "path": norm, "revision": rev });
             Ok((
-                tool_text_result(
-                    json!({ "saved": true, "path": norm, "revision": rev }).to_string(),
+                tool_structured_result(
+                    structured.to_string(),
+                    structured,
+                    Some((&file_uri, &norm)),
                     false,
                 ),
                 format!("Wrote {} (rev #{})", norm, rev),
@@ -1301,14 +2039,18 @@ async fn execute_mcp_tool(
                     }),
                 )
                 .await;
+            let file_uri = format!("rustlatex://project/files/{}", norm);
+            let structured = json!({
+                "proposal_id": prop.id,
+                "status": "pending",
+                "path": norm,
+                "message": "Submitted for human diff review in RustLaTex UI."
+            });
             Ok((
-                tool_text_result(
-                    serde_json::to_string_pretty(&json!({
-                        "proposal_id": prop.id,
-                        "status": "pending",
-                        "message": "Submitted for human diff review in RustLaTex UI."
-                    }))
-                    .unwrap_or_default(),
+                tool_structured_result(
+                    serde_json::to_string_pretty(&structured).unwrap_or_default(),
+                    structured,
+                    Some((&file_uri, &norm)),
                     false,
                 ),
                 format!("Proposed edit on {}: {}", norm, title),
@@ -1317,8 +2059,14 @@ async fn execute_mcp_tool(
         "list_proposals" => {
             let list = state.db.list_ai_proposals(project_id)?;
             let count = list.len();
+            let structured = json!({ "proposals": list });
             Ok((
-                tool_text_result(serde_json::to_string_pretty(&list).unwrap_or_default(), false),
+                tool_structured_result(
+                    serde_json::to_string_pretty(&list).unwrap_or_default(),
+                    structured,
+                    None,
+                    false,
+                ),
                 format!("Listed {} proposals", count),
             ))
         }
@@ -1360,9 +2108,12 @@ async fn execute_mcp_tool(
                     }),
                 )
                 .await;
+            let structured = serde_json::to_value(&finished).unwrap_or_else(|_| json!({}));
             Ok((
-                tool_text_result(
+                tool_structured_result(
                     serde_json::to_string_pretty(&finished).unwrap_or_default(),
+                    structured,
+                    Some(("rustlatex://project/diagnostics", "Latest Build Diagnostics")),
                     !out.succeeded,
                 ),
                 format!(
@@ -1374,9 +2125,12 @@ async fn execute_mcp_tool(
         }
         "get_diagnostics" => {
             let latest = state.db.get_latest_build(project_id)?;
+            let structured = json!({ "latest_build": latest });
             Ok((
-                tool_text_result(
+                tool_structured_result(
                     serde_json::to_string_pretty(&latest).unwrap_or_else(|_| "null".to_string()),
+                    structured,
+                    Some(("rustlatex://project/diagnostics", "Latest Build Diagnostics")),
                     false,
                 ),
                 "Read latest build diagnostics".to_string(),
@@ -1386,16 +2140,28 @@ async fn execute_mcp_tool(
             let q = args["query"].as_str().unwrap_or("");
             let hits = run_project_search(state, project_id, q, false)?;
             let n = hits.len();
+            let structured = json!({ "query": q, "hits": hits });
             Ok((
-                tool_text_result(serde_json::to_string_pretty(&hits).unwrap_or_default(), false),
+                tool_structured_result(
+                    serde_json::to_string_pretty(&hits).unwrap_or_default(),
+                    structured,
+                    None,
+                    false,
+                ),
                 format!("Searched '{}' ({} hits)", q, n),
             ))
         }
         "get_outline_and_labels" => {
             let analysis = analyze_project_structure(state, project_id)?;
             let secs = analysis.outline.len();
+            let structured = serde_json::to_value(&analysis).unwrap_or_else(|_| json!({}));
             Ok((
-                tool_text_result(serde_json::to_string_pretty(&analysis).unwrap_or_default(), false),
+                tool_structured_result(
+                    serde_json::to_string_pretty(&analysis).unwrap_or_default(),
+                    structured,
+                    Some(("rustlatex://project/summary", "Project Summary & Outline")),
+                    false,
+                ),
                 format!("Analyzed outline ({} sections)", secs),
             ))
         }
@@ -1472,8 +2238,14 @@ async fn execute_mcp_tool(
                             .await;
                     }
                     let key = cite.key.clone();
+                    let structured = serde_json::to_value(&cite).unwrap_or_else(|_| json!({}));
                     Ok((
-                        tool_text_result(serde_json::to_string_pretty(&cite).unwrap_or_default(), false),
+                        tool_structured_result(
+                            serde_json::to_string_pretty(&cite).unwrap_or_default(),
+                            structured,
+                            Some(("rustlatex://project/bibliography", "Project Bibliography")),
+                            false,
+                        ),
                         format!("Fetched citation @{}", key),
                     ))
                 }
@@ -1506,8 +2278,14 @@ async fn execute_mcp_tool(
                     json!({ "type": "comment_added", "comment": comment }),
                 )
                 .await;
+            let structured = serde_json::to_value(&comment).unwrap_or_else(|_| json!({}));
             Ok((
-                tool_text_result(serde_json::to_string_pretty(&comment).unwrap_or_default(), false),
+                tool_structured_result(
+                    serde_json::to_string_pretty(&comment).unwrap_or_default(),
+                    structured,
+                    Some(("rustlatex://project/comments", "Open Review Comments")),
+                    false,
+                ),
                 format!("Commented on {}:{}", file_path, line),
             ))
         }
@@ -1533,8 +2311,14 @@ async fn execute_mcp_tool(
                     json!({ "type": "chat_message", "message": msg }),
                 )
                 .await;
+            let structured = serde_json::to_value(&msg).unwrap_or_else(|_| json!({}));
             Ok((
-                tool_text_result(serde_json::to_string_pretty(&msg).unwrap_or_default(), false),
+                tool_structured_result(
+                    serde_json::to_string_pretty(&msg).unwrap_or_default(),
+                    structured,
+                    None,
+                    false,
+                ),
                 "Posted to team chat".to_string(),
             ))
         }
@@ -1554,8 +2338,14 @@ async fn execute_mcp_tool(
                     json!({ "type": "snapshot_created", "snapshot": snap }),
                 )
                 .await;
+            let structured = serde_json::to_value(&snap).unwrap_or_else(|_| json!({}));
             Ok((
-                tool_text_result(serde_json::to_string_pretty(&snap).unwrap_or_default(), false),
+                tool_structured_result(
+                    serde_json::to_string_pretty(&snap).unwrap_or_default(),
+                    structured,
+                    None,
+                    false,
+                ),
                 format!("Saved snapshot '{}'", snap.label),
             ))
         }
@@ -1587,8 +2377,9 @@ async fn execute_mcp_tool(
                     }),
                 )
                 .await;
+            let structured = json!({ "restored": true, "revision": rev });
             Ok((
-                tool_text_result(json!({ "restored": true, "revision": rev }).to_string(), false),
+                tool_structured_result(structured.to_string(), structured, None, false),
                 format!("Restored snapshot {}", sid),
             ))
         }

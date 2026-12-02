@@ -1,10 +1,12 @@
-use rustlatex::{AppState, build_router, db::Database};
+use rustlatex::{AppState, build_router, db::Database, mcp::LATEST_MCP_VERSION};
 use std::{
+    collections::HashMap,
     env, io,
     io::{BufRead, Write},
+    sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, task::JoinHandle};
 use tracing_subscriber::{EnvFilter, fmt};
 
 #[tokio::main]
@@ -46,7 +48,9 @@ async fn shutdown_signal() {
     tracing::info!("Shutting down RustLaTex gracefully...");
 }
 
-/// Zero-dependency native stdio-to-Streamable-HTTP MCP bridge built directly into `rustlatex`.
+/// Zero-dependency native stdio-to-Streamable-HTTP MCP 2026-07-28 bridge built into `rustlatex`.
+/// Supports stateless per-request metadata, `server/discover`, `subscriptions/listen` live SSE streams,
+/// and legacy `2025-xx` backward compatibility.
 /// Usage:
 ///   rustlatex --mcp-stdio --url http://127.0.0.1:3000/api/projects/<id>/mcp --token <rlt_mcp_...>
 /// Or set RUSTLATEX_MCP_URL and RUSTLATEX_MCP_TOKEN environment variables.
@@ -79,11 +83,26 @@ async fn run_mcp_stdio_bridge(args: &[String]) -> io::Result<()> {
         .build()
         .map_err(|e| io::Error::other(format!("HTTP client init failed: {e}")))?;
 
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
+    // Separate client without a hard total-request timeout for long-lived `subscriptions/listen` SSE streams
+    let stream_client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| io::Error::other(format!("HTTP stream client init failed: {e}")))?;
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res?;
+    let stdout = Arc::new(Mutex::new(io::stdout()));
+    let mut active_streams: HashMap<String, JoinHandle<()>> = HashMap::new();
+
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines().map_while(Result::ok) {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(line) = line_rx.recv().await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -93,37 +112,114 @@ async fn run_mcp_stdio_bridge(args: &[String]) -> io::Result<()> {
             continue;
         };
 
-        let mut req = client
+        let method = json_body["method"].as_str().unwrap_or("");
+
+        // Cancel a running `subscriptions/listen` SSE task if client sends `notifications/cancelled`
+        if method == "notifications/cancelled"
+            && let Some(req_id) = json_body["params"].get("requestId")
+        {
+            let key = req_id.to_string();
+            if let Some(handle) = active_streams.remove(&key) {
+                handle.abort();
+            }
+        }
+
+        // Determine protocol version header to send (respect explicit client version if set)
+        let proto_ver = json_body["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"]
+            .as_str()
+            .or_else(|| json_body["_meta"]["io.modelcontextprotocol/protocolVersion"].as_str())
+            .or_else(|| {
+                if method == "initialize" {
+                    json_body["params"]["protocolVersion"].as_str()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(LATEST_MCP_VERSION);
+
+        let is_stream_req = method == "subscriptions/listen";
+        let http = if is_stream_req { &stream_client } else { &client };
+
+        let mut req = http
             .post(&url)
             .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", proto_ver)
             .json(&json_body);
         if !token.trim().is_empty() {
             req = req.bearer_auth(token.trim());
         }
 
         match req.send().await {
-            Ok(resp) => {
+            Ok(mut resp) => {
                 let status = resp.status();
+                let is_sse = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|ct| ct.contains("text/event-stream"))
+                    .unwrap_or(false);
+
+                if is_sse && status.is_success() {
+                    let stdout_clone = Arc::clone(&stdout);
+                    let sub_key = json_body
+                        .get("id")
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "default".to_string());
+                    let handle = tokio::spawn(async move {
+                        let mut buf = String::new();
+                        while let Ok(Some(chunk)) = resp.chunk().await {
+                            buf.push_str(&String::from_utf8_lossy(&chunk));
+                            while let Some(pos) = buf.find('\n') {
+                                let raw_line = buf[..pos].trim_end_matches('\r').to_string();
+                                buf.drain(..=pos);
+                                if let Some(data) = raw_line.strip_prefix("data:") {
+                                    let payload = data.trim();
+                                    if !payload.is_empty()
+                                        && let Ok(mut out) = stdout_clone.lock()
+                                    {
+                                        let _ = writeln!(out, "{}", payload);
+                                        let _ = out.flush();
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    active_streams.insert(sub_key, handle);
+                    continue;
+                }
+
                 let text = resp.text().await.unwrap_or_default();
                 if status == reqwest::StatusCode::ACCEPTED || text.trim().is_empty() {
                     continue;
                 }
                 if !status.is_success() {
-                    let id = json_body.get("id").cloned().unwrap_or(serde_json::Value::Null);
-                    let err_rpc = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {
-                            "code": -32000,
-                            "message": format!("HTTP {}: {}", status.as_u16(), text.trim())
+                    // Forward valid JSON-RPC protocol errors (e.g., -32022 UnsupportedProtocolVersionError) verbatim!
+                    let is_jsonrpc_err = serde_json::from_str::<serde_json::Value>(text.trim())
+                        .ok()
+                        .and_then(|v| v.get("error").cloned())
+                        .is_some();
+                    if let Ok(mut out) = stdout.lock() {
+                        if is_jsonrpc_err {
+                            writeln!(out, "{}", text.trim())?;
+                        } else {
+                            let id = json_body.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                            let err_rpc = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": format!("HTTP {}: {}", status.as_u16(), text.trim())
+                                }
+                            });
+                            writeln!(out, "{}", err_rpc)?;
                         }
-                    });
-                    writeln!(stdout, "{}", err_rpc)?;
-                } else {
-                    writeln!(stdout, "{}", text.trim())?;
+                        out.flush()?;
+                    }
+                } else if let Ok(mut out) = stdout.lock() {
+                    writeln!(out, "{}", text.trim())?;
+                    out.flush()?;
                 }
-                stdout.flush()?;
             }
             Err(err) => {
                 let id = json_body.get("id").cloned().unwrap_or(serde_json::Value::Null);
@@ -135,10 +231,16 @@ async fn run_mcp_stdio_bridge(args: &[String]) -> io::Result<()> {
                         "message": format!("Bridge connection error: {err}")
                     }
                 });
-                writeln!(stdout, "{}", err_rpc)?;
-                stdout.flush()?;
+                if let Ok(mut out) = stdout.lock() {
+                    writeln!(out, "{}", err_rpc)?;
+                    out.flush()?;
+                }
             }
         }
+    }
+
+    for (_, handle) in active_streams {
+        handle.abort();
     }
     Ok(())
 }

@@ -2640,7 +2640,7 @@ async function renderWorkspace(projectId) {
             .join('');
 
     showModal(
-      '🔌 MCP Studio (Full Spec: 15 Tools · 5 Resources · 6 Prompts) & Git Export',
+      '🔌 MCP Studio (MCP 2026-07-28 · 15 Tools · Resources · 6 Prompts · SSE) & Git',
       `
       <div style="display:flex;flex-direction:column;gap:8px;padding-bottom:12px;border-bottom:1px solid var(--border)">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
@@ -2762,26 +2762,50 @@ async function renderWorkspace(projectId) {
 
     document.getElementById('btn-inspect-mcp').onclick = async () => {
       const box = document.getElementById('mcp-inspect-result');
-      box.innerHTML = `<span style="font-size:12px;color:var(--text-muted)">Probing live MCP server…</span>`;
+      box.innerHTML = `<span style="font-size:12px;color:var(--text-muted)">Probing live MCP 2026-07-28 server via server/discover…</span>`;
       try {
+        const meta2026 = {
+          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+          'io.modelcontextprotocol/clientInfo': { name: 'rustlatex-inspector', version: '0.5.0' },
+          'io.modelcontextprotocol/clientCapabilities': {},
+        };
         const rpc = (id, method, params = {}) =>
           api(`/api/projects/${encodeURIComponent(projectId)}/mcp`, {
             method: 'POST',
-            body: { jsonrpc: '2.0', id, method, params },
+            body: { jsonrpc: '2.0', id, method, params: { ...params, _meta: meta2026 } },
           });
-        const [initR, toolsR, resR, promR] = await Promise.all([
-          rpc(1, 'initialize', { protocolVersion: '2025-11-25' }),
+        const [discR, toolsR, resR, promR] = await Promise.all([
+          rpc(1, 'server/discover'),
           rpc(2, 'tools/list'),
           rpc(3, 'resources/list'),
           rpc(4, 'prompts/list'),
         ]);
+        const disc = discR.result || {};
+        const srvInfo = disc._meta?.['io.modelcontextprotocol/serverInfo'] || {};
+        const versions = disc.supportedVersions || ['2026-07-28'];
         const tools = toolsR.result?.tools || [];
         const resources = resR.result?.resources || [];
         const prompts = promR.result?.prompts || [];
+        const schemaCount = tools.filter((x) => x.outputSchema).length;
+        const caps = disc.capabilities || {};
+        const subCap = caps.subscriptions?.resourceSubscriptions ? 'subscriptions/listen (SSE)' : '';
         box.innerHTML = `
           <div style="background:var(--bg-panel);border:1px solid var(--accent);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:7px;font-size:12px">
-            <div><strong style="color:var(--accent)">✓ MCP Server Healthy</strong> · protocol <code>${esc(initR.result?.protocolVersion)}</code> · v${esc(initR.result?.serverInfo?.version)}</div>
-            <div><strong>Tools (${tools.length}):</strong> <div class="mcp-chip-grid" style="margin-top:4px">${tools.map((x) => `<span class="badge">${esc(x.name)}</span>`).join('')}</div></div>
+            <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px">
+              <span><strong style="color:var(--accent)">✓ MCP Server Healthy</strong> · primary <code>${esc(versions[0])}</code> (MCP 2.0 Stateless) · v${esc(srvInfo.version || '0.5.0')}</span>
+              <span style="font-size:11px;color:var(--text-muted)">ttlMs=${esc(String(disc.ttlMs ?? 0))} · scope=${esc(disc.cacheScope || 'private')}</span>
+            </div>
+            <div class="mcp-chip-grid">
+              ${versions.map((v, idx) => `<span class="badge ${idx === 0 ? 'accent' : ''}">${esc(v)}</span>`).join('')}
+              ${subCap ? `<span class="badge accent">⚡ ${esc(subCap)}</span>` : ''}
+              <span class="badge">📐 ${schemaCount}/${tools.length} outputSchema + structuredContent</span>
+              <span class="badge">✨ completion/complete</span>
+            </div>
+            <div><strong>Tools (${tools.length}, annotated):</strong> <div class="mcp-chip-grid" style="margin-top:4px">${tools.map((x) => {
+              const a = x.annotations || {};
+              const tag = a.openWorldHint ? '🌐' : a.readOnlyHint ? '👁' : a.destructiveHint ? '✏️' : '✨';
+              return `<span class="badge" title="${esc(x.description || '')}">${tag} ${esc(x.name)}</span>`;
+            }).join('')}</div></div>
             <div><strong>Resources (${resources.length}):</strong> <div class="mcp-chip-grid" style="margin-top:4px">${resources.map((x) => `<span class="badge">${esc(x.uri)}</span>`).join('')}</div></div>
             <div><strong>Academic Prompts (${prompts.length}):</strong> <div class="mcp-chip-grid" style="margin-top:4px">${prompts.map((x) => `<span class="badge accent">${esc(x.name)}</span>`).join('')}</div></div>
           </div>

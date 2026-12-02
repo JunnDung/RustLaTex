@@ -1965,3 +1965,293 @@ async fn test_mcp_v04_full_spec_tokens_resources_prompts_proposals_and_audit() {
     assert!(bundle.contains("MCP v0.4 Full Spec Paper"));
     assert!(bundle.contains("% ACCEPTED_BY_HUMAN_DIFF"));
 }
+
+#[tokio::test]
+async fn test_mcp_2026_07_28_stateless_discover_structured_completions_and_sse_subscriptions() {
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({
+            "title": "MCP 2026-07-28 Live Spec Paper",
+            "template": "article",
+            "owner_name": "Prof. Stateless"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+    let mcp_url = srv.url(&format!("/api/projects/{}/mcp", project_id));
+
+    let tok: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/mcp/tokens", project_id)))
+        .json(&json!({ "label": "MCP2 Agent", "scope": "write" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret = tok["secret"].as_str().unwrap().to_string();
+
+    let http = Client::new();
+    let meta_2026 = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "TestMCP2Client", "version": "2.0.0" },
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    });
+
+    // 1. Stateless server/discover WITHOUT any initialize handshake!
+    let disc_resp = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "disc-1",
+            "method": "server/discover",
+            "params": { "_meta": meta_2026 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disc_resp.status(), StatusCode::OK);
+    assert_eq!(
+        disc_resp
+            .headers()
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("2026-07-28")
+    );
+    let disc: Value = disc_resp.json().await.unwrap();
+    assert_eq!(disc["result"]["supportedVersions"][0], "2026-07-28");
+    assert_eq!(disc["result"]["capabilities"]["subscriptions"]["resourceSubscriptions"], true);
+    assert!(disc["result"]["ttlMs"].as_u64().unwrap() > 0);
+    assert_eq!(disc["result"]["cacheScope"], "private");
+    assert_eq!(
+        disc["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "rustlatex-mcp"
+    );
+    assert_eq!(
+        disc["result"]["_meta"]["traceparent"],
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    );
+
+    // 2. UnsupportedProtocolVersionError (-32022, HTTP 400 Bad Request)
+    let bad_ver_resp = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "bad-ver",
+            "method": "tools/list",
+            "params": {
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "1999-01-01" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ver_resp.status(), StatusCode::BAD_REQUEST);
+    let bad_ver: Value = bad_ver_resp.json().await.unwrap();
+    assert_eq!(bad_ver["error"]["code"], -32022);
+    assert_eq!(bad_ver["error"]["data"]["requested"], "1999-01-01");
+    assert!(
+        bad_ver["error"]["data"]["supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "2026-07-28")
+    );
+
+    // 3. Tool Annotations, Output Schemas, Cache Hints, Structured Content & Resource Links
+    let tools_res: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "tools-1",
+            "method": "tools/list",
+            "params": { "_meta": meta_2026 }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tools_res["result"]["cacheScope"], "public");
+    assert!(tools_res["result"]["ttlMs"].as_u64().unwrap() > 0);
+    let tools = tools_res["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 15);
+    for t in tools {
+        assert!(t["annotations"].is_object(), "missing annotations on {}", t["name"]);
+        assert!(t["outputSchema"].is_object(), "missing outputSchema on {}", t["name"]);
+    }
+
+    let read_tool: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "call-read",
+            "method": "tools/call",
+            "params": {
+                "name": "read_file",
+                "arguments": { "path": "main.tex" },
+                "_meta": meta_2026
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(read_tool["result"]["structuredContent"]["path"], "main.tex");
+    assert!(read_tool["result"]["structuredContent"]["total_lines"].as_u64().unwrap() > 5);
+    assert!(
+        read_tool["result"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["type"] == "resource_link" && c["uri"] == "rustlatex://project/files/main.tex")
+    );
+
+    // 4. completion/complete for prompts & resources
+    let comp_lang: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "comp-1",
+            "method": "completion/complete",
+            "params": {
+                "ref": { "type": "ref/prompt", "name": "translate_academic_paper" },
+                "argument": { "name": "target_language", "value": "viet" },
+                "_meta": meta_2026
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(comp_lang["result"]["completion"]["values"], json!(["Vietnamese"]));
+
+    let comp_file: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "comp-2",
+            "method": "completion/complete",
+            "params": {
+                "ref": { "type": "ref/resource", "uri": "rustlatex://project/files/{path}" },
+                "argument": { "name": "path", "value": "main" },
+                "_meta": meta_2026
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(comp_file["result"]["completion"]["values"], json!(["main.tex"]));
+
+    // 5. Live MCP 2026-07-28 `subscriptions/listen` SSE stream!
+    let mut sub_resp = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .header("Accept", "text/event-stream")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "sub-live-42",
+            "method": "subscriptions/listen",
+            "params": {
+                "resourcesListChanged": true,
+                "resourceSubscriptions": ["rustlatex://project/files/main.tex"],
+                "_meta": meta_2026
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_resp.status(), StatusCode::OK);
+    assert!(
+        sub_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("text/event-stream")
+    );
+
+    // Read first SSE message -> MUST be `notifications/subscriptions/acknowledged`
+    let first_chunk = tokio::time::timeout(Duration::from_secs(5), sub_resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first_text = String::from_utf8_lossy(&first_chunk);
+    let ack_line = first_text
+        .lines()
+        .find_map(|l| l.strip_prefix("data:"))
+        .expect("expected SSE data line for subscription ack")
+        .trim();
+    let ack_json: Value = serde_json::from_str(ack_line).unwrap();
+    assert_eq!(ack_json["method"], "notifications/subscriptions/acknowledged");
+    assert_eq!(
+        ack_json["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        "sub-live-42"
+    );
+
+    // Trigger a live file mutation via `patch_file` -> SSE stream MUST receive `notifications/resources/updated`!
+    let patch_resp = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "patch-trigger",
+            "method": "tools/call",
+            "params": {
+                "name": "patch_file",
+                "arguments": {
+                    "path": "main.tex",
+                    "old_text": "\\end{document}",
+                    "new_text": "% LIVE_SSE_EVENT\n\\end{document}"
+                },
+                "_meta": meta_2026
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+
+    let second_chunk = tokio::time::timeout(Duration::from_secs(5), sub_resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let second_text = String::from_utf8_lossy(&second_chunk);
+    let upd_line = second_text
+        .lines()
+        .find_map(|l| l.strip_prefix("data:"))
+        .expect("expected SSE data line for resource updated")
+        .trim();
+    let upd_json: Value = serde_json::from_str(upd_line).unwrap();
+    assert_eq!(upd_json["method"], "notifications/resources/updated");
+    assert_eq!(upd_json["params"]["uri"], "rustlatex://project/files/main.tex");
+    assert_eq!(
+        upd_json["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        "sub-live-42"
+    );
+}
