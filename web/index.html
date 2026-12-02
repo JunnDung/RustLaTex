@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RustLaTex</title>
+<style>
+:root {font: 1rem/1.5 system-ui; color: #173429; background: #f5f7f3}
+main {max-width: 64rem; margin: 2rem auto; padding: 0 1rem}
+header {display: flex; align-items: center; justify-content: space-between; gap: 1rem}
+textarea {box-sizing: border-box; width: 100%; min-height: 60vh; padding: 1rem; border: 1px solid #8b9b91; border-radius: .4rem; font: 1rem/1.55 monospace; tab-size: 2}
+button {font: inherit; padding: .4rem .9rem; cursor: pointer}
+</style>
+<main>
+<header><h1>RustLaTex</h1><button id="download" disabled>Tải main.tex</button></header>
+<label for="source">main.tex</label>
+<textarea id="source" spellcheck="false" disabled></textarea>
+<p role="status" id="status">Đang mở bản nháp…</p>
+</main>
+<script type="module">
+const editor = document.querySelector('#source');
+const status = document.querySelector('#status');
+const download = document.querySelector('#download');
+const key = 'rustlatex.local.main.tex';
+let cached;
+try { cached = localStorage.getItem(key); } catch { /* Editing still works without storage. */ }
+try {
+  if (cached == null) {
+    const response = await fetch('/example.tex');
+    if (!response.ok) throw new Error();
+    cached = await response.text();
+  }
+  editor.value = cached;
+  editor.disabled = download.disabled = false;
+  status.textContent = 'Bản nháp riêng trên trình duyệt này.';
+} catch {
+  status.textContent = 'Không mở được tệp mẫu. Hãy tải lại trang.';
+}
+editor.addEventListener('input', () => {
+  try {
+    localStorage.setItem(key, editor.value);
+    status.textContent = 'Đã lưu trên trình duyệt này.';
+  } catch {
+    status.textContent = 'Trình duyệt chưa lưu được. Hãy tải main.tex để giữ bản sao.';
+  }
+});
+download.addEventListener('click', () => {
+  const url = URL.createObjectURL(new Blob([editor.value], {type:'application/x-tex'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'main.tex';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+</script>
+</html>
