@@ -17,6 +17,7 @@ use crate::{
     AppState,
     auth::{ApiError, require_project_editor, require_project_member},
     mcp::analyze_project_structure,
+    shared_http_client,
 };
 
 #[derive(Deserialize)]
@@ -277,14 +278,11 @@ pub async fn list_ai_models(
 ) -> Result<impl IntoResponse, ApiError> {
     let _member = require_project_member(&state.db, &headers, None, &project_id)?;
     let base = validate_ai_base_url(&req.base_url)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| ApiError::internal(format!("HTTP client error: {e}")))?;
+    let client = shared_http_client()?;
 
     let mut models: Vec<String> = Vec::new();
     let models_url = format!("{}/models", base);
-    let mut rb = client.get(&models_url);
+    let mut rb = client.get(&models_url).timeout(Duration::from_secs(10));
     if !req.api_key.trim().is_empty() {
         rb = rb.bearer_auth(req.api_key.trim());
     }
@@ -305,7 +303,11 @@ pub async fn list_ai_models(
         && let Some(root) = base.strip_suffix("/v1")
     {
         let tags_url = format!("{}/api/tags", root);
-        if let Ok(resp) = client.get(&tags_url).send().await
+        if let Ok(resp) = client
+            .get(&tags_url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
             && resp.status().is_success()
             && let Ok(v) = resp.json::<Value>().await
             && let Some(arr) = v["models"].as_array()
@@ -362,12 +364,12 @@ pub async fn run_ai_assist(
         build_task_prompts(&req, &file_text, &diags_str);
 
     let endpoint = format!("{}/chat/completions", base);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|e| ApiError::internal(format!("HTTP client error: {e}")))?;
+    let client = shared_http_client()?;
 
-    let mut request_builder = client.post(&endpoint).json(&json!({
+    let mut request_builder = client
+        .post(&endpoint)
+        .timeout(Duration::from_secs(90))
+        .json(&json!({
         "model": req.model.trim(),
         "temperature": 0.2,
         "messages": [
@@ -487,10 +489,7 @@ pub async fn stream_ai_assist(
         build_task_prompts(&req, &file_text, &diags_str);
 
     let endpoint = format!("{}/chat/completions", base);
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| ApiError::internal(format!("HTTP client error: {e}")))?;
+    let client = shared_http_client()?;
 
     let mut request_builder = client.post(&endpoint).json(&json!({
         "model": req.model.trim(),
@@ -551,25 +550,53 @@ pub async fn stream_ai_assist(
             }
         } else {
             let mut buf = String::new();
-            while let Ok(Some(chunk)) = upstream.chunk().await {
-                buf.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(pos) = buf.find('\n') {
-                    let line = buf[..pos].trim().to_string();
-                    buf.drain(..=pos);
-                    if let Some(data_raw) = line.strip_prefix("data:") {
-                        let data = data_raw.trim();
-                        if data == "[DONE]" {
-                            break;
-                        }
-                        if let Ok(v) = serde_json::from_str::<Value>(data)
-                            && let Some(delta) = v["choices"][0]["delta"]["content"].as_str()
-                            && !delta.is_empty()
-                        {
-                            accumulated.push_str(delta);
-                            let _ = tx.send(json!({ "delta": delta }).to_string());
+            let mut stream_err: Option<String> = None;
+            'stream: loop {
+                match upstream.chunk().await {
+                    Ok(Some(chunk)) => {
+                        buf.push_str(&String::from_utf8_lossy(&chunk));
+                        while let Some(pos) = buf.find('\n') {
+                            let line = buf[..pos].trim().to_string();
+                            buf.drain(..=pos);
+                            if let Some(data_raw) = line.strip_prefix("data:") {
+                                let data = data_raw.trim();
+                                if data == "[DONE]" {
+                                    break 'stream;
+                                }
+                                if let Ok(v) = serde_json::from_str::<Value>(data)
+                                    && let Some(delta) = v["choices"][0]["delta"]["content"].as_str()
+                                    && !delta.is_empty()
+                                {
+                                    accumulated.push_str(delta);
+                                    let _ = tx.send(json!({ "delta": delta }).to_string());
+                                }
+                            }
                         }
                     }
+                    Ok(None) => {
+                        let trailing = buf.trim();
+                        if let Some(data_raw) = trailing.strip_prefix("data:") {
+                            let data = data_raw.trim();
+                            if data != "[DONE]"
+                                && let Ok(v) = serde_json::from_str::<Value>(data)
+                                && let Some(delta) = v["choices"][0]["delta"]["content"].as_str()
+                                && !delta.is_empty()
+                            {
+                                accumulated.push_str(delta);
+                                let _ = tx.send(json!({ "delta": delta }).to_string());
+                            }
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        stream_err = Some(format!("AI stream interrupted: {err}"));
+                        break;
+                    }
                 }
+            }
+            if let Some(err_msg) = stream_err {
+                let _ = tx.send(json!({ "error": err_msg }).to_string());
+                return;
             }
         }
 
@@ -669,12 +696,12 @@ pub async fn run_image_to_latex_ocr(
     };
 
     let endpoint = format!("{}/chat/completions", base);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|e| ApiError::internal(format!("HTTP client error: {e}")))?;
+    let client = shared_http_client()?;
 
-    let mut request_builder = client.post(&endpoint).json(&json!({
+    let mut request_builder = client
+        .post(&endpoint)
+        .timeout(Duration::from_secs(90))
+        .json(&json!({
         "model": req.model.trim(),
         "temperature": 0.1,
         "messages": [

@@ -14,10 +14,10 @@ use std::{
     io::Read,
     path::{Path as StdPath, PathBuf},
     process::Stdio,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{process::Command, sync::Mutex};
+use tokio::process::Command;
 
 use crate::{
     AppState,
@@ -40,28 +40,55 @@ pub struct BuildCoordinator {
     active: Arc<Mutex<HashMap<String, String>>>,
 }
 
+pub struct BuildGuard {
+    active: Arc<Mutex<HashMap<String, String>>>,
+    project_id: String,
+    released: bool,
+}
+
+impl BuildGuard {
+    pub fn set_build_id(&self, build_id: &str) {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(self.project_id.clone(), build_id.to_string());
+    }
+
+    pub fn release(mut self) {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.project_id);
+        self.released = true;
+    }
+}
+
+impl Drop for BuildGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.project_id);
+        }
+    }
+}
+
 impl BuildCoordinator {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub async fn try_acquire(&self, project_id: &str, placeholder: &str) -> Option<String> {
-        let mut guard = self.active.lock().await;
+    pub fn try_acquire(&self, project_id: &str, placeholder: &str) -> Result<BuildGuard, String> {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get(project_id) {
-            return Some(existing.clone());
+            return Err(existing.clone());
         }
         guard.insert(project_id.to_string(), placeholder.to_string());
-        None
+        Ok(BuildGuard {
+            active: Arc::clone(&self.active),
+            project_id: project_id.to_string(),
+            released: false,
+        })
     }
 
-    pub async fn set_build_id(&self, project_id: &str, build_id: &str) {
-        let mut guard = self.active.lock().await;
-        guard.insert(project_id.to_string(), build_id.to_string());
-    }
-
-    pub async fn release(&self, project_id: &str) {
-        let mut guard = self.active.lock().await;
-        guard.remove(project_id);
+    pub fn is_active(&self, project_id: &str) -> bool {
+        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.contains_key(project_id)
     }
 }
 
@@ -202,43 +229,35 @@ pub async fn trigger_build(
         .unwrap_or_else(|| project.compiler.clone());
     let engine = resolve_engine(&requested_engine)?;
 
-    // Enforce ONE active build per project; if already building, seamlessly join the active build
-    if let Some(_active_id) = state.builds.try_acquire(&project_id, "pending").await {
-        let latest = state.db.get_latest_build(&project_id)?;
-        return Ok((
-            StatusCode::ACCEPTED,
-            Json(json!({
-                "status": "joined_in_flight",
-                "build": latest,
-                "project": project,
-            })),
-        ));
-    }
+    // Enforce ONE active build per project; if already building, seamlessly join the active build.
+    // The RAII BuildGuard ensures the slot is always released on errors, panics, or cancellation.
+    let build_guard = match state.builds.try_acquire(&project_id, "pending") {
+        Ok(guard) => guard,
+        Err(_active_id) => {
+            let latest = state.db.get_latest_build(&project_id)?;
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "status": "joined_in_flight",
+                    "build": latest,
+                    "project": project,
+                })),
+            ));
+        }
+    };
 
     // Snapshot committed files & revision atomically from SQLite
     let source_revision = project.revision;
     let main_file = project.main_file.clone();
-    let files_list = match state.db.list_files_with_content(&project_id) {
-        Ok(f) => f,
-        Err(e) => {
-            state.builds.release(&project_id).await;
-            return Err(e.into());
-        }
-    };
+    let files_list = state.db.list_files_with_content(&project_id)?;
 
-    let build_row = match state.db.create_build(
+    let build_row = state.db.create_build(
         &project_id,
         source_revision,
         &engine,
         Some(&member.display_name),
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            state.builds.release(&project_id).await;
-            return Err(e.into());
-        }
-    };
-    state.builds.set_build_id(&project_id, &build_row.id).await;
+    )?;
+    build_guard.set_build_id(&build_row.id);
 
     state
         .sync
@@ -274,7 +293,7 @@ pub async fn trigger_build(
         duration_ms,
     )?;
 
-    state.builds.release(&project_id).await;
+    build_guard.release();
 
     let updated_project = state.db.get_project(&project_id)?;
 

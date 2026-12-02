@@ -94,11 +94,17 @@ pub fn extract_bearer(headers: &HeaderMap) -> Option<String> {
 }
 
 pub fn session_cookie_header(token: &str) -> HeaderValue {
+    let safe_token: String = token
+        .chars()
+        .filter(|c| c.is_ascii_graphic() && *c != ';' && *c != '"')
+        .collect();
     let val = format!(
         "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000",
-        SESSION_COOKIE, token
+        SESSION_COOKIE, safe_token
     );
-    HeaderValue::from_str(&val).expect("valid cookie header")
+    HeaderValue::from_str(&val).unwrap_or_else(|_| {
+        HeaderValue::from_static("rustlatex_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+    })
 }
 
 /// Authenticate a request against a specific project, checking both Bearer token

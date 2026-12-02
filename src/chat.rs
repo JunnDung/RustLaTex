@@ -38,7 +38,7 @@ pub async fn send_chat(
     if trimmed.is_empty() {
         return Err(ApiError::bad_request("Chat message cannot be empty"));
     }
-    if trimmed.len() > 2000 {
+    if trimmed.chars().count() > 2000 {
         return Err(ApiError::bad_request("Chat message is too long (max 2000 chars)"));
     }
     let msg = state.db.create_chat_message(&project_id, &member, trimmed)?;

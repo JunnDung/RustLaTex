@@ -55,7 +55,7 @@ pub fn normalize_project_path(raw: &str) -> Result<String, ApiError> {
 
     let mut segments = Vec::new();
     for seg in cleaned.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git") {
             return Err(ApiError::bad_request(format!(
                 "Invalid path segment '{}' in '{}'",
                 seg, raw

@@ -75,7 +75,11 @@ fn slugify(s: &str) -> String {
 
 async fn run_git(repo_dir: &std::path::Path, args: &[&str], author_name: Option<&str>, date: Option<&str>) -> Result<(), ApiError> {
     let mut cmd = Command::new("git");
-    cmd.args(args)
+    cmd.arg("-c")
+        .arg("commit.gpgsign=false")
+        .arg("-c")
+        .arg("core.autocrlf=false")
+        .args(args)
         .current_dir(repo_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_AUTHOR_NAME", author_name.unwrap_or("RustLaTex"))
@@ -118,6 +122,12 @@ fn clear_working_tree(repo_dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn is_reserved_git_path(path: &str) -> bool {
+    path.replace('\\', "/")
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(".git"))
+}
+
 /// Materializes all project snapshots chronologically plus the current working tree into
 /// a genuine Git repository and streams a portable `.bundle` that anyone can `git clone`.
 pub async fn export_git_bundle(
@@ -158,11 +168,13 @@ pub async fn export_git_bundle(
 
     run_git(&repo_dir, &["init", "-b", "main"], None, None).await?;
 
-    let mut committed_any = false;
     for (meta, files) in snapshot_payloads {
         clear_working_tree(&repo_dir)
             .map_err(|e| ApiError::internal(format!("Tree reset failed: {e}")))?;
         for f in files {
+            if is_reserved_git_path(&f.path) {
+                continue;
+            }
             let dest = repo_dir.join(&f.path);
             if let Some(parent) = dest.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -179,13 +191,15 @@ pub async fn export_git_bundle(
             Some(&meta.created_at),
         )
         .await?;
-        committed_any = true;
     }
 
     // Write latest live workspace files as the HEAD commit
     clear_working_tree(&repo_dir)
         .map_err(|e| ApiError::internal(format!("Tree reset failed: {e}")))?;
     for f in current_files {
+        if is_reserved_git_path(&f.meta.path) {
+            continue;
+        }
         let dest = repo_dir.join(&f.meta.path);
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -195,12 +209,13 @@ pub async fn export_git_bundle(
     }
     run_git(&repo_dir, &["add", "-A"], None, None).await?;
     let head_msg = format!("Workspace state at rev #{}", project.revision);
-    let commit_args: &[&str] = if committed_any {
-        &["commit", "--allow-empty", "-m", &head_msg]
-    } else {
-        &["commit", "-m", &head_msg]
-    };
-    run_git(&repo_dir, commit_args, Some("RustLaTex"), Some(&project.updated_at)).await?;
+    run_git(
+        &repo_dir,
+        &["commit", "--allow-empty", "-m", &head_msg],
+        Some("RustLaTex"),
+        Some(&project.updated_at),
+    )
+    .await?;
 
     let bundle_str = bundle_path.to_string_lossy().to_string();
     run_git(&repo_dir, &["bundle", "create", &bundle_str, "--all"], None, None).await?;

@@ -61,12 +61,26 @@ async fn run_mcp_stdio_bridge(args: &[String]) -> io::Result<()> {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--url" if i + 1 < args.len() => {
-                url = args[i + 1].clone();
+            "--url" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("Error: --url requires a value");
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Missing value for --url",
+                    ));
+                };
+                url = val.clone();
                 i += 2;
             }
-            "--token" if i + 1 < args.len() => {
-                token = args[i + 1].clone();
+            "--token" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("Error: --token requires a value");
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Missing value for --token",
+                    ));
+                };
+                token = val.clone();
                 i += 2;
             }
             _ => i += 1,

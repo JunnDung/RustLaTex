@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::Duration,
 };
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use uuid::Uuid;
@@ -25,6 +26,7 @@ use crate::{
     AppState,
     auth::{ApiError, require_project_member},
     db::{Database, Member},
+    files::MAX_SINGLE_FILE_BYTES,
 };
 
 #[derive(Deserialize)]
@@ -497,8 +499,27 @@ async fn handle_socket(socket: WebSocket, state: AppState, project_id: String, m
                         }
 
                         let Ok(raw_bytes) = B64.decode(&update_b64) else {
+                            let _ = tx.send(WsOutbound::Text(
+                                json!({
+                                    "type": "error",
+                                    "message": "Invalid base64 CRDT update payload",
+                                    "client_msg_id": client_msg_id,
+                                })
+                                .to_string(),
+                            ));
                             continue;
                         };
+                        if raw_bytes.len() > MAX_SINGLE_FILE_BYTES {
+                            let _ = tx.send(WsOutbound::Text(
+                                json!({
+                                    "type": "error",
+                                    "message": "CRDT update exceeds 10 MiB limit",
+                                    "client_msg_id": client_msg_id,
+                                })
+                                .to_string(),
+                            ));
+                            continue;
+                        }
                         let Ok(update) = Update::decode_v1(&raw_bytes) else {
                             let _ = tx.send(WsOutbound::Text(
                                 json!({
@@ -536,6 +557,17 @@ async fn handle_socket(socket: WebSocket, state: AppState, project_id: String, m
                                 let txn = doc.transact();
                                 ytext.get_string(&txn)
                             };
+                            if materialized.len() > MAX_SINGLE_FILE_BYTES {
+                                let _ = tx.send(WsOutbound::Text(
+                                    json!({
+                                        "type": "error",
+                                        "message": "Document exceeds 10 MiB maximum size",
+                                        "client_msg_id": client_msg_id,
+                                    })
+                                    .to_string(),
+                                ));
+                                continue;
+                            }
                             state.db.persist_yrs_update(
                                 &project_id,
                                 &file_id,
@@ -647,5 +679,13 @@ async fn handle_socket(socket: WebSocket, state: AppState, project_id: String, m
         }
     }
     state.sync.broadcast_presence(&room).await;
-    writer.abort();
+    // Drop sender so the writer task drains any final frames (such as Revoked + CloseFrame 4003)
+    drop(tx);
+    let mut writer = writer;
+    if tokio::time::timeout(Duration::from_millis(250), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
 }

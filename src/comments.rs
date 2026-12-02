@@ -41,13 +41,21 @@ pub async fn create_comment(
     Json(req): Json<CreateCommentRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let member = require_project_member(&state.db, &headers, None, &project_id)?;
-    if req.body.trim().is_empty() {
+    let file_path = req.file_path.trim();
+    if file_path.is_empty() {
+        return Err(ApiError::bad_request("Comment file_path cannot be empty"));
+    }
+    let body = req.body.trim();
+    if body.is_empty() {
         return Err(ApiError::bad_request("Comment body cannot be empty"));
+    }
+    if body.chars().count() > 4000 {
+        return Err(ApiError::bad_request("Comment body is too long (max 4000 chars)"));
     }
     let line = req.line_number.max(1);
     let comment = state
         .db
-        .create_comment(&project_id, req.file_path.trim(), line, &member, &req.body)?;
+        .create_comment(&project_id, file_path, line, &member, body)?;
 
     state
         .sync
