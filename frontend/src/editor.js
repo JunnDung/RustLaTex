@@ -430,6 +430,7 @@ export class CollabEditorController {
     readOnly = false,
     fontSize = 13.5,
     wordWrap = true,
+    initialJumpLine = null,
     sendWs,
     getProjectMeta,
     onTextChange,
@@ -449,6 +450,7 @@ export class CollabEditorController {
     this.readOnly = readOnly;
     this.fontSize = fontSize;
     this.wordWrap = wordWrap;
+    this.pendingJumpLine = initialJumpLine;
     this.sendWs = sendWs;
     this.getProjectMeta = getProjectMeta;
     this.onTextChange = onTextChange;
@@ -487,6 +489,11 @@ export class CollabEditorController {
       if (this.destroyed) return;
       this.idbReady = true;
       this.onTextChange(this.ytext.toString());
+      if (this.pendingJumpLine && this.view.state.doc.lines >= this.pendingJumpLine) {
+        const ln = this.pendingJumpLine;
+        this.pendingJumpLine = null;
+        this.jumpToLine(ln);
+      }
       this.requestServerSync();
     });
 
@@ -646,6 +653,11 @@ export class CollabEditorController {
       }
     }
     this.wsSynced = true;
+    if (this.pendingJumpLine) {
+      const ln = this.pendingJumpLine;
+      this.pendingJumpLine = null;
+      this.jumpToLine(ln);
+    }
 
     // Push any local offline IndexedDB edits that the server does not yet have!
     if (serverSvB64) {
@@ -796,12 +808,54 @@ export class CollabEditorController {
   }
 
   insertText(snippet) {
+    if (this.readOnly) return;
     const sel = this.view.state.selection.main;
     this.view.dispatch({
       changes: { from: sel.from, to: sel.to, insert: snippet },
       selection: { anchor: sel.from + snippet.length },
     });
     this.view.focus();
+  }
+
+  /**
+   * Inserts `snippet` at the cursor and, if this file is a standalone LaTeX document
+   * (`\documentclass` + `\begin{document}`) missing `\usepackage{pkgName}`, atomically
+   * adds `\usepackage{pkgName}` before `\begin{document}` so Tectonic/LaTeX compiles cleanly.
+   * Returns true if the package declaration was added.
+   */
+  insertTextWithPackage(pkgName, snippet) {
+    if (this.readOnly) return false;
+    const docText = this.view.state.doc.toString();
+    const sel = this.view.state.selection.main;
+    const pkgRe = new RegExp(`\\\\usepackage(?:\\[[^\\]]*\\])?\\{[^}]*\\b${pkgName}\\b[^}]*\\}`);
+    const hasDocClass = /\\documentclass\b/.test(docText);
+    const beginDocIdx = docText.indexOf('\\begin{document}');
+
+    if (hasDocClass && beginDocIdx >= 0 && !pkgRe.test(docText.slice(0, beginDocIdx))) {
+      const pkgLine = `\\usepackage{${pkgName}}\n`;
+      if (sel.from >= beginDocIdx) {
+        this.view.dispatch({
+          changes: [
+            { from: beginDocIdx, to: beginDocIdx, insert: pkgLine },
+            { from: sel.from, to: sel.to, insert: snippet },
+          ],
+          selection: { anchor: sel.from + pkgLine.length + snippet.length },
+        });
+      } else {
+        this.view.dispatch({
+          changes: [
+            { from: sel.from, to: sel.to, insert: snippet },
+            { from: beginDocIdx, to: beginDocIdx, insert: pkgLine },
+          ],
+          selection: { anchor: sel.from + snippet.length },
+        });
+      }
+      this.view.focus();
+      return true;
+    }
+
+    this.insertText(snippet);
+    return false;
   }
 
   wrapSelection(before, after) {

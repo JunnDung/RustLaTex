@@ -221,32 +221,91 @@ export function parseBibEntries(filesContentMap) {
   return { entries, byKey, duplicateKeys: Array.from(duplicateKeys).sort() };
 }
 
-export function extractProjectOutlineAndLabels(filesContentMap) {
+function cleanOutlineTitle(raw) {
+  return raw
+    .replace(/\\[a-zA-Z]+\{([^}]*)\}/g, '$1')
+    .replace(/\\([&%_#$])/g, '$1')
+    .replace(/~/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function extractProjectOutlineAndLabels(filesContentMap, mainFile = null) {
   const outline = [];
   const labels = [];
-  const secRe = /\\(part|chapter|section|subsection|subsubsection)\*?\{([^}]+)\}/;
   const labelRe = /\\label\{([^}]+)\}/g;
+  const headingCmds = [
+    ['part', '\\part*'],
+    ['part', '\\part'],
+    ['chapter', '\\chapter*'],
+    ['chapter', '\\chapter'],
+    ['section', '\\section*'],
+    ['section', '\\section'],
+    ['subsection', '\\subsection*'],
+    ['subsection', '\\subsection'],
+    ['subsubsection', '\\subsubsection*'],
+    ['subsubsection', '\\subsubsection'],
+  ];
 
-  for (const [file, text] of Object.entries(filesContentMap)) {
-    if (!file.toLowerCase().endsWith('.tex')) continue;
-    const lines = text.split('\n');
+  // Collect lines in document \input/\include order starting from mainFile,
+  // then append any unreferenced .tex files sorted alphabetically.
+  const orderedLines = [];
+  const visitedFiles = new Set();
+  if (mainFile && typeof filesContentMap[mainFile] === 'string') {
+    for (const sl of expandFiles(mainFile, filesContentMap)) {
+      orderedLines.push(sl);
+      visitedFiles.add(sl.file);
+    }
+  }
+  const remainingFiles = Object.keys(filesContentMap)
+    .filter((f) => f.toLowerCase().endsWith('.tex') && !visitedFiles.has(f))
+    .sort();
+  for (const file of remainingFiles) {
+    const lines = String(filesContentMap[file] || '').split('\n');
     for (let i = 0; i < lines.length; i++) {
-      const active = stripComment(lines[i]);
-      const sm = active.match(secRe);
-      if (sm) {
-        const levelMap = { part: 1, chapter: 1, section: 1, subsection: 2, subsubsection: 3 };
-        outline.push({
-          file,
-          line: i + 1,
-          level: levelMap[sm[1]] || 1,
-          title: sm[2].replace(/\\[a-zA-Z]+\{([^}]*)\}/g, '$1').trim(),
+      orderedLines.push({ file, line: i + 1, text: lines[i] });
+    }
+  }
+
+  let hasChapter = false;
+  const rawHeadings = [];
+  for (const sl of orderedLines) {
+    const active = stripComment(sl.text);
+    for (const [kind, cmd] of headingCmds) {
+      const idx = active.indexOf(cmd);
+      if (idx < 0) continue;
+      // Ensure \section does not match \section* or \sectionfoo
+      const afterCmd = active[idx + cmd.length];
+      if (afterCmd && /[a-zA-Z*]/.test(afterCmd)) continue;
+      const extracted = extractBraced(active.slice(idx), cmd);
+      if (extracted !== null) {
+        if (kind === 'chapter') hasChapter = true;
+        rawHeadings.push({
+          file: sl.file,
+          line: sl.line,
+          kind,
+          title: cleanOutlineTitle(extracted),
         });
-      }
-      let lm;
-      while ((lm = labelRe.exec(active)) !== null) {
-        labels.push({ key: lm[1].trim(), file, line: i + 1 });
+        break;
       }
     }
+    let lm;
+    labelRe.lastIndex = 0;
+    while ((lm = labelRe.exec(active)) !== null) {
+      labels.push({ key: lm[1].trim(), file: sl.file, line: sl.line });
+    }
+  }
+
+  const levelMap = hasChapter
+    ? { part: 1, chapter: 1, section: 2, subsection: 3, subsubsection: 3 }
+    : { part: 1, chapter: 1, section: 1, subsection: 2, subsubsection: 3 };
+  for (const h of rawHeadings) {
+    outline.push({
+      file: h.file,
+      line: h.line,
+      level: levelMap[h.kind] || 1,
+      title: h.title,
+    });
   }
   return { outline, labels };
 }
@@ -290,7 +349,7 @@ function expandFiles(filePath, filesContentMap, stack = new Set()) {
     const active = stripComment(raw);
     const m = active.match(inputRe);
     if (m) {
-      const target = m[1].trim().replace(/\\/g, '/');
+      const target = m[1].trim().replace(/\\/g, '/').replace(/^\.\//, '');
       const resolved =
         filesContentMap[target] !== undefined
           ? target
@@ -333,7 +392,8 @@ export function renderInstantLatexHtml({
   let author = '';
   let date = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
   const labelNums = new Map();
-  let secN = 0, subN = 0, subsubN = 0, eqN = 0, tabN = 0, figN = 0;
+  const hasChapters = expanded.some((sl) => /\\chapter\*?\{/.test(stripComment(sl.text)));
+  let chapN = 0, secN = 0, subN = 0, subsubN = 0, eqN = 0, tabN = 0, figN = 0;
   let anchor = '1';
   let inDoc = false;
 
@@ -350,12 +410,14 @@ export function renderInstantLatexHtml({
       if (da !== null) date = da.replace(/\\today/g, date);
       continue;
     }
-    if (t.includes('\\section{') || t.includes('\\chapter{')) {
-      secN++; subN = 0; subsubN = 0; anchor = `${secN}`;
+    if (hasChapters && t.includes('\\chapter{')) {
+      chapN++; secN = 0; subN = 0; subsubN = 0; anchor = `${chapN}`;
+    } else if (t.includes('\\section{') || (!hasChapters && t.includes('\\chapter{'))) {
+      secN++; subN = 0; subsubN = 0; anchor = hasChapters ? `${chapN}.${secN}` : `${secN}`;
     } else if (t.includes('\\subsection{')) {
-      subN++; subsubN = 0; anchor = `${secN}.${subN}`;
+      subN++; subsubN = 0; anchor = hasChapters ? `${chapN}.${secN}.${subN}` : `${secN}.${subN}`;
     } else if (t.includes('\\subsubsection{')) {
-      subsubN++; anchor = `${secN}.${subN}.${subsubN}`;
+      subsubN++; anchor = hasChapters ? `${chapN}.${secN}.${subN}.${subsubN}` : `${secN}.${subN}.${subsubN}`;
     } else if (t.includes('\\begin{equation}') || t.includes('\\begin{align}')) {
       eqN++; anchor = `${eqN}`;
     } else if (t.includes('\\begin{table}')) {
@@ -456,7 +518,7 @@ export function renderInstantLatexHtml({
   let inBody = false;
   let paraLines = [];
   let paraOrigin = null;
-  let sec = 0, sub = 0, subsub = 0, eq = 0, tab = 0, fig = 0, alg = 0;
+  let chap = 0, sec = 0, sub = 0, subsub = 0, eq = 0, tab = 0, fig = 0, alg = 0;
 
   const flushPara = () => {
     if (paraLines.length > 0 && paraOrigin) {
@@ -778,36 +840,61 @@ export function renderInstantLatexHtml({
     }
 
     // Headings
-    const h1Star = extractBraced(t, '\\section*') ?? extractBraced(t, '\\chapter*');
-    if (h1Star !== null) {
+    const chStar = extractBraced(t, '\\chapter*');
+    if (chStar !== null) {
       flushPara();
-      parts.push(`<h2 ${attr}>${formatInline(h1Star)}</h2>`);
+      parts.push(`<h2 ${attr}>${formatInline(chStar)}</h2>`);
       continue;
     }
-    const h1 = extractBraced(t, '\\section') ?? extractBraced(t, '\\chapter');
+    const ch = extractBraced(t, '\\chapter');
+    if (ch !== null) {
+      flushPara();
+      chap++; sec = 0; sub = 0; subsub = 0;
+      parts.push(`<h2 ${attr}>Chapter ${chap}. ${formatInline(ch)}</h2>`);
+      continue;
+    }
+    const h1Star = extractBraced(t, '\\section*');
+    if (h1Star !== null) {
+      flushPara();
+      parts.push(hasChapters ? `<h3 ${attr}>${formatInline(h1Star)}</h3>` : `<h2 ${attr}>${formatInline(h1Star)}</h2>`);
+      continue;
+    }
+    const h1 = extractBraced(t, '\\section');
     if (h1 !== null) {
       flushPara();
       sec++; sub = 0; subsub = 0;
-      parts.push(`<h2 ${attr}>${sec}. ${formatInline(h1)}</h2>`);
+      if (hasChapters) {
+        parts.push(`<h3 ${attr}>${chap}.${sec} ${formatInline(h1)}</h3>`);
+      } else {
+        parts.push(`<h2 ${attr}>${sec}. ${formatInline(h1)}</h2>`);
+      }
       continue;
     }
     const h2Star = extractBraced(t, '\\subsection*');
     if (h2Star !== null) {
       flushPara();
-      parts.push(`<h3 ${attr}>${formatInline(h2Star)}</h3>`);
+      parts.push(hasChapters ? `<h4 ${attr}>${formatInline(h2Star)}</h4>` : `<h3 ${attr}>${formatInline(h2Star)}</h3>`);
       continue;
     }
     const h2 = extractBraced(t, '\\subsection');
     if (h2 !== null) {
       flushPara();
       sub++; subsub = 0;
-      parts.push(`<h3 ${attr}>${sec}.${sub} ${formatInline(h2)}</h3>`);
+      if (hasChapters) {
+        parts.push(`<h4 ${attr}>${chap}.${sec}.${sub} ${formatInline(h2)}</h4>`);
+      } else {
+        parts.push(`<h3 ${attr}>${sec}.${sub} ${formatInline(h2)}</h3>`);
+      }
       continue;
     }
     const h3 = extractBraced(t, '\\subsubsection*') ?? extractBraced(t, '\\subsubsection');
     if (h3 !== null) {
       flushPara();
-      const prefix = t.includes('\\subsubsection*') ? '' : `${sec}.${sub}.${++subsub} `;
+      const prefix = t.includes('\\subsubsection*')
+        ? ''
+        : hasChapters
+          ? `${chap}.${sec}.${sub}.${++subsub} `
+          : `${sec}.${sub}.${++subsub} `;
       parts.push(`<h4 ${attr}>${prefix}${formatInline(h3)}</h4>`);
       continue;
     }

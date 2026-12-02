@@ -24,14 +24,28 @@ let currentTheme = localStorage.getItem('rustlatex.theme') || 'dark';
 if (!THEMES.includes(currentTheme)) currentTheme = 'dark';
 document.documentElement.setAttribute('data-theme', currentTheme);
 
+let pendingWorkspaceRestore = null;
+let captureWorkspaceState = null;
+
 function cycleTheme() {
   currentTheme = THEMES[(THEMES.indexOf(currentTheme) + 1) % THEMES.length];
   localStorage.setItem('rustlatex.theme', currentTheme);
   document.documentElement.setAttribute('data-theme', currentTheme);
-  rerenderCurrentRoute();
+  const btn = document.getElementById('btn-theme');
+  if (btn) {
+    if (btn.dataset.workspaceTheme) {
+      btn.title = `${t('themeLabel')}: ${currentTheme}`;
+      showToast(`${t('themeLabel')}: ${currentTheme}`, 1600);
+    } else {
+      btn.textContent = `${t('themeLabel')}: ${currentTheme}`;
+    }
+  }
 }
 
 function toggleLang() {
+  if (typeof captureWorkspaceState === 'function') {
+    pendingWorkspaceRestore = captureWorkspaceState();
+  }
   setLang(getLang() === 'en' ? 'vi' : 'en');
   rerenderCurrentRoute();
 }
@@ -136,7 +150,7 @@ async function renderDashboard() {
           </div>
           <div style="display:flex;gap:8px;align-items:center">
             <span class="badge" title="${esc(activeEngineNames.join(', '))}">⚙ ${esc(activeEngineNames[0] || 'Rust Fast-PDF')}</span>
-            <button id="btn-theme" class="sm">Theme: ${esc(currentTheme)}</button>
+            <button id="btn-theme" class="sm">${esc(t('themeLabel'))}: ${esc(currentTheme)}</button>
             <button id="btn-lang" class="sm">${getLang().toUpperCase()}</button>
           </div>
         </div>
@@ -144,7 +158,7 @@ async function renderDashboard() {
         <div class="dash-hero">
           <div>
             <span class="badge accent">v${esc(caps.version)} · Yrs CRDT + SQLite + KaTeX</span>
-            <h1>Collaborative LaTeX.<br/>Fast, Lightweight, Forever Free.</h1>
+            <h1>${t('heroTitle')}</h1>
             <p>${esc(t('tagline'))}</p>
           </div>
           <div style="display:flex;flex-direction:column;gap:12px">
@@ -427,6 +441,7 @@ async function renderWorkspace(projectId) {
     fontSize: Number(localStorage.getItem('rustlatex.fontSize')) || 13.5,
     wordWrap: localStorage.getItem('rustlatex.wordWrap') !== 'false',
     searchQuery: '',
+    replaceQuery: '',
     searchResults: [],
     filesContentMap: {}, // path -> string (for instant preview & autocomplete)
     activeFileId: null,
@@ -444,8 +459,26 @@ async function renderWorkspace(projectId) {
     autoCompile: false,
     tbRows: 3,
     tbCols: 3,
+    tbGrid: {},
     pdfCacheBust: Date.now(),
   };
+
+  if (pendingWorkspaceRestore && pendingWorkspaceRestore.projectId === projectId) {
+    const r = pendingWorkspaceRestore;
+    state.sidebarTab = r.sidebarTab || 'files';
+    state.previewMode = r.previewMode || 'instant';
+    state.zenMode = !!r.zenMode;
+    state.searchQuery = r.searchQuery || '';
+    state.replaceQuery = r.replaceQuery || '';
+    state.tbRows = r.tbRows || 3;
+    state.tbCols = r.tbCols || 3;
+    state.tbGrid = r.tbGrid || {};
+  }
+  const restoreFileId =
+    pendingWorkspaceRestore && pendingWorkspaceRestore.projectId === projectId
+      ? pendingWorkspaceRestore.activeFileId
+      : null;
+  pendingWorkspaceRestore = null;
 
   // Preload all text files so Instant Preview, Outline, BibTeX, and \ref autocomplete work across the entire project!
   await Promise.all(
@@ -463,8 +496,9 @@ async function renderWorkspace(projectId) {
       })
   );
 
-  // Pick initial file (main_file if found, else first text file)
+  // Pick initial file (restored file if switching lang, else main_file, else first text file)
   const mainEntry =
+    (restoreFileId && state.files.find((f) => f.id === restoreFileId)) ||
     state.files.find((f) => f.path === state.project.main_file) ||
     state.files.find((f) => !f.is_binary) ||
     state.files[0];
@@ -503,7 +537,7 @@ async function renderWorkspace(projectId) {
             <span>${esc(t('autoCompile'))}</span>
           </label>
           <button id="btn-compile" class="primary sm">▶ ${esc(t('compile'))}</button>
-          <button id="btn-theme" class="ghost sm" title="Theme">◐</button>
+          <button id="btn-theme" class="ghost sm" data-workspace-theme="1" title="${esc(t('themeLabel'))}: ${esc(currentTheme)}">◐</button>
           <button id="btn-lang" class="ghost sm">${getLang().toUpperCase()}</button>
         </div>
       </header>
@@ -587,7 +621,7 @@ async function renderWorkspace(projectId) {
             <span id="sb-goal-label">${esc(t('wordGoal'))}: 0/${state.wordGoal}</span>
             <span class="word-goal-bar"><span id="sb-goal-fill" class="word-goal-fill" style="width:0%"></span></span>
           </button>
-          <span id="sb-main">Main: ${esc(state.project.main_file)}</span>
+          <span id="sb-main">${esc(t('mainLabel'))}: ${esc(state.project.main_file)}</span>
         </div>
         <div class="statusbar-group">
           <span id="sb-rev">${esc(t('rev'))} #${state.project.revision}</span>
@@ -736,7 +770,7 @@ async function renderWorkspace(projectId) {
             const titleEl = document.getElementById('proj-title');
             if (titleEl && document.activeElement !== titleEl) titleEl.value = state.project.title;
             const sbMain = document.getElementById('sb-main');
-            if (sbMain) sbMain.textContent = `Main: ${state.project.main_file}`;
+            if (sbMain) sbMain.textContent = `${t('mainLabel')}: ${state.project.main_file}`;
             renderSidebar();
             scheduleInstantPreview();
           }
@@ -889,18 +923,74 @@ async function renderWorkspace(projectId) {
     };
     reader.readAsDataURL(file);
   };
+  function setZenMode(enabled) {
+    state.zenMode = !!enabled;
+    document.getElementById('ide-body')?.classList.toggle('zen', state.zenMode);
+    document.getElementById('btn-zen')?.classList.toggle('active', state.zenMode);
+  }
+
+  function openSidebarTab(tab) {
+    if (state.zenMode) setZenMode(false);
+    state.sidebarTab = tab;
+    renderSidebar();
+  }
+
+  function openProjectSearch() {
+    openSidebarTab('search');
+    setTimeout(() => {
+      const inp = document.getElementById('proj-search-input');
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    }, 30);
+  }
+
+  const onGlobalKeydown = (ev) => {
+    if (ev.key === 'Escape' && document.getElementById('modal-backdrop')) {
+      ev.preventDefault();
+      closeModal();
+      return;
+    }
+    const mod = ev.ctrlKey || ev.metaKey;
+    if (mod && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 'k') {
+      ev.preventDefault();
+      openCommandPalette();
+      return;
+    }
+    if (mod && ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 'f') {
+      ev.preventDefault();
+      openProjectSearch();
+    }
+  };
   window.addEventListener('online', onBrowserOnline);
   window.addEventListener('offline', onBrowserOffline);
   window.addEventListener('paste', onGlobalOcrPaste);
+  window.addEventListener('keydown', onGlobalKeydown);
+
+  captureWorkspaceState = () => ({
+    projectId,
+    activeFileId: state.activeFileId,
+    sidebarTab: state.sidebarTab,
+    previewMode: state.previewMode,
+    zenMode: state.zenMode,
+    searchQuery: state.searchQuery,
+    replaceQuery: state.replaceQuery,
+    tbRows: state.tbRows,
+    tbCols: state.tbCols,
+    tbGrid: { ...state.tbGrid },
+  });
 
   activeWorkspaceCleanup = () => {
     disposed = true;
+    captureWorkspaceState = null;
     delete window.__rustlatexGetFullDoc;
     if (reconnectTimer) clearTimeout(reconnectTimer);
     if (autoCompileTimer) clearTimeout(autoCompileTimer);
     window.removeEventListener('online', onBrowserOnline);
     window.removeEventListener('offline', onBrowserOffline);
     window.removeEventListener('paste', onGlobalOcrPaste);
+    window.removeEventListener('keydown', onGlobalKeydown);
     if (editorCtrl) {
       editorCtrl.destroy();
       editorCtrl = null;
@@ -915,7 +1005,10 @@ async function renderWorkspace(projectId) {
   // ---------------- Project Meta (for Autocomplete & Linter) ----------------
 
   function getProjectMeta() {
-    const { outline, labels } = extractProjectOutlineAndLabels(state.filesContentMap);
+    const { outline, labels } = extractProjectOutlineAndLabels(
+      state.filesContentMap,
+      state.project.main_file
+    );
     const { entries: citations } = parseBibEntries(state.filesContentMap);
     const texFiles = state.files.filter((f) => f.path.toLowerCase().endsWith('.tex')).map((f) => f.path);
     const imageFiles = state.files
@@ -983,6 +1076,7 @@ async function renderWorkspace(projectId) {
       readOnly: state.isReadOnly,
       fontSize: state.fontSize,
       wordWrap: state.wordWrap,
+      initialJumpLine: jumpLine,
       sendWs,
       getProjectMeta,
       onTextChange: (text) => {
@@ -1028,16 +1122,8 @@ async function renderWorkspace(projectId) {
       },
       onCompileShortcut: () => triggerCompile(false),
       onCommandPaletteShortcut: () => openCommandPalette(),
-      onProjectSearchShortcut: () => {
-        state.sidebarTab = 'search';
-        renderSidebar();
-        setTimeout(() => document.getElementById('proj-search-input')?.focus(), 40);
-      },
+      onProjectSearchShortcut: () => openProjectSearch(),
     });
-
-    if (jumpLine) {
-      setTimeout(() => editorCtrl?.jumpToLine(jumpLine), 80);
-    }
   }
 
   function openFileByPath(path, jumpLine = null) {
@@ -1673,7 +1759,7 @@ async function renderWorkspace(projectId) {
               body: { main_file: btn.dataset.path },
             });
             state.project = res.project;
-            document.getElementById('sb-main').textContent = `Main: ${state.project.main_file}`;
+            document.getElementById('sb-main').textContent = `${t('mainLabel')}: ${state.project.main_file}`;
             renderSidebar();
             scheduleInstantPreview();
             showToast(`Main file set to ${btn.dataset.path}`);
@@ -1722,10 +1808,11 @@ async function renderWorkspace(projectId) {
           <input type="text" id="proj-search-input" value="${esc(state.searchQuery)}" placeholder="${esc(t('searchPlaceholder'))}" style="width:100%;font-size:12px" />
           ${
             !state.isReadOnly
-              ? `<div style="display:flex;gap:5px">
-                  <input type="text" id="proj-replace-input" placeholder="${esc(t('replacePlaceholder'))}" style="flex:1;min-width:0;font-size:12px" />
-                  <button id="btn-replace-file" class="sm">${esc(t('replaceAllBtn'))}</button>
-                </div>`
+              ? `<input type="text" id="proj-replace-input" value="${esc(state.replaceQuery)}" placeholder="${esc(t('replacePlaceholder'))}" style="width:100%;font-size:12px" />
+                 <div style="display:flex;gap:5px">
+                   <button id="btn-replace-file" class="sm" style="flex:1;justify-content:center">${esc(t('replaceAllBtn'))}</button>
+                   <button id="btn-replace-all" class="sm primary" style="flex:1;justify-content:center">${esc(t('replaceAllProjectBtn'))}</button>
+                 </div>`
               : ''
           }
         </div>
@@ -1738,7 +1825,7 @@ async function renderWorkspace(projectId) {
         const box = document.getElementById('proj-search-results');
         if (!box) return;
         if (!q) {
-          box.innerHTML = `<p style="color:var(--text-muted);font-size:12px">Type to search across all .tex and .bib files.</p>`;
+          box.innerHTML = `<p style="color:var(--text-muted);font-size:12px">${esc(t('searchEmptyHint'))}</p>`;
           return;
         }
         const ql = q.toLowerCase();
@@ -1755,7 +1842,7 @@ async function renderWorkspace(projectId) {
         }
         box.innerHTML =
           hits.length === 0
-            ? `<p style="color:var(--text-muted);font-size:12px">No matches found.</p>`
+            ? `<p style="color:var(--text-muted);font-size:12px">${esc(t('noMatchesFound'))}</p>`
             : `<div style="font-size:11px;color:var(--text-muted);margin-bottom:6px">${hits.length} match${hits.length === 1 ? '' : 'es'}</div>` +
               hits
                 .map(
@@ -1776,6 +1863,12 @@ async function renderWorkspace(projectId) {
       };
 
       document.getElementById('proj-search-input').oninput = runSearch;
+      const repInp = document.getElementById('proj-replace-input');
+      if (repInp) {
+        repInp.oninput = () => {
+          state.replaceQuery = repInp.value;
+        };
+      }
       const repBtn = document.getElementById('btn-replace-file');
       if (repBtn) {
         repBtn.onclick = () => {
@@ -1784,6 +1877,60 @@ async function renderWorkspace(projectId) {
           if (!q || !editorCtrl) return;
           const n = editorCtrl.replaceAllText(q, rep, false);
           showToast(`Replaced ${n} occurrence${n === 1 ? '' : 's'} in current file`);
+          runSearch();
+        };
+      }
+      const repAllBtn = document.getElementById('btn-replace-all');
+      if (repAllBtn) {
+        repAllBtn.onclick = async () => {
+          const q = document.getElementById('proj-search-input').value;
+          const rep = document.getElementById('proj-replace-input').value;
+          if (!q) return;
+          const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const re = new RegExp(escaped, 'gi');
+          const activePath = state.files.find((f) => f.id === state.activeFileId)?.path || null;
+          let totalCount = 0;
+          let filesTouched = 0;
+
+          if (editorCtrl && activePath) {
+            const n = editorCtrl.replaceAllText(q, rep, false);
+            if (n > 0) {
+              totalCount += n;
+              filesTouched++;
+            }
+          }
+
+          const updates = [];
+          for (const f of state.files) {
+            if (f.is_binary || f.path === activePath) continue;
+            const src = state.filesContentMap[f.path];
+            if (typeof src !== 'string') continue;
+            const matches = src.match(re);
+            if (!matches || matches.length === 0) continue;
+            const nextContent = src.replace(re, () => rep);
+            totalCount += matches.length;
+            filesTouched++;
+            updates.push({ path: f.path, content: nextContent });
+          }
+
+          if (updates.length > 0) {
+            try {
+              for (const u of updates) {
+                await api(`/api/projects/${encodeURIComponent(projectId)}/files`, {
+                  method: 'POST',
+                  body: { path: u.path, content: u.content },
+                });
+                state.filesContentMap[u.path] = u.content;
+              }
+              await reloadProjectFiles();
+            } catch (err) {
+              showToast(err.message);
+              return;
+            }
+          }
+          showToast(
+            `Replaced ${totalCount} occurrence${totalCount === 1 ? '' : 's'} across ${filesTouched} file${filesTouched === 1 ? '' : 's'}`
+          );
           runSearch();
         };
       }
@@ -2048,29 +2195,40 @@ async function renderWorkspace(projectId) {
             ${g.items
               .map(
                 ([glyph, tex]) =>
-                  `<button class="symbol-btn" data-tex="${esc(tex)}" title="${esc(tex)}">${esc(glyph)}</button>`
+                  `<button class="symbol-btn" data-tex="${esc(tex)}" title="${esc(tex)}" ${state.isReadOnly ? 'disabled' : ''}>${esc(glyph)}</button>`
               )
               .join('')}
           </div>
         `
       ).join('');
-      content.innerHTML = groupsHtml + renderTableBuilderHtml(state.tbRows, state.tbCols);
+      content.innerHTML =
+        groupsHtml + renderTableBuilderHtml(state.tbRows, state.tbCols, state.tbGrid, state.isReadOnly);
       content.querySelectorAll('.symbol-btn').forEach((btn) => {
         btn.onclick = () => editorCtrl?.insertText(btn.dataset.tex);
       });
+      content.querySelectorAll('.tb-cell').forEach((inp) => {
+        inp.oninput = () => {
+          state.tbGrid[`${inp.dataset.r}:${inp.dataset.c}`] = inp.value;
+        };
+      });
       document.getElementById('tb-resize').onclick = () => {
+        content.querySelectorAll('.tb-cell').forEach((inp) => {
+          state.tbGrid[`${inp.dataset.r}:${inp.dataset.c}`] = inp.value;
+        });
         state.tbRows = Math.max(2, Math.min(8, Number(document.getElementById('tb-rows').value) || 3));
         state.tbCols = Math.max(2, Math.min(6, Number(document.getElementById('tb-cols').value) || 3));
         renderSidebar();
       };
       document.getElementById('tb-insert').onclick = () => {
+        if (state.isReadOnly || !editorCtrl) return;
         const grid = {};
         content.querySelectorAll('.tb-cell').forEach((inp) => {
           grid[`${inp.dataset.r}:${inp.dataset.c}`] = inp.value;
+          state.tbGrid[`${inp.dataset.r}:${inp.dataset.c}`] = inp.value;
         });
         const latex = generateBooktabsLatex(state.tbRows, state.tbCols, grid);
-        editorCtrl?.insertText(latex);
-        showToast('Inserted booktabs table!');
+        const addedPkg = editorCtrl.insertTextWithPackage('booktabs', latex);
+        showToast(addedPkg ? 'Inserted booktabs table (+ \\usepackage{booktabs})!' : 'Inserted booktabs table!');
       };
       return;
     }
@@ -3632,12 +3790,12 @@ async function renderWorkspace(projectId) {
       { label: '▶ Compile PDF', hint: 'Ctrl+Enter', run: () => triggerCompile(false) },
       { label: '🎯 SyncTeX: Jump Cursor to PDF Page', hint: 'SyncTeX', run: () => syncCursorToPdf() },
       { label: '📊 Publication Readiness & arXiv Export', hint: 'Modal', run: () => openReadinessExportModal() },
-      { label: '📷 Image → LaTeX Vision OCR', hint: 'AI Hub', run: () => { state.sidebarTab = 'ai'; state.aiSubTab = 'ocr'; renderSidebar(); } },
-      { label: '🌐 Search Academic Papers (OpenAlex)', hint: 'BibTeX', run: () => { state.sidebarTab = 'bibtex'; renderSidebar(); setTimeout(() => document.getElementById('doi-input')?.focus(), 40); } },
-      { label: '🔍 Search Across All Files', hint: 'Ctrl+Shift+F', run: () => { state.sidebarTab = 'search'; renderSidebar(); setTimeout(() => document.getElementById('proj-search-input')?.focus(), 40); } },
-      { label: '🤖 Open AI & MCP Hub', hint: 'Sidebar', run: () => { state.sidebarTab = 'ai'; renderSidebar(); } },
+      { label: '📷 Image → LaTeX Vision OCR', hint: 'AI Hub', run: () => { state.aiSubTab = 'ocr'; openSidebarTab('ai'); } },
+      { label: '🌐 Search Academic Papers (OpenAlex)', hint: 'BibTeX', run: () => { openSidebarTab('bibtex'); setTimeout(() => document.getElementById('doi-input')?.focus(), 40); } },
+      { label: '🔍 Search Across All Files', hint: 'Ctrl+Shift+F', run: () => openProjectSearch() },
+      { label: '🤖 Open AI & MCP Hub', hint: 'Sidebar', run: () => openSidebarTab('ai') },
       { label: '⚡ MCP Studio & Git Repo Bundle', hint: 'Modal', run: () => openGitMcpModal() },
-      { label: '🗨 Open Team Chat', hint: 'Sidebar', run: () => { state.sidebarTab = 'chat'; renderSidebar(); } },
+      { label: '🗨 Open Team Chat', hint: 'Sidebar', run: () => openSidebarTab('chat') },
       { label: '👥 Share & Team Invites', hint: 'Modal', run: () => openShareModal() },
       { label: '🕘 Version History & Diff', hint: 'Modal', run: () => openHistoryModal() },
       { label: '⛶ Toggle Zen Mode', hint: 'View', run: () => toggleZen() },
@@ -3657,42 +3815,78 @@ async function renderWorkspace(projectId) {
     showModal(
       t('commandPalette'),
       `
-      <input type="text" id="cmd-input" placeholder="Type to search files, sections, or commands…" autofocus style="width:100%" />
+      <input type="text" id="cmd-input" placeholder="Type to search files, sections, or commands…" style="width:100%" />
       <div class="cmd-list" id="cmd-list"></div>
     `
     );
 
+    let visibleHits = [];
+    let selectedIdx = 0;
+
+    const updateActiveItem = () => {
+      const items = document.querySelectorAll('#cmd-list .cmd-item');
+      items.forEach((el, i) => {
+        const isAct = i === selectedIdx;
+        el.classList.toggle('active', isAct);
+        if (isAct) el.scrollIntoView({ block: 'nearest' });
+      });
+    };
+
     const renderList = (q = '') => {
       const ql = q.toLowerCase();
-      const hits = commands.filter((c) => !ql || c.label.toLowerCase().includes(ql) || c.hint.toLowerCase().includes(ql));
+      visibleHits = commands
+        .filter((c) => !ql || c.label.toLowerCase().includes(ql) || c.hint.toLowerCase().includes(ql))
+        .slice(0, 24);
+      selectedIdx = 0;
       const list = document.getElementById('cmd-list');
-      list.innerHTML = hits
-        .slice(0, 24)
-        .map(
-          (c, i) => `<div class="cmd-item" data-idx="${i}"><span>${esc(c.label)}</span><span class="badge">${esc(c.hint)}</span></div>`
-        )
-        .join('');
+      list.innerHTML =
+        visibleHits.length === 0
+          ? `<div style="padding:10px;color:var(--text-muted);font-size:12px">${esc(t('noMatchesFound'))}</div>`
+          : visibleHits
+              .map(
+                (c, i) =>
+                  `<div class="cmd-item ${i === 0 ? 'active' : ''}" data-idx="${i}"><span>${esc(c.label)}</span><span class="badge">${esc(c.hint)}</span></div>`
+              )
+              .join('');
       list.querySelectorAll('.cmd-item').forEach((el) => {
+        el.onmouseenter = () => {
+          selectedIdx = Number(el.dataset.idx);
+          updateActiveItem();
+        };
         el.onclick = () => {
+          const hit = visibleHits[Number(el.dataset.idx)];
           closeModal();
-          hits[Number(el.dataset.idx)]?.run();
+          hit?.run();
         };
       });
     };
     renderList();
     const inp = document.getElementById('cmd-input');
+    inp.focus();
     inp.oninput = (e) => renderList(e.target.value);
     inp.onkeydown = (e) => {
-      if (e.key === 'Escape') closeModal();
-      if (e.key === 'Enter') {
-        document.querySelector('#cmd-list .cmd-item')?.click();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeModal();
+      } else if (e.key === 'ArrowDown' && visibleHits.length > 0) {
+        e.preventDefault();
+        selectedIdx = (selectedIdx + 1) % visibleHits.length;
+        updateActiveItem();
+      } else if (e.key === 'ArrowUp' && visibleHits.length > 0) {
+        e.preventDefault();
+        selectedIdx = (selectedIdx - 1 + visibleHits.length) % visibleHits.length;
+        updateActiveItem();
+      } else if (e.key === 'Enter' && visibleHits.length > 0) {
+        e.preventDefault();
+        const hit = visibleHits[selectedIdx] || visibleHits[0];
+        closeModal();
+        hit?.run();
       }
     };
   }
 
   function toggleZen() {
-    state.zenMode = !state.zenMode;
-    document.getElementById('ide-body')?.classList.toggle('zen', state.zenMode);
+    setZenMode(!state.zenMode);
   }
 
   // ---------------- Wire Up All Workspace Controls ----------------
@@ -3706,13 +3900,16 @@ async function renderWorkspace(projectId) {
   document.getElementById('btn-readiness').onclick = () => openReadinessExportModal();
   document.getElementById('btn-git-mcp').onclick = () => openGitMcpModal();
   document.getElementById('sb-goal').onclick = () => {
-    const next = prompt('Set project word count goal:', String(state.wordGoal));
+    const next = prompt('Set project word count goal (minimum 100):', String(state.wordGoal));
+    if (next === null) return;
     const parsed = Number(next);
-    if (parsed && parsed >= 100) {
+    if (Number.isFinite(parsed) && parsed >= 100) {
       state.wordGoal = Math.round(parsed);
       localStorage.setItem(`rustlatex.goal.${projectId}`, String(state.wordGoal));
       updateWordGoalBar();
       showToast(`Word goal set to ${state.wordGoal} words`);
+    } else {
+      showToast('Word goal must be at least 100 words');
     }
   };
   document.getElementById('btn-font-dec').onclick = () => {
@@ -3899,6 +4096,11 @@ async function renderWorkspace(projectId) {
   };
 
   // Initial render + connect WebSocket + open main file
+  if (state.zenMode) setZenMode(true);
+  if (state.previewMode === 'pdf') {
+    document.getElementById('mode-instant')?.classList.remove('active');
+    document.getElementById('mode-pdf')?.classList.add('active');
+  }
   updateSyncBadge();
   updateCommentsBadge();
   updateProposalsBadge();

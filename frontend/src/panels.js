@@ -25,13 +25,22 @@ export const SYMBOL_GROUPS = [
   },
 ];
 
-export function renderTableBuilderHtml(rows = 3, cols = 3) {
+function escAttr(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+export function renderTableBuilderHtml(rows = 3, cols = 3, existingGrid = {}, readOnly = false) {
   let cellsHtml = '';
   for (let r = 0; r < rows; r++) {
     cellsHtml += '<tr>';
     for (let c = 0; c < cols; c++) {
       const placeholder = r === 0 ? `Header ${c + 1}` : `R${r}C${c + 1}`;
-      cellsHtml += `<td><input type="text" class="tb-cell" data-r="${r}" data-c="${c}" value="${placeholder}" style="width:100%;padding:4px 6px;font-size:12px" /></td>`;
+      const val = existingGrid[`${r}:${c}`] !== undefined ? existingGrid[`${r}:${c}`] : placeholder;
+      cellsHtml += `<td><input type="text" class="tb-cell" data-r="${r}" data-c="${c}" value="${escAttr(val)}" style="width:100%;padding:4px 6px;font-size:12px" /></td>`;
     }
     cellsHtml += '</tr>';
   }
@@ -41,12 +50,12 @@ export function renderTableBuilderHtml(rows = 3, cols = 3) {
       <div style="display:flex;gap:6px;align-items:center">
         <label style="font-size:11.5px">R:<input id="tb-rows" type="number" min="2" max="8" value="${rows}" style="width:46px;padding:3px 5px;margin-left:3px" /></label>
         <label style="font-size:11.5px">C:<input id="tb-cols" type="number" min="2" max="6" value="${cols}" style="width:46px;padding:3px 5px;margin-left:3px" /></label>
-        <button id="tb-resize" class="sm">Resize</button>
+        <button id="tb-resize" class="sm">${t('resizeBtn')}</button>
       </div>
       <div style="overflow-x:auto">
         <table style="width:100%;border-collapse:separate;border-spacing:3px">${cellsHtml}</table>
       </div>
-      <button id="tb-insert" class="primary sm" style="justify-content:center">${t('insertTable')}</button>
+      <button id="tb-insert" class="primary sm" style="justify-content:center" ${readOnly ? 'disabled' : ''}>${t('insertTable')}</button>
     </div>
   `;
 }

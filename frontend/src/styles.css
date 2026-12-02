@@ -1320,9 +1320,16 @@ input:focus, select:focus, textarea:focus {
   align-items: center;
 }
 
-.cmd-item:hover {
+.cmd-item:hover,
+.cmd-item.active {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+button.ghost.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: rgba(16, 185, 129, 0.3);
 }
 
 .paper-src-active {

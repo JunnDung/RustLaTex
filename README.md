@@ -257,7 +257,7 @@ curl -fsS http://127.0.0.1:3000/api/capabilities
   # Verify health, Tectonic capabilities, PDF + SyncTeX, graceful SIGTERM (ExitCode=0), and persistence across down+up:
   node scripts/docker-smoke.mjs --project rustlatex-smoke --port 3080
 
-  # Run the full 9-spec Playwright E2E suite against the running container:
+  # Run the full 10-spec Playwright E2E suite against the running container:
   RUSTLATEX_E2E_BASE_URL=http://127.0.0.1:3080 \
   RUSTLATEX_E2E_MOCK_HOST=host.docker.internal \
   npm --prefix frontend run test:e2e
@@ -331,7 +331,7 @@ npm run test:e2e
 
 ### Playwright E2E Suite (`frontend/playwright.config.ts`, `frontend/e2e/`)
 
-The Chromium E2E suite automatically builds stale frontend assets (via `npm run build`), launches the release binary (`cargo run --release --locked`) on `127.0.0.1:3133` with an isolated SQLite database under `target/playwright-e2e/`, and verifies all eight user flows end-to-end:
+The Chromium E2E suite automatically builds stale frontend assets (via `npm run build`), launches the release binary (`cargo run --release --locked`) on `127.0.0.1:3133` with an isolated SQLite database under `target/playwright-e2e/`, and verifies all ten user flows end-to-end:
 
 - `frontend/e2e/editor-katex.spec.ts` — Opening the app, editing LaTeX in CodeMirror 6, live KaTeX 0.19 preview, word counter, and floating math preview card.
 - `frontend/e2e/fast-pdf.spec.ts` — Compiling to a valid PDF via the built-in Rust Fast-PDF fallback path (`auto` → `builtin` when TeX is absent, or explicit `builtin`), diagnostics drawer, and last-good PDF preservation on syntax error.
@@ -341,6 +341,8 @@ The Chromium E2E suite automatically builds stale frontend assets (via `npm run 
 - `frontend/e2e/external-tex.spec.ts` — Live external TeX compilation (`auto` → `tectonic`/TeX Live), engine switching (`auto` / `builtin` / explicit external), deduplicated error diagnostics with last-good PDF preservation, and multi-page forward/reverse SyncTeX. Skips gracefully with an explicit reason when no external TeX binary is installed (e.g. TeX-free CI).
 - `frontend/e2e/ai-copilot-ocr.spec.ts` — Zero-Key AI Context Bundle, provider presets, `🔍 Models` auto-detection chips, live selection-aware SSE streaming rewrite → Human-in-the-Loop Diff Modal accept, Vision OCR upload → live KaTeX render → Insert at Cursor, and zero API key persistence (`localStorage` / `sessionStorage`).
 - `frontend/e2e/publication-export.spec.ts` — BibTeX sidebar (OpenAlex search cards, `+ Import`, comment-aware missing/unused audit badges, 1-click `.bib` formatter), Readiness & Export modal (venue budgets, document-order section word counts, clickable TODO jump), and real byte verification of all 6 export formats (arXiv `.tar.gz`/`.zip`/flattened `.tex`, GFM `.md`, standalone printable `.html`, and `git clone`-verified `.bundle`).
+- `frontend/e2e/authoring-toolkit.spec.ts` — Complete authoring toolkit end-to-end: smart project-wide autocomplete (`\cite`, `\ref`, `\input`) + live linter, document-order Outline navigation across `\input` files, global `Ctrl+Shift+F` Project-Wide Search & Replace (current file & project-wide Replace All), Math Symbol Palette insertion, Visual `booktabs` Table Builder (cell preservation on resize + automatic `\usepackage{booktabs}` injection + PDF compile), Live Word Goal Progress Bar, keyboard-driven Command Palette (`Ctrl+K`, arrows, `Escape`, `Enter`), Zen Mode (with auto-exit on Search), state-preserving Dark/Light/Sepia themes, and English / Tiếng Việt UI toggle.
+- `frontend/e2e/templates.spec.ts` — Creates projects from all 8 built-in academic templates via the Dashboard UI and verifies live opening, KaTeX preview (zero KaTeX errors / zero `??` refs), document-order Outline (including Thesis chapter/section hierarchy), and PDF compilation via both `auto` (Tectonic/external TeX) and `builtin` (Rust Fast-PDF).
 
 Optional environment variables: `RUSTLATEX_E2E_PORT` (default `3133`), `RUSTLATEX_E2E_BASE_URL` (attach to an already-running native or Docker server), `RUSTLATEX_E2E_MOCK_HOST` (e.g. `host.docker.internal` when running Flow 7 against Docker), `RUSTLATEX_E2E_FORCE_FRONTEND_BUILD=1` (force a fresh Vite build before launch).
 

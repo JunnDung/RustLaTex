@@ -1,7 +1,9 @@
 const MESSAGES = {
   en: {
+    heroTitle: 'Collaborative LaTeX.<br/>Fast, Lightweight, Forever Free.',
     tagline: 'Blazing-fast, lightweight, 100% open-source collaborative LaTeX IDE built in Rust.',
     mitBadge: 'MIT Open Source · 100% Free',
+    themeLabel: 'Theme',
     newProject: 'New Project',
     importZip: 'Import LaTeX ZIP',
     yourProjects: 'Your Projects',
@@ -64,6 +66,11 @@ const MESSAGES = {
     searchPlaceholder: 'Search across all files…',
     replacePlaceholder: 'Replace with…',
     replaceAllBtn: 'Replace in File',
+    replaceAllProjectBtn: 'Replace All',
+    searchEmptyHint: 'Type to search across all .tex and .bib files.',
+    noMatchesFound: 'No matches found.',
+    resizeBtn: 'Resize',
+    mainLabel: 'Main',
     newFile: 'New File',
     uploadFile: 'Upload',
     setMainFile: 'Set as Main .tex',
@@ -107,8 +114,10 @@ const MESSAGES = {
     revokedBanner: 'Your access to this project was revoked by the owner. Your unsynced local edits remain safely stored in this browser.',
   },
   vi: {
+    heroTitle: 'Soạn thảo LaTeX Cộng tác.<br/>Siêu nhanh, Siêu nhẹ, Miễn phí Trọn đời.',
     tagline: 'Trình soạn thảo LaTeX cộng tác siêu nhanh, siêu nhẹ, 100% mã nguồn mở và miễn phí bằng Rust.',
     mitBadge: 'Mã nguồn mở MIT · Miễn phí 100%',
+    themeLabel: 'Giao diện',
     newProject: 'Tạo dự án mới',
     importZip: 'Nhập tệp ZIP LaTeX',
     yourProjects: 'Dự án của bạn',
@@ -171,6 +180,11 @@ const MESSAGES = {
     searchPlaceholder: 'Tìm trên toàn bộ dự án…',
     replacePlaceholder: 'Thay thế bằng…',
     replaceAllBtn: 'Thay trong tệp',
+    replaceAllProjectBtn: 'Thay toàn dự án',
+    searchEmptyHint: 'Nhập từ khóa để tìm trong tất cả tệp .tex và .bib.',
+    noMatchesFound: 'Không tìm thấy kết quả phù hợp.',
+    resizeBtn: 'Đổi cỡ',
+    mainLabel: 'Tệp chính',
     newFile: 'Tệp mới',
     uploadFile: 'Tải lên',
     setMainFile: 'Đặt làm tệp chính',
@@ -217,6 +231,9 @@ const MESSAGES = {
 
 let currentLang = localStorage.getItem('rustlatex.lang') || 'en';
 if (!MESSAGES[currentLang]) currentLang = 'en';
+if (typeof document !== 'undefined') {
+  document.documentElement.lang = currentLang;
+}
 
 export function getLang() {
   return currentLang;
@@ -226,6 +243,9 @@ export function setLang(lang) {
   if (MESSAGES[lang]) {
     currentLang = lang;
     localStorage.setItem('rustlatex.lang', lang);
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = lang;
+    }
   }
 }
 

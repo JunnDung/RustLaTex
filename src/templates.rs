@@ -632,3 +632,77 @@ State-based and operation-based CRDTs guarantee convergence without central lock
 
 Equation~\ref{eq:cosine} underpins our literature retrieval evaluation discussed in Chapter~\ref{ch:intro}.
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn test_all_8_builtin_templates_are_valid_and_compile_cleanly() {
+        let metas = list_templates();
+        assert_eq!(metas.len(), 8, "Expected exactly 8 built-in templates");
+
+        let mut seen_ids = HashSet::new();
+        for meta in &metas {
+            assert!(seen_ids.insert(meta.id), "Duplicate template id: {}", meta.id);
+            let tpl = get_template(meta.id);
+            assert_eq!(tpl.meta.id, meta.id);
+            assert!(
+                tpl.files.iter().any(|f| f.path == tpl.meta.main_file),
+                "Template '{}' missing main_file '{}'",
+                meta.id,
+                tpl.meta.main_file
+            );
+
+            let mut file_map = HashMap::new();
+            for f in &tpl.files {
+                let text = std::str::from_utf8(f.content).unwrap_or_else(|e| {
+                    panic!("Template '{}' file '{}' is not valid UTF-8: {e}", meta.id, f.path)
+                });
+                assert!(
+                    !text.trim().is_empty(),
+                    "Template '{}' file '{}' must not be empty",
+                    meta.id,
+                    f.path
+                );
+                file_map.insert(f.path.to_string(), f.content.to_vec());
+            }
+
+            // Verify every \input{...} target in main.tex exists in the template
+            let main_src = std::str::from_utf8(file_map.get(tpl.meta.main_file).unwrap()).unwrap();
+            for line in main_src.lines() {
+                if let Some(rest) = line.trim().strip_prefix("\\input{")
+                    && let Some(target) = rest.strip_suffix('}')
+                {
+                    let resolved = file_map.contains_key(target)
+                        || file_map.contains_key(&format!("{target}.tex"));
+                    assert!(
+                        resolved,
+                        "Template '{}' references missing \\input{{{}}}",
+                        meta.id, target
+                    );
+                }
+            }
+
+            let out = crate::latex_pdf::compile_latex_builtin(&file_map, tpl.meta.main_file);
+            assert!(
+                out.succeeded,
+                "Template '{}' failed built-in PDF compile: {:?}",
+                meta.id, out.diagnostics
+            );
+            assert!(
+                out.diagnostics.iter().all(|d| d.severity != "error"),
+                "Template '{}' produced error diagnostics: {:?}",
+                meta.id, out.diagnostics
+            );
+            assert!(out.page_count >= 1, "Template '{}' produced 0 pages", meta.id);
+            let pdf = out.pdf.expect("Expected PDF bytes");
+            assert!(
+                pdf.starts_with(b"%PDF-"),
+                "Template '{}' PDF does not start with %PDF-",
+                meta.id
+            );
+        }
+    }
+}
