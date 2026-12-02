@@ -42,6 +42,28 @@ static RE_MD_CITE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\\cite[a-zA-Z*]*(?:\[[^\]]*\])*\{([^}]+)\}").unwrap());
 static RE_MD_REF: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\\(?:eq)?ref\{([^}]+)\}").unwrap());
+static RE_WORD_SKIP_CMD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\\(?:label|ref|eqref|cite[a-zA-Z*]*|bibliography|bibliographystyle|input|include|includegraphics|begin|end|usepackage|documentclass)(?:\[[^\]]*\])*\{[^}]*\}",
+    )
+    .unwrap()
+});
+static RE_WORD_INLINE_MATH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$[^$]*\$").unwrap());
+static RE_WORD_CMD_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\\[a-zA-Z@]+\*?").unwrap());
+static RE_HTML_LINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\((https?://[^)\s]+)\)").unwrap());
+static RE_HTML_AUTOLINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"&lt;(https?://[^&\s]+)&gt;").unwrap());
+static RE_HTML_CODE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"`([^`]+)`").unwrap());
+static RE_HTML_BOLD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\*\*([^*]+)\*\*").unwrap());
+static RE_HTML_ITALIC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\*([^*\n]+)\*").unwrap());
+static RE_HTML_UNDERLINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"&lt;u&gt;(.*?)&lt;/u&gt;").unwrap());
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ReadinessCheck {
@@ -123,9 +145,120 @@ fn strip_comment_preserve_escaped(line: &str) -> &str {
 }
 
 fn count_prose_words(s: &str) -> usize {
-    s.split_whitespace()
-        .filter(|w| !w.starts_with('\\') && w.chars().any(|c| c.is_alphabetic()))
+    let cleaned = RE_WORD_SKIP_CMD.replace_all(s, " ");
+    let cleaned = RE_WORD_INLINE_MATH.replace_all(&cleaned, " ");
+    let cleaned = RE_WORD_CMD_NAME.replace_all(&cleaned, " ");
+    cleaned
+        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '\''))
+        .filter(|w| w.chars().any(|c| c.is_alphabetic()))
         .count()
+}
+
+/// Counts body prose words in a LaTeX source file (ignoring preamble before `\begin{document}`,
+/// content after `\end{document}`, `%` comments, math spans, and non-prose command arguments,
+/// while preserving words inside formatting commands like `\textbf{...}`).
+pub fn count_latex_prose_words(text: &str) -> usize {
+    let has_doc = text.contains("\\begin{document}");
+    let mut in_doc = !has_doc;
+    let mut in_display_math = false;
+    let mut total = 0usize;
+
+    for raw in text.lines() {
+        let active = strip_comment_preserve_escaped(raw);
+        let t = active.trim();
+        if !in_doc {
+            if let Some(idx) = active.find("\\begin{document}") {
+                in_doc = true;
+                let rest = &active[idx + "\\begin{document}".len()..];
+                total += count_prose_words(rest);
+            }
+            continue;
+        }
+        if let Some(idx) = active.find("\\end{document}") {
+            total += count_prose_words(&active[..idx]);
+            break;
+        }
+        if t.contains("\\begin{equation")
+            || t.contains("\\begin{align")
+            || t.contains("\\begin{gather")
+            || t == "$$"
+            || t.starts_with("\\[")
+        {
+            if !(t.contains("\\end{equation")
+                || t.contains("\\end{align")
+                || t.contains("\\end{gather")
+                || t.contains("\\]"))
+            {
+                in_display_math = true;
+            }
+            continue;
+        }
+        if in_display_math {
+            if t.contains("\\end{equation")
+                || t.contains("\\end{align")
+                || t.contains("\\end{gather")
+                || t == "$$"
+                || t.contains("\\]")
+            {
+                in_display_math = false;
+            }
+            continue;
+        }
+        total += count_prose_words(active);
+    }
+
+    total
+}
+
+fn clean_section_title(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for _ in 0..3 {
+        let next = RE_MD_FMT.replace_all(&s, "$2").to_string();
+        if next == s {
+            break;
+        }
+        s = next;
+    }
+    s.replace("\\&", "&")
+        .replace("\\%", "%")
+        .replace("\\_", "_")
+        .replace("\\$", "$")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn resolve_tex_input(
+    current_file: &str,
+    raw_target: &str,
+    files: &HashMap<String, String>,
+) -> Option<String> {
+    let norm = raw_target
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+    if norm.is_empty() {
+        return None;
+    }
+    if files.contains_key(&norm) {
+        return Some(norm);
+    }
+    let with_ext = format!("{}.tex", norm);
+    if files.contains_key(&with_ext) {
+        return Some(with_ext);
+    }
+    if let Some((parent, _)) = current_file.rsplit_once('/') {
+        let rel = format!("{}/{}", parent, norm);
+        if files.contains_key(&rel) {
+            return Some(rel);
+        }
+        let rel_ext = format!("{}/{}.tex", parent, norm);
+        if files.contains_key(&rel_ext) {
+            return Some(rel_ext);
+        }
+    }
+    None
 }
 
 fn resolve_asset_exists(raw: &str, known: &HashSet<String>) -> bool {
@@ -167,40 +300,91 @@ pub fn analyze_manuscript_readiness(
         venue_limits(venue_opt.unwrap_or("general"));
 
     let known_paths: HashSet<String> = files.iter().map(|f| f.meta.path.clone()).collect();
+    let tex_map: HashMap<String, String> = files
+        .iter()
+        .filter(|f| !f.meta.is_binary && f.meta.path.to_ascii_lowercase().ends_with(".tex"))
+        .map(|f| (f.meta.path.clone(), String::from_utf8_lossy(&f.content).to_string()))
+        .collect();
 
     let mut missing_figures = Vec::new();
     let mut absolute_figure_paths = Vec::new();
     let mut todo_leaks = Vec::new();
-    let mut abstract_words = 0usize;
-    let mut section_words: Vec<SectionWordStat> = Vec::new();
 
-    for f in &files {
-        if f.meta.is_binary || !f.meta.path.to_ascii_lowercase().ends_with(".tex") {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&f.content);
-        let mut in_abstract = false;
-        let mut current_sec: Option<SectionWordStat> = None;
+    // Walk .tex lines in document order starting from main_file (following \input/\include),
+    // then scan any unreferenced .tex files so section word breakdown matches reading order.
+    struct WalkState {
+        in_abstract: bool,
+        current_sec: Option<SectionWordStat>,
+        abstract_words: usize,
+        section_words: Vec<SectionWordStat>,
+        missing_figures: Vec<String>,
+        absolute_figure_paths: Vec<String>,
+        todo_leaks: Vec<TodoLeak>,
+        visited: HashSet<String>,
+    }
+
+    fn walk_tex_file(
+        path: &str,
+        tex_map: &HashMap<String, String>,
+        known_paths: &HashSet<String>,
+        stack: &mut HashSet<String>,
+        ws: &mut WalkState,
+    ) {
+        let Some(text) = tex_map.get(path) else {
+            return;
+        };
+        ws.visited.insert(path.to_string());
+        let has_doc = text.contains("\\begin{document}");
+        let mut in_doc = !has_doc;
 
         for (idx, raw) in text.lines().enumerate() {
             let line_no = idx + 1;
-            if RE_TODO.is_match(raw) && todo_leaks.len() < 40 {
-                todo_leaks.push(TodoLeak {
-                    file: f.meta.path.clone(),
+            if RE_TODO.is_match(raw) && ws.todo_leaks.len() < 40 {
+                ws.todo_leaks.push(TodoLeak {
+                    file: path.to_string(),
                     line: line_no,
                     snippet: raw.trim().chars().take(120).collect(),
                 });
             }
 
             let active = strip_comment_preserve_escaped(raw);
-            if active.contains("\\begin{abstract}") {
-                in_abstract = true;
+            if !in_doc {
+                if active.contains("\\begin{document}") {
+                    in_doc = true;
+                }
+                continue;
             }
-            if in_abstract {
-                abstract_words += count_prose_words(active);
+            if active.contains("\\end{document}") {
+                break;
             }
-            if active.contains("\\end{abstract}") {
-                in_abstract = false;
+
+            // Follow \input / \include inline in document order
+            if let Some(cap) = RE_INPUT.captures(active)
+                && let Some(target_path) = resolve_tex_input(path, &cap[1], tex_map)
+                && !stack.contains(&target_path)
+            {
+                stack.insert(target_path.clone());
+                walk_tex_file(&target_path, tex_map, known_paths, stack, ws);
+                stack.remove(&target_path);
+                continue;
+            }
+
+            if let Some(start_idx) = active.find("\\begin{abstract}") {
+                ws.in_abstract = true;
+                let after = &active[start_idx + "\\begin{abstract}".len()..];
+                if let Some(end_idx) = after.find("\\end{abstract}") {
+                    ws.abstract_words += count_prose_words(&after[..end_idx]);
+                    ws.in_abstract = false;
+                } else {
+                    ws.abstract_words += count_prose_words(after);
+                }
+            } else if ws.in_abstract {
+                if let Some(end_idx) = active.find("\\end{abstract}") {
+                    ws.abstract_words += count_prose_words(&active[..end_idx]);
+                    ws.in_abstract = false;
+                } else {
+                    ws.abstract_words += count_prose_words(active);
+                }
             }
 
             for cap in RE_IMG.captures_iter(active) {
@@ -210,30 +394,70 @@ pub fn analyze_manuscript_readiness(
                     || p.starts_with("D:\\")
                     || p.contains(":\\")
                 {
-                    absolute_figure_paths.push(p.clone());
-                } else if !resolve_asset_exists(&p, &known_paths) {
-                    missing_figures.push(p);
+                    ws.absolute_figure_paths.push(p.clone());
+                } else if !resolve_asset_exists(&p, known_paths) {
+                    ws.missing_figures.push(p);
                 }
             }
 
             if let Some(cap) = RE_SECTION_WORD.captures(active) {
-                if let Some(prev) = current_sec.take() {
-                    section_words.push(prev);
+                if let Some(prev) = ws.current_sec.take() {
+                    ws.section_words.push(prev);
                 }
-                current_sec = Some(SectionWordStat {
-                    file: f.meta.path.clone(),
+                ws.current_sec = Some(SectionWordStat {
+                    file: path.to_string(),
                     line: line_no,
-                    title: cap[2].trim().to_string(),
+                    title: clean_section_title(&cap[2]),
                     words: 0,
                 });
-            } else if let Some(ref mut cur) = current_sec {
+            } else if let Some(ref mut cur) = ws.current_sec {
                 cur.words += count_prose_words(active);
             }
         }
-        if let Some(prev) = current_sec.take() {
-            section_words.push(prev);
+    }
+
+    let mut ws = WalkState {
+        in_abstract: false,
+        current_sec: None,
+        abstract_words: 0,
+        section_words: Vec::new(),
+        missing_figures: Vec::new(),
+        absolute_figure_paths: Vec::new(),
+        todo_leaks: Vec::new(),
+        visited: HashSet::new(),
+    };
+    let mut stack = HashSet::new();
+    if tex_map.contains_key(&project.main_file) {
+        stack.insert(project.main_file.clone());
+        walk_tex_file(&project.main_file, &tex_map, &known_paths, &mut stack, &mut ws);
+        stack.remove(&project.main_file);
+        if let Some(prev) = ws.current_sec.take() {
+            ws.section_words.push(prev);
         }
     }
+
+    // Visit any unreferenced .tex files in deterministic path order
+    let mut remaining: Vec<String> = tex_map
+        .keys()
+        .filter(|p| !ws.visited.contains(*p))
+        .cloned()
+        .collect();
+    remaining.sort();
+    for path in remaining {
+        ws.in_abstract = false;
+        stack.insert(path.clone());
+        walk_tex_file(&path, &tex_map, &known_paths, &mut stack, &mut ws);
+        stack.remove(&path);
+        if let Some(prev) = ws.current_sec.take() {
+            ws.section_words.push(prev);
+        }
+    }
+
+    missing_figures.extend(ws.missing_figures);
+    absolute_figure_paths.extend(ws.absolute_figure_paths);
+    todo_leaks.extend(ws.todo_leaks);
+    let abstract_words = ws.abstract_words;
+    let section_words = ws.section_words;
 
     missing_figures.sort();
     missing_figures.dedup();
@@ -459,11 +683,31 @@ pub async fn get_readiness_report(
 
 // ---------------- Flattening, Comment Stripping & arXiv Packager ----------------
 
-/// Strips TeX comments while preserving escaped `\%` and optional `%!TEX` magic directives.
+/// Strips TeX comments while preserving escaped `\%`, `%!TEX`/`%!BIB` magic directives,
+/// and verbatim/code environments (`verbatim`, `lstlisting`, `minted`).
 pub fn strip_latex_comments(source: &str) -> String {
     let mut out = Vec::new();
+    let mut in_verbatim = false;
     for line in source.lines() {
         let trimmed = line.trim_start();
+        if trimmed.contains("\\begin{verbatim}")
+            || trimmed.contains("\\begin{lstlisting}")
+            || trimmed.contains("\\begin{minted}")
+        {
+            in_verbatim = true;
+            out.push(line.to_string());
+            continue;
+        }
+        if in_verbatim {
+            out.push(line.to_string());
+            if trimmed.contains("\\end{verbatim}")
+                || trimmed.contains("\\end{lstlisting}")
+                || trimmed.contains("\\end{minted}")
+            {
+                in_verbatim = false;
+            }
+            continue;
+        }
         if trimmed.starts_with("%!TEX") || trimmed.starts_with("%!BIB") {
             out.push(line.to_string());
             continue;
@@ -512,24 +756,15 @@ fn flatten_recursive(
     let mut out = Vec::new();
     for line in content.lines() {
         let active = strip_comment_preserve_escaped(line);
-        if let Some(cap) = RE_INPUT.captures(active) {
-            let raw_target = cap[1].trim().replace('\\', "/");
-            let resolved = if files.contains_key(&raw_target) {
-                Some(raw_target)
-            } else if files.contains_key(&format!("{}.tex", raw_target)) {
-                Some(format!("{}.tex", raw_target))
-            } else {
-                None
-            };
-            if let Some(target_path) = resolved
-                && !stack.contains(&target_path)
-            {
-                stack.insert(target_path.clone());
-                included.push(target_path.clone());
-                out.push(flatten_recursive(&target_path, files, stack, included));
-                stack.remove(&target_path);
-                continue;
-            }
+        if let Some(cap) = RE_INPUT.captures(active)
+            && let Some(target_path) = resolve_tex_input(path, &cap[1], files)
+            && !stack.contains(&target_path)
+        {
+            stack.insert(target_path.clone());
+            included.push(target_path.clone());
+            out.push(flatten_recursive(&target_path, files, stack, included));
+            stack.remove(&target_path);
+            continue;
         }
         out.push(line.to_string());
     }
@@ -823,15 +1058,34 @@ fn extract_braced(s: &str, cmd: &str) -> Option<String> {
     None
 }
 
-/// Converts a multi-file LaTeX manuscript into clean GitHub-Flavored Markdown preserving `$...$` math.
+fn extract_optional_bracket(s: &str, env_cmd: &str) -> Option<String> {
+    let idx = s.find(env_cmd)?;
+    let rest = s[idx + env_cmd.len()..].trim_start();
+    let after = rest.strip_prefix('[')?;
+    let end = after.find(']')?;
+    let inner = after[..end].trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner.to_string())
+    }
+}
+
+/// Converts a multi-file LaTeX manuscript into clean GitHub-Flavored Markdown preserving `$...$` and `$$...$$` math.
 pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut title = String::new();
     let mut author = String::new();
     let mut in_doc = false;
     let mut in_math = false;
+    let mut in_align = false;
     let mut in_code = false;
     let mut in_abstract = false;
+    let mut table_row_idx = 0usize;
+
+    let close_table = |table_row_idx: &mut usize| {
+        *table_row_idx = 0;
+    };
 
     for raw in flattened_tex.lines() {
         let active = strip_comment_preserve_escaped(raw);
@@ -855,6 +1109,7 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
         }
 
         if t.contains("\\maketitle") {
+            close_table(&mut table_row_idx);
             if !title.is_empty() {
                 out.push(format!("# {}\n", title));
             }
@@ -865,6 +1120,7 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
         }
 
         if t.contains("\\begin{verbatim}") || t.contains("\\begin{lstlisting}") || t.contains("\\begin{minted}") {
+            close_table(&mut table_row_idx);
             in_code = true;
             out.push("```".to_string());
             continue;
@@ -879,13 +1135,67 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
             continue;
         }
 
-        if t.contains("\\begin{equation") || t.contains("\\begin{align") {
-            in_math = true;
-            out.push("$$".to_string());
+        // Single-line \[ ... \] display math
+        if let Some(rest) = t.strip_prefix("\\[") {
+            close_table(&mut table_row_idx);
+            if let Some(inner) = rest.strip_suffix("\\]") {
+                out.push("$$".to_string());
+                out.push(inner.trim().to_string());
+                out.push("$$\n".to_string());
+            } else {
+                in_math = true;
+                in_align = false;
+                out.push("$$".to_string());
+                if !rest.trim().is_empty() {
+                    out.push(rest.trim().to_string());
+                }
+            }
             continue;
         }
-        if t.contains("\\end{equation") || t.contains("\\end{align") {
+        if in_math && t == "\\]" {
             in_math = false;
+            in_align = false;
+            out.push("$$\n".to_string());
+            continue;
+        }
+
+        if t.contains("\\begin{equation") || t.contains("\\begin{align") || t.contains("\\begin{gather") {
+            close_table(&mut table_row_idx);
+            let is_align = t.contains("\\begin{align");
+            let single_line_end = t.find("\\end{equation")
+                .or_else(|| t.find("\\end{align"))
+                .or_else(|| t.find("\\end{gather"));
+            if let Some(end_pos) = single_line_end {
+                if let Some(start_brace) = t.find('}')
+                    && start_brace < end_pos
+                {
+                    let inner = t[start_brace + 1..end_pos].trim();
+                    out.push("$$".to_string());
+                    if is_align {
+                        out.push("\\begin{aligned}".to_string());
+                        out.push(inner.to_string());
+                        out.push("\\end{aligned}".to_string());
+                    } else {
+                        out.push(inner.to_string());
+                    }
+                    out.push("$$\n".to_string());
+                }
+                continue;
+            }
+            in_math = true;
+            in_align = is_align;
+            out.push("$$".to_string());
+            if in_align {
+                out.push("\\begin{aligned}".to_string());
+            }
+            continue;
+        }
+        if t.contains("\\end{equation") || t.contains("\\end{align") || t.contains("\\end{gather") {
+            in_math = false;
+            if in_align {
+                out.push("\\end{aligned}".to_string());
+                in_align = false;
+            }
             out.push("$$\n".to_string());
             continue;
         }
@@ -897,6 +1207,7 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
         }
 
         if t.contains("\\begin{abstract}") {
+            close_table(&mut table_row_idx);
             in_abstract = true;
             out.push("> **Abstract.**".to_string());
             continue;
@@ -913,27 +1224,89 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
             continue;
         }
 
+        // Academic theorem-like environments & proofs
+        let mut matched_env = false;
+        for (env_name, label) in [
+            ("theorem", "Theorem"),
+            ("lemma", "Lemma"),
+            ("proposition", "Proposition"),
+            ("corollary", "Corollary"),
+            ("definition", "Definition"),
+            ("remark", "Remark"),
+        ] {
+            let open = format!("\\begin{{{}}}", env_name);
+            if t.starts_with(&open) {
+                close_table(&mut table_row_idx);
+                if let Some(opt) = extract_optional_bracket(t, &open) {
+                    out.push(format!("\n**{} ({}).**", label, convert_inline_tex_to_md(&opt)));
+                } else {
+                    out.push(format!("\n**{}.**", label));
+                }
+                matched_env = true;
+                break;
+            }
+        }
+        if matched_env {
+            continue;
+        }
+        if t.starts_with("\\begin{proof}") {
+            close_table(&mut table_row_idx);
+            out.push("\n*Proof.*".to_string());
+            continue;
+        }
+
+        // Algorithmic pseudocode directives
+        if let Some(rest) = t.strip_prefix("\\Require") {
+            out.push(format!("- **Require:** {}", convert_inline_tex_to_md(rest.trim())));
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("\\Ensure") {
+            out.push(format!("- **Ensure:** {}", convert_inline_tex_to_md(rest.trim())));
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("\\State") {
+            out.push(format!("- {}", convert_inline_tex_to_md(rest.trim())));
+            continue;
+        }
+
         if let Some(h) = extract_braced(t, "\\chapter*").or_else(|| extract_braced(t, "\\chapter")) {
+            close_table(&mut table_row_idx);
             out.push(format!("\n# {}\n", convert_inline_tex_to_md(&h)));
             continue;
         }
         if let Some(h) = extract_braced(t, "\\section*").or_else(|| extract_braced(t, "\\section")) {
+            close_table(&mut table_row_idx);
             out.push(format!("\n## {}\n", convert_inline_tex_to_md(&h)));
             continue;
         }
         if let Some(h) = extract_braced(t, "\\subsection*").or_else(|| extract_braced(t, "\\subsection")) {
+            close_table(&mut table_row_idx);
             out.push(format!("\n### {}\n", convert_inline_tex_to_md(&h)));
             continue;
         }
         if let Some(h) =
             extract_braced(t, "\\subsubsection*").or_else(|| extract_braced(t, "\\subsubsection"))
         {
+            close_table(&mut table_row_idx);
             out.push(format!("\n#### {}\n", convert_inline_tex_to_md(&h)));
             continue;
         }
 
+        if let Some(cap) = RE_IMG.captures(t) {
+            close_table(&mut table_row_idx);
+            let path = cap[1].trim();
+            out.push(format!("![Figure]({})", path));
+            continue;
+        }
+
         if let Some(rest) = t.strip_prefix("\\item") {
+            close_table(&mut table_row_idx);
             out.push(format!("- {}", convert_inline_tex_to_md(rest.trim())));
+            continue;
+        }
+
+        if t.starts_with("\\begin{tabular") || t.starts_with("\\end{tabular") || t.starts_with("\\end{table") {
+            close_table(&mut table_row_idx);
             continue;
         }
 
@@ -947,11 +1320,13 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
             || t.starts_with("\\toprule")
             || t.starts_with("\\midrule")
             || t.starts_with("\\bottomrule")
+            || t.starts_with("\\hline")
         {
             continue;
         }
 
         if let Some(cap) = extract_braced(t, "\\caption") {
+            close_table(&mut table_row_idx);
             out.push(format!("*{}*\n", convert_inline_tex_to_md(&cap)));
             continue;
         }
@@ -963,9 +1338,15 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
                 .map(|c| convert_inline_tex_to_md(c.trim()))
                 .collect();
             out.push(format!("| {} |", cells.join(" | ")));
+            if table_row_idx == 0 {
+                let sep: Vec<&str> = cells.iter().map(|_| "---").collect();
+                out.push(format!("| {} |", sep.join(" | ")));
+            }
+            table_row_idx += 1;
             continue;
         }
 
+        close_table(&mut table_row_idx);
         if t.is_empty() {
             out.push(String::new());
         } else {
@@ -973,7 +1354,18 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
         }
     }
 
-    format!("{}\n", out.join("\n").trim())
+    // Collapse runs of >1 blank line for crisp GFM output
+    let mut compact: Vec<String> = Vec::with_capacity(out.len());
+    let mut prev_blank = false;
+    for chunk in out.join("\n").lines() {
+        let blank = chunk.trim().is_empty();
+        if blank && prev_blank {
+            continue;
+        }
+        compact.push(chunk.to_string());
+        prev_blank = blank;
+    }
+    format!("{}\n", compact.join("\n").trim())
 }
 
 pub async fn export_markdown(
@@ -1013,6 +1405,237 @@ pub async fn export_markdown(
     Ok(resp)
 }
 
+/// Renders inline Markdown formatting (`**bold**`, `*italic*`, `` `code` ``, links, `<u>`)
+/// to safe HTML while protecting `$...$` math spans from markdown emphasis mangling.
+fn render_inline_md_to_html(line: &str) -> String {
+    // Split line into alternating prose and `$...$` inline math segments
+    let mut result = String::with_capacity(line.len() + 16);
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+
+    let format_prose = |prose: &str| -> String {
+        let mut s = html_escape(prose);
+        s = RE_HTML_UNDERLINE.replace_all(&s, "<u>$1</u>").to_string();
+        s = RE_HTML_CODE.replace_all(&s, "<code>$1</code>").to_string();
+        s = RE_HTML_LINK
+            .replace_all(&s, "<a href=\"$2\" rel=\"noopener noreferrer\">$1</a>")
+            .to_string();
+        s = RE_HTML_AUTOLINK
+            .replace_all(&s, "<a href=\"$1\" rel=\"noopener noreferrer\">$1</a>")
+            .to_string();
+        s = RE_HTML_BOLD.replace_all(&s, "<strong>$1</strong>").to_string();
+        s = RE_HTML_ITALIC.replace_all(&s, "<em>$1</em>").to_string();
+        s
+    };
+
+    while i < bytes.len() {
+        if bytes[i] == b'$'
+            && (i == 0 || bytes[i - 1] != b'\\')
+            && let Some(rel_end) = line[i + 1..].find('$')
+        {
+            let end = i + 1 + rel_end;
+            if end > i + 1 {
+                result.push_str(&format_prose(&line[seg_start..i]));
+                result.push_str("<span class=\"math-inline\">");
+                result.push_str(&html_escape(&line[i..=end]));
+                result.push_str("</span>");
+                i = end + 1;
+                seg_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if seg_start < line.len() {
+        result.push_str(&format_prose(&line[seg_start..]));
+    }
+    result
+}
+
+fn is_md_table_separator(line: &str) -> bool {
+    let t = line.trim();
+    if !(t.starts_with('|') && t.ends_with('|')) {
+        return false;
+    }
+    let inner = &t[1..t.len() - 1];
+    let cells: Vec<&str> = inner.split('|').map(str::trim).collect();
+    !cells.is_empty()
+        && cells
+            .iter()
+            .all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':'))
+}
+
+fn parse_md_table_cells(line: &str) -> Vec<&str> {
+    let t = line.trim();
+    let inner = t
+        .strip_prefix('|')
+        .unwrap_or(t)
+        .strip_suffix('|')
+        .unwrap_or(t);
+    inner.split('|').map(str::trim).collect()
+}
+
+/// Converts exported GitHub-Flavored Markdown into clean, semantic standalone HTML.
+pub fn render_markdown_to_html(md: &str) -> String {
+    let mut body = String::new();
+    let lines: Vec<&str> = md.lines().collect();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        // Fenced code blocks ```
+        if trimmed.starts_with("```") {
+            i += 1;
+            let mut code_lines = Vec::new();
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                code_lines.push(html_escape(lines[i]));
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            body.push_str(&format!("<pre><code>{}</code></pre>\n", code_lines.join("\n")));
+            continue;
+        }
+
+        // Display math blocks $$ ... $$
+        if trimmed == "$$" {
+            i += 1;
+            let mut math_lines = Vec::new();
+            while i < lines.len() && lines[i].trim() != "$$" {
+                math_lines.push(html_escape(lines[i]));
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            body.push_str(&format!(
+                "<div class=\"math-block\">$$\n{}\n$$</div>\n",
+                math_lines.join("\n")
+            ));
+            continue;
+        }
+
+        // Headings
+        if let Some(h) = trimmed.strip_prefix("# ") {
+            body.push_str(&format!("<h1>{}</h1>\n", render_inline_md_to_html(h)));
+            i += 1;
+            continue;
+        }
+        if let Some(h) = trimmed.strip_prefix("## ") {
+            body.push_str(&format!("<h2>{}</h2>\n", render_inline_md_to_html(h)));
+            i += 1;
+            continue;
+        }
+        if let Some(h) = trimmed.strip_prefix("### ") {
+            body.push_str(&format!("<h3>{}</h3>\n", render_inline_md_to_html(h)));
+            i += 1;
+            continue;
+        }
+        if let Some(h) = trimmed.strip_prefix("#### ") {
+            body.push_str(&format!("<h4>{}</h4>\n", render_inline_md_to_html(h)));
+            i += 1;
+            continue;
+        }
+
+        // Grouped blockquotes
+        if trimmed.starts_with("> ") || trimmed == ">" {
+            let mut q_lines = Vec::new();
+            while i < lines.len() {
+                let qt = lines[i].trim();
+                if let Some(rest) = qt.strip_prefix("> ") {
+                    q_lines.push(format!("<p>{}</p>", render_inline_md_to_html(rest)));
+                    i += 1;
+                } else if qt == ">" {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            body.push_str(&format!("<blockquote>\n{}\n</blockquote>\n", q_lines.join("\n")));
+            continue;
+        }
+
+        // Grouped unordered lists
+        if trimmed.starts_with("- ") {
+            let mut items = Vec::new();
+            while i < lines.len() {
+                if let Some(li) = lines[i].trim().strip_prefix("- ") {
+                    items.push(format!("  <li>{}</li>", render_inline_md_to_html(li)));
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            body.push_str(&format!("<ul>\n{}\n</ul>\n", items.join("\n")));
+            continue;
+        }
+
+        // GFM tables
+        if trimmed.starts_with('|') && trimmed.ends_with('|') {
+            let mut table_lines = Vec::new();
+            while i < lines.len() {
+                let lt = lines[i].trim();
+                if lt.starts_with('|') && lt.ends_with('|') {
+                    table_lines.push(lt);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if !table_lines.is_empty() {
+                body.push_str("<table>\n");
+                let has_sep = table_lines.len() >= 2 && is_md_table_separator(table_lines[1]);
+                if has_sep {
+                    let headers = parse_md_table_cells(table_lines[0]);
+                    body.push_str("  <thead><tr>");
+                    for cell in headers {
+                        body.push_str(&format!("<th>{}</th>", render_inline_md_to_html(cell)));
+                    }
+                    body.push_str("</tr></thead>\n  <tbody>\n");
+                    for row in &table_lines[2..] {
+                        if is_md_table_separator(row) {
+                            continue;
+                        }
+                        body.push_str("    <tr>");
+                        for cell in parse_md_table_cells(row) {
+                            body.push_str(&format!("<td>{}</td>", render_inline_md_to_html(cell)));
+                        }
+                        body.push_str("</tr>\n");
+                    }
+                    body.push_str("  </tbody>\n");
+                } else {
+                    body.push_str("  <tbody>\n");
+                    for row in &table_lines {
+                        body.push_str("    <tr>");
+                        for cell in parse_md_table_cells(row) {
+                            body.push_str(&format!("<td>{}</td>", render_inline_md_to_html(cell)));
+                        }
+                        body.push_str("</tr>\n");
+                    }
+                    body.push_str("  </tbody>\n");
+                }
+                body.push_str("</table>\n");
+            }
+            continue;
+        }
+
+        // Regular paragraph line
+        body.push_str(&format!("<p>{}</p>\n", render_inline_md_to_html(trimmed)));
+        i += 1;
+    }
+
+    body
+}
+
 pub async fn export_standalone_html(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1037,26 +1660,7 @@ pub async fn export_standalone_html(
         .collect();
     let (flat, _) = flatten_latex_source(&project.main_file, &text_map, true);
     let md = convert_latex_to_markdown(&flat);
-
-    let mut body_html = String::new();
-    for line in md.lines() {
-        let esc_line = html_escape(line);
-        if let Some(h) = esc_line.strip_prefix("# ") {
-            body_html.push_str(&format!("<h1>{}</h1>\n", h));
-        } else if let Some(h) = esc_line.strip_prefix("## ") {
-            body_html.push_str(&format!("<h2>{}</h2>\n", h));
-        } else if let Some(h) = esc_line.strip_prefix("### ") {
-            body_html.push_str(&format!("<h3>{}</h3>\n", h));
-        } else if let Some(h) = esc_line.strip_prefix("#### ") {
-            body_html.push_str(&format!("<h4>{}</h4>\n", h));
-        } else if let Some(q_line) = esc_line.strip_prefix("&gt; ") {
-            body_html.push_str(&format!("<blockquote>{}</blockquote>\n", q_line));
-        } else if let Some(li) = esc_line.strip_prefix("- ") {
-            body_html.push_str(&format!("<li>{}</li>\n", li));
-        } else if !esc_line.trim().is_empty() {
-            body_html.push_str(&format!("<p>{}</p>\n", esc_line));
-        }
-    }
+    let body_html = render_markdown_to_html(&md);
 
     let html = format!(
         r#"<!DOCTYPE html>
@@ -1069,8 +1673,19 @@ pub async fn export_standalone_html(
   body {{ max-width: 780px; margin: 40px auto; padding: 0 24px; font-family: Georgia, "Times New Roman", serif; line-height: 1.68; color: #111827; background: #fff; }}
   h1 {{ font-size: 26px; border-bottom: 1px solid #e5e7eb; padding-bottom: 10px; }}
   h2 {{ font-size: 19px; margin-top: 28px; }}
-  blockquote {{ border-left: 3px solid #10b981; padding-left: 14px; color: #374151; margin: 14px 0; }}
+  h3 {{ font-size: 16px; margin-top: 20px; }}
+  blockquote {{ border-left: 3px solid #10b981; padding: 6px 14px; color: #374151; background: #f9fafb; margin: 14px 0; }}
+  blockquote p {{ margin: 4px 0; }}
+  ul {{ padding-left: 22px; }}
+  li {{ margin: 4px 0; }}
+  table {{ width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px; }}
+  th, td {{ border: 1px solid #d1d5db; padding: 6px 10px; text-align: left; }}
+  thead th {{ background: #f3f4f6; font-weight: 700; }}
+  pre {{ padding: 12px; overflow-x: auto; }}
   code, pre {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #f3f4f6; border-radius: 4px; }}
+  code {{ padding: 1px 4px; font-size: 0.92em; }}
+  .math-block {{ margin: 14px 0; padding: 10px 14px; background: #f8fafc; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-x: auto; }}
+  .math-inline {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
   @media print {{ body {{ margin: 0; max-width: none; }} }}
 </style>
 </head>
@@ -1140,4 +1755,109 @@ pub fn readiness_summary_json(report: &ReadinessReport) -> serde_json::Value {
         "unresolved_comments": report.unresolved_comments,
         "checks": report.checks,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_flatten_handles_dot_slash_nested_inputs_and_preserves_tex_magic_and_verbatim() {
+        let mut files = HashMap::new();
+        files.insert(
+            "main.tex".into(),
+            "%!TEX program = xelatex\n\\documentclass{article}\n\\begin{document}\n% secret note\n\\input{./sections/intro}\n\\begin{verbatim}\nprintf(\"100% verbatim % comment\");\n\\end{verbatim}\nAchieves 98.5\\% accuracy % inline note\n\\end{document}\n".into(),
+        );
+        files.insert(
+            "sections/intro.tex".into(),
+            "\\section{Intro}\n\\include{sub}\n".into(),
+        );
+        files.insert(
+            "sections/sub.tex".into(),
+            "Nested content here.\n".into(),
+        );
+
+        let (flat, inlined) = flatten_latex_source("main.tex", &files, true);
+        assert_eq!(inlined, vec!["sections/intro.tex", "sections/sub.tex"]);
+        assert!(flat.contains("%!TEX program = xelatex"));
+        assert!(flat.contains("\\section{Intro}"));
+        assert!(flat.contains("Nested content here."));
+        assert!(flat.contains("printf(\"100% verbatim % comment\");"));
+        assert!(flat.contains("Achieves 98.5\\% accuracy"));
+        assert!(!flat.contains("secret note"));
+        assert!(!flat.contains("inline note"));
+    }
+
+    #[test]
+    fn test_markdown_and_html_preserve_math_gfm_tables_and_formatting() {
+        let tex = r#"\documentclass{article}
+\title{Sparse Optimization}
+\author{Alice \\ Open Lab}
+\begin{document}
+\maketitle
+\begin{abstract}
+We optimize $x_i * y_j$ with \textbf{strong} bounds.
+\end{abstract}
+\section{Method \& Proofs}
+\begin{theorem}[Convergence]
+Always converges.
+\end{theorem}
+\begin{align}
+a &= b + c \\
+d &= e
+\end{align}
+\begin{table}[h]
+\begin{tabular}{lr}
+\toprule
+Method & Latency (ms) \\
+\midrule
+Baseline & 310 \\
+RustLaTex & \textbf{3} \\
+\bottomrule
+\end{tabular}
+\end{table}
+\begin{itemize}
+  \item First \emph{bullet} item
+  \item Second item
+\end{itemize}
+\end{document}
+"#;
+        let md = convert_latex_to_markdown(tex);
+        assert!(md.contains("# Sparse Optimization"));
+        assert!(md.contains("## Method & Proofs"));
+        assert!(md.contains("**Theorem (Convergence).**"));
+        assert!(md.contains("$$\n\\begin{aligned}\na &= b + c \\\\\nd &= e\n\\end{aligned}\n$$"));
+        assert!(md.contains("| Method | Latency (ms) |\n| --- | --- |\n| Baseline | 310 |"));
+        assert!(md.contains("$x_i * y_j$"));
+
+        let html = render_markdown_to_html(&md);
+        assert!(html.contains("<h1>Sparse Optimization</h1>"));
+        assert!(html.contains("<h2>Method &amp; Proofs</h2>"));
+        assert!(html.contains("<blockquote>"));
+        assert!(html.contains("<span class=\"math-inline\">$x_i * y_j$</span>"));
+        assert!(html.contains("<strong>strong</strong>"));
+        assert!(html.contains("<table>"));
+        assert!(html.contains("<thead><tr><th>Method</th><th>Latency (ms)</th></tr></thead>"));
+        assert!(html.contains("<td><strong>3</strong></td>"));
+        assert!(html.contains("<ul>\n  <li>First <em>bullet</em> item</li>"));
+        assert!(html.contains("<div class=\"math-block\">$$"));
+        // Must not leak raw markdown asterisks or pipe tables
+        assert!(!html.contains("<p>| Method"));
+        assert!(!html.contains("**strong**"));
+    }
+
+    #[test]
+    fn test_count_latex_prose_words_ignores_preamble_and_counts_formatted_words() {
+        let tex = r#"\documentclass{article}
+\usepackage{amsmath}
+\title{Ignored Preamble Title Words}
+\begin{document}
+\section{Introduction}
+We present \textbf{RustLaTex}, a fast editor \cite{lamport1994latex} with $E = mc^2$.
+% comment words ignored
+\end{document}
+"#;
+        // Body prose words: Introduction (1) + We present RustLaTex a fast editor with (7) = 8
+        assert_eq!(count_latex_prose_words(tex), 8);
+    }
 }

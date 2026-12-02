@@ -28,13 +28,16 @@ use crate::{
         require_project_owner,
     },
     bibtex::{
-        append_bibtex_entry_to_project, parse_arxiv_atom, parse_crossref_json, query_openalex,
+        append_bibtex_entry_to_project, parse_bibtex_entries, query_openalex,
+        resolve_citation_query,
     },
     build::{resolve_engine, run_isolated_compile},
     db::{Member, now_iso},
-    export::{analyze_manuscript_readiness, build_arxiv_package, readiness_summary_json},
+    export::{
+        analyze_manuscript_readiness, build_arxiv_package, count_latex_prose_words,
+        readiness_summary_json,
+    },
     files::{MAX_SINGLE_FILE_BYTES, detect_file_type, normalize_project_path},
-    shared_http_client,
 };
 
 static RE_OUTLINE_SEC: LazyLock<Regex> = LazyLock::new(|| {
@@ -44,14 +47,7 @@ static RE_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\label\{([^}]+
 static RE_REF: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\\(?:eq)?ref\{([^}]+)\}").unwrap());
 static RE_CITE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\\cite(?:\[[^\]]*\])?\{([^}]+)\}").unwrap());
-static RE_BIB_KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"@\w+\s*\{\s*([^,\s]+)\s*,").unwrap());
-static RE_ARXIV_ID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:arxiv[:/\s]+|arxiv\.org/(?:abs|pdf)/)?(\d{4}\.\d{4,5})(?:v\d+)?").unwrap()
-});
-static RE_DOI_ID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(10\.\d{4,9}/[^\s\}]+)").unwrap());
+    LazyLock::new(|| Regex::new(r"\\cite[a-zA-Z*]*(?:\[[^\]]*\])*\{([^}]+)\}").unwrap());
 
 // ---------------- Project-Wide Search ----------------
 
@@ -177,14 +173,15 @@ pub fn analyze_project_structure(state: &AppState, project_id: &str) -> Result<P
         let text = String::from_utf8_lossy(&f.content);
         let low = f.meta.path.to_ascii_lowercase();
         if low.ends_with(".bib") {
-            for cap in RE_BIB_KEY.captures_iter(&text) {
-                bib_keys.insert(cap[1].trim().to_string());
+            for entry in parse_bibtex_entries(&text) {
+                bib_keys.insert(entry.key);
             }
             continue;
         }
         if !low.ends_with(".tex") {
             continue;
         }
+        total_words += count_latex_prose_words(&text);
         for (idx, raw) in text.lines().enumerate() {
             let active = strip_tex_comment(raw);
             if let Some(cap) = RE_OUTLINE_SEC.captures(active) {
@@ -204,12 +201,6 @@ pub fn analyze_project_structure(state: &AppState, project_id: &str) -> Result<P
             for cap in RE_CITE.captures_iter(active) {
                 for k in cap[1].split(',').map(str::trim).filter(|k| !k.is_empty()) {
                     cites.insert(k.to_string());
-                }
-            }
-            // Approximate word count for non-command prose words
-            for word in active.split_whitespace() {
-                if !word.starts_with('\\') && word.chars().any(|c| c.is_alphabetic()) {
-                    total_words += 1;
                 }
             }
         }
@@ -3170,57 +3161,7 @@ async fn execute_mcp_tool(
                     "Denied (read-only)".to_string(),
                 ));
             }
-            let client = shared_http_client()?;
-
-            let res = if let Some(cap) = RE_ARXIV_ID.captures(q) {
-                let id = cap[1].to_string();
-                match client
-                    .get(format!("https://export.arxiv.org/api/query?id_list={}", id))
-                    .timeout(Duration::from_secs(8))
-                    .send()
-                    .await
-                {
-                    Ok(resp) if resp.status().is_success() => {
-                        let xml = resp.text().await.unwrap_or_default();
-                        parse_arxiv_atom(&id, &xml)
-                    }
-                    Ok(resp) => Err(ApiError::bad_request(format!(
-                        "arXiv API returned HTTP {}",
-                        resp.status()
-                    ))),
-                    Err(e) => Err(ApiError::bad_request(format!("Could not reach arXiv API: {e}"))),
-                }
-            } else if let Some(cap) = RE_DOI_ID.captures(q) {
-                let doi = cap[1].trim_end_matches(&['.', ',', ';'][..]).to_string();
-                match client
-                    .get(format!("https://api.crossref.org/works/{}", doi))
-                    .timeout(Duration::from_secs(8))
-                    .send()
-                    .await
-                {
-                    Ok(resp) if resp.status().is_success() => {
-                        let data: Value = resp.json().await.unwrap_or(Value::Null);
-                        parse_crossref_json(&doi, &data)
-                    }
-                    Ok(resp) => Err(ApiError::not_found(format!(
-                        "DOI '{}' not found (HTTP {})",
-                        doi,
-                        resp.status()
-                    ))),
-                    Err(e) => Err(ApiError::bad_request(format!(
-                        "Could not reach Crossref DOI API: {e}"
-                    ))),
-                }
-            } else {
-                // Fallback to OpenAlex natural-language lookup
-                match query_openalex(q, 1).await {
-                    Ok(mut list) => list
-                        .drain(..)
-                        .next()
-                        .ok_or_else(|| ApiError::not_found("No matching paper found on OpenAlex")),
-                    Err(e) => Err(e),
-                }
-            };
+            let res = resolve_citation_query(q).await;
 
             match res {
                 Ok(cite) => {

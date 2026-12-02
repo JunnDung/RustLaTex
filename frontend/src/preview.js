@@ -60,35 +60,165 @@ export function renderMathSnippetHtml(tex, displayMode, macros = {}) {
   return renderKatexSafe(tex, displayMode, macros);
 }
 
+function parseBibFieldsBalanced(body) {
+  const fields = {};
+  let i = 0;
+  const len = body.length;
+  while (i < len) {
+    while (i < len && /[\s,]/.test(body[i])) i++;
+    if (i >= len) break;
+    if (body[i] === '%') {
+      while (i < len && body[i] !== '\n') i++;
+      continue;
+    }
+    const nameStart = i;
+    while (i < len && /[a-zA-Z0-9_-]/.test(body[i])) i++;
+    if (i === nameStart) {
+      i++;
+      continue;
+    }
+    const fname = body.slice(nameStart, i).toLowerCase();
+    while (i < len && /\s/.test(body[i])) i++;
+    if (i >= len || body[i] !== '=') {
+      while (i < len && body[i] !== ',') i++;
+      continue;
+    }
+    i++; // '='
+    while (i < len && /\s/.test(body[i])) i++;
+    if (i >= len) break;
+
+    const parts = [];
+    while (i < len) {
+      while (i < len && /\s/.test(body[i])) i++;
+      if (i >= len || body[i] === ',') break;
+      if (body[i] === '{') {
+        i++;
+        const start = i;
+        let depth = 1;
+        while (i < len && depth > 0) {
+          if (body[i] === '\\' && i + 1 < len) {
+            i += 2;
+            continue;
+          }
+          if (body[i] === '{') depth++;
+          else if (body[i] === '}') {
+            depth--;
+            if (depth === 0) break;
+          }
+          i++;
+        }
+        parts.push(body.slice(start, i));
+        if (i < len && body[i] === '}') i++;
+      } else if (body[i] === '"') {
+        i++;
+        const start = i;
+        let depth = 0;
+        while (i < len) {
+          if (body[i] === '\\' && i + 1 < len) {
+            i += 2;
+            continue;
+          }
+          if (body[i] === '{') depth++;
+          else if (body[i] === '}') depth = Math.max(0, depth - 1);
+          else if (body[i] === '"' && depth === 0) break;
+          i++;
+        }
+        parts.push(body.slice(start, i));
+        if (i < len && body[i] === '"') i++;
+      } else {
+        const start = i;
+        while (i < len && body[i] !== ',' && body[i] !== '#' && body[i] !== '}') i++;
+        const tok = body.slice(start, i).trim();
+        if (tok) parts.push(tok);
+      }
+      while (i < len && /\s/.test(body[i])) i++;
+      if (i < len && body[i] === '#') {
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (fname) {
+      fields[fname] = parts.join('').replace(/\s+/g, ' ').replace(/[{}]/g, '').trim();
+    }
+  }
+  return fields;
+}
+
 export function parseBibEntries(filesContentMap) {
   const entries = [];
   const byKey = new Map();
-  const entryRe = /@(\w+)\s*\{\s*([^,\s]+)\s*,([\s\S]*?)\n\s*\}/g;
-  const fieldRe = /(\w+)\s*=\s*(?:\{((?:[^{}]|\{[^{}]*\})*)\}|"([^"]*)")/gi;
+  const duplicateKeys = new Set();
 
   for (const [path, text] of Object.entries(filesContentMap)) {
     if (!path.toLowerCase().endsWith('.bib')) continue;
-    let m;
-    while ((m = entryRe.exec(text)) !== null) {
-      const type = m[1].toLowerCase();
-      const key = m[2].trim();
-      const body = m[3];
-      const item = { type, key, file: path, author: '', title: '', venue: '', year: '' };
-      let fm;
-      while ((fm = fieldRe.exec(body)) !== null) {
-        const fname = fm[1].toLowerCase();
-        const fval = (fm[2] ?? fm[3] ?? '').replace(/\s+/g, ' ').replace(/[{}]/g, '').trim();
-        if (fname === 'author') item.author = fval;
-        else if (fname === 'title') item.title = fval;
-        else if ((fname === 'journal' || fname === 'booktitle' || fname === 'publisher') && !item.venue) {
-          item.venue = fval;
-        } else if (fname === 'year') item.year = fval;
+    let i = 0;
+    const len = text.length;
+    while (i < len) {
+      if (text[i] === '%') {
+        while (i < len && text[i] !== '\n') i++;
+        continue;
       }
+      if (text[i] !== '@') {
+        i++;
+        continue;
+      }
+      i++; // '@'
+      const typeStart = i;
+      while (i < len && /[a-zA-Z]/.test(text[i])) i++;
+      if (i === typeStart) continue;
+      const type = text.slice(typeStart, i).toLowerCase();
+      while (i < len && /\s/.test(text[i])) i++;
+      if (i >= len || (text[i] !== '{' && text[i] !== '(')) continue;
+      const openDelim = text[i];
+      const closeDelim = openDelim === '{' ? '}' : ')';
+      i++;
+      const start = i;
+      let depth = 1;
+      let inQuotes = false;
+      while (i < len && depth > 0) {
+        if (text[i] === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (text[i] === '"' && depth === 1) {
+          inQuotes = !inQuotes;
+          i++;
+          continue;
+        }
+        if (!inQuotes) {
+          if (text[i] === openDelim) depth++;
+          else if (text[i] === closeDelim) {
+            depth--;
+            if (depth === 0) break;
+          }
+        }
+        i++;
+      }
+      const inner = text.slice(start, i);
+      if (i < len && text[i] === closeDelim) i++;
+      if (type === 'comment' || type === 'preamble' || type === 'string') continue;
+
+      const commaIdx = inner.indexOf(',');
+      if (commaIdx < 0) continue;
+      const key = inner.slice(0, commaIdx).trim();
+      if (!key || /\s/.test(key)) continue;
+      const fields = parseBibFieldsBalanced(inner.slice(commaIdx + 1));
+      const item = {
+        type,
+        key,
+        file: path,
+        author: fields.author || '',
+        title: fields.title || '',
+        venue: fields.journal || fields.booktitle || fields.publisher || '',
+        year: fields.year || '',
+      };
+      if (byKey.has(key)) duplicateKeys.add(key);
       entries.push(item);
       byKey.set(key, item);
     }
   }
-  return { entries, byKey };
+  return { entries, byKey, duplicateKeys: Array.from(duplicateKeys).sort() };
 }
 
 export function extractProjectOutlineAndLabels(filesContentMap) {

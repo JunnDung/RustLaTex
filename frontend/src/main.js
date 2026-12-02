@@ -1816,7 +1816,7 @@ async function renderWorkspace(projectId) {
     }
 
     if (state.sidebarTab === 'bibtex') {
-      const { entries } = parseBibEntries(state.filesContentMap);
+      const { entries, duplicateKeys = [] } = parseBibEntries(state.filesContentMap);
       head.innerHTML = `
         <span>${esc(t('tabBibtex'))}</span>
         <div style="display:flex;gap:4px">
@@ -1853,12 +1853,25 @@ async function renderWorkspace(projectId) {
           }
         };
       }
-      // Live project-wide citation audit (missing in .bib vs unused in .bib)
+      // Live project-wide citation audit (missing in .bib vs unused in .bib, ignoring % comments)
+      const stripTexLineComment = (line) => {
+        for (let i = 0; i < line.length; i++) {
+          if (line[i] === '%') {
+            let bs = 0;
+            for (let j = i - 1; j >= 0 && line[j] === '\\'; j--) bs++;
+            if (bs % 2 === 0) return line.slice(0, i);
+          }
+        }
+        return line;
+      };
       const citedKeys = new Set();
       for (const [p, txt] of Object.entries(state.filesContentMap)) {
         if (!p.toLowerCase().endsWith('.tex')) continue;
-        for (const m of txt.matchAll(/\\cite[a-zA-Z*]*(?:\[[^\]]*\])*\{([^}]+)\}/g)) {
-          m[1].split(',').map((k) => k.trim()).filter(Boolean).forEach((k) => citedKeys.add(k));
+        for (const rawLine of txt.split('\n')) {
+          const active = stripTexLineComment(rawLine);
+          for (const m of active.matchAll(/\\cite[a-zA-Z*]*(?:\[[^\]]*\])*\{([^}]+)\}/g)) {
+            m[1].split(',').map((k) => k.trim()).filter(Boolean).forEach((k) => citedKeys.add(k));
+          }
         }
       }
       const bibKeySet = new Set(entries.map((e) => e.key));
@@ -1877,7 +1890,7 @@ async function renderWorkspace(projectId) {
                   (p, idx) => `
                 <div class="openalex-card">
                   <div style="font-size:11.8px;font-weight:600;line-height:1.3">${esc(p.title)}</div>
-                  <div style="font-size:10.8px;color:var(--text-muted)">${esc(p.author.split(' and ').slice(0, 3).join(', '))}${p.author.includes(' and ') ? '' : ''} · ${esc(p.year)}${p.venue ? ` · ${esc(p.venue)}` : ''}</div>
+                  <div style="font-size:10.8px;color:var(--text-muted)">${esc(p.author.split(' and ').slice(0, 3).join(', '))}${p.author.split(' and ').length > 3 ? ' et al.' : ''} · ${esc(p.year)}${p.venue ? ` · ${esc(p.venue)}` : ''}</div>
                   <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-top:2px">
                     <span class="badge" style="font-size:10px;padding:0 5px">${p.cited_by_count != null ? `★ ${p.cited_by_count} cites` : esc(p.source)}</span>
                     <div style="display:flex;gap:4px">
@@ -1905,9 +1918,10 @@ async function renderWorkspace(projectId) {
             : ''
         }
         ${
-          missingKeys.length > 0 || unusedKeys.length > 0
+          missingKeys.length > 0 || unusedKeys.length > 0 || duplicateKeys.length > 0
             ? `<div class="mcp-chip-grid" style="margin-bottom:8px">
                 ${missingKeys.length > 0 ? `<span class="badge red" title="${esc(missingKeys.join(', '))}">⚠ ${missingKeys.length} missing</span>` : ''}
+                ${duplicateKeys.length > 0 ? `<span class="badge red" title="${esc(duplicateKeys.join(', '))}">⚠ ${duplicateKeys.length} duplicate</span>` : ''}
                 ${unusedKeys.length > 0 ? `<span class="badge amber" title="${esc(unusedKeys.join(', '))}">ℹ ${unusedKeys.length} unused</span>` : ''}
               </div>`
             : ''

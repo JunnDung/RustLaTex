@@ -179,11 +179,28 @@ Open **⚡ MCP & Git** in the top toolbar (or the **🤖 AI & MCP** sidebar) to 
 
 ## Publication Readiness, OpenAlex Literature Search & Multi-Format Export
 
-- **OpenAlex Academic Paper Search (`src/bibtex.rs`)**: Search 250M+ peer-reviewed papers by title, topic, or author directly in the **📚 BibTeX** sidebar (free, zero API key, CC0 metadata with citation counts & OA links) alongside DOI/arXiv fetch, missing/unused citation audit badges, and 1-click `.bib` formatting.
-- **Publication Readiness & arXiv Packager (`src/export.rs`)**: Open **📊 Readiness & Export** in the top bar for a live **0–100 submission score** against venue budgets (**NeurIPS 9p**, **ICML 8p**, **ICLR 10p**, **IEEE 6p**, **ACM 10p**, **Thesis**), section word-count breakdown, clickable TODO/comment-leak warnings, and 1-click downloads:
-  - **arXiv `.tar.gz` / `.zip` / Flattened `.tex`** (recursively inlines `\input`/`\include`, safely strips `%` comments while preserving `\%` and `%!TEX`, excludes auxiliary junk files).
-  - **Clean GitHub-Flavored Markdown (`.md`)** preserving `$...$` / `$$...$$` math and headings.
-  - **Standalone Printable HTML (`.html`)** and native cloneable **Git `.bundle`**.
+- **OpenAlex Academic Paper Search (`src/bibtex.rs`)**: Search 250M+ peer-reviewed papers by title, topic, or author directly in the **📚 BibTeX** sidebar (free, zero API key, CC0 metadata with citation counts & OA links; uses OpenAlex `select=` field projection for ~72% smaller responses) alongside DOI (Crossref) / arXiv fetch, comment-aware missing/unused/duplicate citation audit badges, and 1-click balanced-brace `.bib` formatting.
+- **Publication Readiness & arXiv Packager (`src/export.rs`, `src/git_sync.rs`)**: Open **📊 Readiness & Export** in the top bar for a live **0–100 submission score** against venue budgets (**NeurIPS 9p**, **ICML 8p**, **ICLR 10p**, **IEEE 6p**, **ACM 10p**, **Thesis 120p**), document-order section word-count breakdown, clickable TODO/comment-leak warnings, and 1-click downloads:
+  - **arXiv `.tar.gz` / `.zip` / Flattened `.tex`** (recursively inlines `\input`/`\include` including `./` and relative subpaths, safely strips `%` comments while preserving `\%`, `%!TEX`/`%!BIB` magic directives, and verbatim code blocks, and excludes auxiliary junk files such as `.aux`, `.log`, `.out`, `.synctex.gz`, and root `.pdf`).
+  - **Clean GitHub-Flavored Markdown (`.md`)** preserving `$...$` / `$$...$$` (`aligned`) math, headings, theorems, lists, and valid GFM tables (`| --- |`).
+  - **Standalone Printable HTML (`.html`)** with semantic headings, tables, lists, blockquotes, code blocks, preserved math spans, and `@media print` styling, plus a native cloneable **Git `.bundle`** containing snapshot commit history.
+
+### Verifying Literature Search, Readiness & Exports Locally (Zero API Keys Required)
+
+OpenAlex, Crossref DOI, and arXiv lookups work out of the box with **no API key, account, or sign-up**:
+
+1. **Start RustLaTex** (`cargo run --release --locked`) and create a multi-section project (e.g., **NeurIPS / ICLR ML Paper** or **Multi-File Research Article**).
+2. **BibTeX Sidebar (`📚`)**:
+   - Enter a topic/title (e.g. `Attention Is All You Need`) and click **🌐 Search OpenAlex** → verify papers return with citation counts and OA `Link ↗`, then click **+ Import** to append to `references.bib`.
+   - Paste an arXiv ID (`1706.03762`) or DOI (`10.1038/nature14539` or `10.1145/3292500.3330701`) and click **Fetch DOI/arXiv** → verify formatted BibTeX is appended cleanly.
+   - Check live **missing / unused / duplicate** citation badges and click **✨** (`Format .bib`) to sort and align all entries.
+3. **Readiness & Export Modal (`📊 Readiness & Export`)**:
+   - Switch between venue budgets (**NeurIPS**, **ICML**, **ICLR**, **IEEE**, **ACM**, **Thesis**), review the 0–100 score, section word counts, and click any TODO/comment-leak chip to jump directly to the source line.
+   - Download all 6 formats (**arXiv `.tar.gz`**, **arXiv `.zip`**, **Flattened `.tex`**, **Markdown `.md`**, **Standalone HTML `.html`**, and **Git `.bundle`**) and verify locally:
+     ```sh
+     tar -tzf <paper>-arxiv.tar.gz          # confirms inlined main.tex, references.bib, and no aux junk
+     git clone <paper>.bundle cloned-paper  # clones full snapshot commit history as a standard Git repo
+     ```
 
 ---
 
@@ -289,7 +306,7 @@ npm run test:e2e
 
 ### Playwright E2E Suite (`frontend/playwright.config.ts`, `frontend/e2e/`)
 
-The Chromium E2E suite automatically builds stale frontend assets (via `npm run build`), launches the release binary (`cargo run --release --locked`) on `127.0.0.1:3133` with an isolated SQLite database under `target/playwright-e2e/`, and verifies all seven user flows end-to-end:
+The Chromium E2E suite automatically builds stale frontend assets (via `npm run build`), launches the release binary (`cargo run --release --locked`) on `127.0.0.1:3133` with an isolated SQLite database under `target/playwright-e2e/`, and verifies all eight user flows end-to-end:
 
 - `frontend/e2e/editor-katex.spec.ts` — Opening the app, editing LaTeX in CodeMirror 6, live KaTeX 0.19 preview, word counter, and floating math preview card.
 - `frontend/e2e/fast-pdf.spec.ts` — Compiling to a valid PDF via the built-in Rust Fast-PDF fallback path (`auto` → `builtin` when TeX is absent, or explicit `builtin`), diagnostics drawer, and last-good PDF preservation on syntax error.
@@ -298,6 +315,7 @@ The Chromium E2E suite automatically builds stale frontend assets (via `npm run 
 - `frontend/e2e/persistence.spec.ts` — SQLite WAL durability across browser reload and a cold browser context without IndexedDB.
 - `frontend/e2e/external-tex.spec.ts` — Live external TeX compilation (`auto` → `tectonic`/TeX Live), engine switching (`auto` / `builtin` / explicit external), deduplicated error diagnostics with last-good PDF preservation, and multi-page forward/reverse SyncTeX. Skips gracefully with an explicit reason when no external TeX binary is installed (e.g. TeX-free CI).
 - `frontend/e2e/ai-copilot-ocr.spec.ts` — Zero-Key AI Context Bundle, provider presets, `🔍 Models` auto-detection chips, live selection-aware SSE streaming rewrite → Human-in-the-Loop Diff Modal accept, Vision OCR upload → live KaTeX render → Insert at Cursor, and zero API key persistence (`localStorage` / `sessionStorage`).
+- `frontend/e2e/publication-export.spec.ts` — BibTeX sidebar (OpenAlex search cards, `+ Import`, comment-aware missing/unused audit badges, 1-click `.bib` formatter), Readiness & Export modal (venue budgets, document-order section word counts, clickable TODO jump), and real byte verification of all 6 export formats (arXiv `.tar.gz`/`.zip`/flattened `.tex`, GFM `.md`, standalone printable `.html`, and `git clone`-verified `.bundle`).
 
 Optional environment variables: `RUSTLATEX_E2E_PORT` (default `3133`), `RUSTLATEX_E2E_BASE_URL` (attach to an already-running server), `RUSTLATEX_E2E_FORCE_FRONTEND_BUILD=1` (force a fresh Vite build before launch).
 

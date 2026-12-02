@@ -4700,3 +4700,361 @@ async fn test_ai_copilot_ocr_context_security_and_edge_cases() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_publication_readiness_venues_bibtex_and_all_export_formats() {
+    use flate2::read::GzDecoder;
+    use std::io::{Cursor, Read};
+    use zip::ZipArchive;
+
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+
+    // 1. Create a real multi-section NeurIPS template project
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({
+            "title": "Publication Readiness & Multi-Format Export Suite",
+            "owner_name": "Alice",
+            "template": "neurips"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+    // 2. Endpoint validation & viewer RBAC checks
+    let empty_search = owner
+        .post(srv.url(&format!("/api/projects/{}/bibtex/search", project_id)))
+        .json(&json!({ "query": "   " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_search.status(), StatusCode::BAD_REQUEST);
+
+    let empty_lookup = owner
+        .post(srv.url(&format!("/api/projects/{}/bibtex/lookup", project_id)))
+        .json(&json!({ "query": "", "append_to_bib": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_lookup.status(), StatusCode::BAD_REQUEST);
+
+    let empty_append = owner
+        .post(srv.url(&format!("/api/projects/{}/bibtex/append", project_id)))
+        .json(&json!({ "bibtex": "   " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_append.status(), StatusCode::BAD_REQUEST);
+
+    // Viewer cannot append BibTeX entries
+    let inv: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/invites", project_id)))
+        .json(&json!({ "role": "viewer", "max_uses": 5 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let viewer = client_with_cookies();
+    let redeem_resp = viewer
+        .post(srv.url(&format!("/api/invites/{}/redeem", inv["token"].as_str().unwrap())))
+        .json(&json!({ "display_name": "Bob Viewer" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redeem_resp.status(), StatusCode::OK);
+    let viewer_append = viewer
+        .post(srv.url(&format!("/api/projects/{}/bibtex/append", project_id)))
+        .json(&json!({ "bibtex": "@article{v2026, author={V}, title={T}, year=2026}" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(viewer_append.status(), StatusCode::FORBIDDEN);
+
+    // 3. Inject realistic manuscript artifacts:
+    //    - %!TEX directive, ./sections/method relative input, % TODO leak, \% escaped percent
+    //    - commented-out \cite{commented2026} (must NOT count as undefined) + real \cite{missing2026}
+    //    - verbatim environment containing `%` (must NOT be stripped)
+    //    - auxiliary junk files (.aux, .log, .out, .synctex.gz, main.pdf)
+    let files_list: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let main_id = files_list["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "main.tex")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orig_main: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/files/{}", project_id, main_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let patched_main = format!(
+        "%!TEX program = xelatex\n{}",
+        orig_main["content"]
+            .as_str()
+            .unwrap()
+            .replace(
+                "\\input{sections/method}",
+                "\\input{./sections/method}\n% TODO: remove private draft comment before arXiv\n% \\cite{commented2026}\nWe achieved 98.5\\% accuracy \\cite{missing2026}.\n\\begin{verbatim}\nprintf(\"100% verbatim % intact\");\n\\end{verbatim}"
+            )
+    );
+    owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "main.tex", "content": patched_main }))
+        .send()
+        .await
+        .unwrap();
+
+    for junk in ["main.aux", "main.log", "main.out", "main.synctex.gz", "main.pdf"] {
+        owner
+            .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+            .json(&json!({ "path": junk, "content": format!("JUNK {}", junk) }))
+            .send()
+            .await
+            .unwrap();
+    }
+
+    // Add single-line, unbraced numeric year, and nested-brace BibTeX entries + format them
+    let messy_bib = "@comment{skip me}\n@article{single2024, author={Alice Smith}, title={Single Line}, year=2024}\n@inproceedings{nested2023,\n  title = {{Deep {CRDT} Synthesis}},\n  author = \"Bob Lee\",\n  year = 2023\n}\n@book{single2024,\n  author = {Dup},\n  title = {Dup},\n  year = {2024}\n}\n";
+    let fmt_resp: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/bibtex/format", project_id)))
+        .json(&json!({ "content": messy_bib }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fmt_resp["entry_count"], 3);
+    assert_eq!(fmt_resp["duplicate_keys"], json!(["single2024"]));
+    let formatted_bib = fmt_resp["formatted"].as_str().unwrap();
+    assert!(formatted_bib.contains("@inproceedings{nested2023,"));
+    assert!(formatted_bib.contains("title  = {{Deep {CRDT} Synthesis}}"));
+    assert!(formatted_bib.contains("year   = {2023}"));
+    assert!(formatted_bib.contains("year   = {2024}"));
+    assert!(!formatted_bib.contains("@comment"));
+
+    // BibTeX audit must detect missing2026, ignore commented2026, and report unused knuth1984tex
+    let audit: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/bibtex/audit", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let undefs = audit["undefined_citations"].as_array().unwrap();
+    assert!(undefs.iter().any(|v| v == "missing2026"));
+    assert!(!undefs.iter().any(|v| v == "commented2026"));
+    assert!(audit["unused_entries"].as_array().unwrap().iter().any(|v| v == "knuth1984tex"));
+
+    // 4. Readiness audit across all 6 advertised venue budgets + document-order section breakdown
+    let expected_venues = [
+        ("neurips", "NeurIPS", 9),
+        ("icml", "ICML", 8),
+        ("iclr", "ICLR", 10),
+        ("ieee", "IEEE Conference", 6),
+        ("acm", "ACM", 10),
+        ("thesis", "Thesis / Dissertation", 120),
+    ];
+    for (slug, expected_name, expected_max_pages) in expected_venues {
+        let rep: Value = owner
+            .get(srv.url(&format!("/api/projects/{}/readiness?venue={}", project_id, slug)))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rep["venue"], expected_name);
+        assert_eq!(rep["max_pages"], expected_max_pages);
+        assert!(rep["score"].as_u64().unwrap() < 100);
+        assert_eq!(rep["ready_for_submission"], false);
+        assert!(rep["total_words"].as_u64().unwrap() > 100);
+        assert!(rep["abstract_words"].as_u64().unwrap() > 25);
+        assert!(!rep["todo_leaks"].as_array().unwrap().is_empty());
+
+        // Sections must follow document reading order: Introduction -> Method & Theoretical Guarantees -> Ablation Study -> Conclusion
+        let sec_titles: Vec<&str> = rep["section_words"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            sec_titles,
+            vec![
+                "Introduction",
+                "Method & Theoretical Guarantees",
+                "Ablation Study",
+                "Conclusion"
+            ]
+        );
+    }
+
+    // 5. Inspect arXiv .tar.gz bytes: valid ustar, ./sections/method inlined, %!TEX / \% / verbatim % preserved, TODO stripped, no aux junk
+    let tgz_bytes = owner
+        .get(srv.url(&format!(
+            "/api/projects/{}/export/arxiv?format=tar.gz&flatten=true&strip_comments=true",
+            project_id
+        )))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let mut gz = GzDecoder::new(&tgz_bytes[..]);
+    let mut tar_bytes = Vec::new();
+    gz.read_to_end(&mut tar_bytes).unwrap();
+    assert_eq!(&tar_bytes[257..262], b"ustar");
+    let tar_str = String::from_utf8_lossy(&tar_bytes);
+    assert!(tar_str.contains("%!TEX program = xelatex"));
+    assert!(tar_str.contains("Strong Eventual Convergence"));
+    assert!(tar_str.contains("98.5\\% accuracy"));
+    assert!(tar_str.contains("printf(\"100% verbatim % intact\");"));
+    assert!(!tar_str.contains("remove private draft comment"));
+    for junk in ["main.aux", "main.log", "main.out", "main.synctex.gz", "main.pdf", "sections/method.tex"] {
+        assert!(!tar_str.contains(junk), "tar.gz unexpectedly contained {}", junk);
+    }
+
+    // 6. Inspect arXiv .zip bytes: exact entries, no aux junk, no inlined sections/method.tex
+    let zip_bytes = owner
+        .get(srv.url(&format!(
+            "/api/projects/{}/export/arxiv?format=zip&flatten=true&strip_comments=true",
+            project_id
+        )))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let mut za = ZipArchive::new(Cursor::new(zip_bytes.to_vec())).unwrap();
+    let mut zip_names: Vec<String> = (0..za.len())
+        .map(|i| za.by_index(i).unwrap().name().unwrap().to_string())
+        .collect();
+    zip_names.sort();
+    assert_eq!(zip_names, vec!["main.tex", "references.bib"]);
+    let mut zip_main = String::new();
+    za.by_name("main.tex").unwrap().read_to_string(&mut zip_main).unwrap();
+    assert!(zip_main.contains("%!TEX program = xelatex"));
+    assert!(zip_main.contains("Strong Eventual Convergence"));
+    assert!(!zip_main.contains("remove private draft comment"));
+
+    // 7. Inspect flattened .tex & strip_comments=false toggle
+    let flat_tex = owner
+        .get(srv.url(&format!(
+            "/api/projects/{}/export/arxiv?format=tex&flatten=true&strip_comments=true",
+            project_id
+        )))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(flat_tex, zip_main);
+
+    let unstripped_tex = owner
+        .get(srv.url(&format!(
+            "/api/projects/{}/export/arxiv?format=tex&flatten=true&strip_comments=false",
+            project_id
+        )))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(unstripped_tex.contains("remove private draft comment"));
+
+    // 8. Inspect Clean GitHub-Flavored Markdown (.md)
+    let md = owner
+        .get(srv.url(&format!("/api/projects/{}/export/markdown", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(md.contains("# Sparse State-Space Collaborative Optimization for Fast Document Synthesis"));
+    assert!(md.contains("## Method & Theoretical Guarantees"));
+    assert!(md.contains("**Theorem (Strong Eventual Convergence).**"));
+    assert!(md.contains("$50\\times$"));
+    assert!(md.contains("| Configuration | P95 Sync (ms) | Build Time (ms) | Peak RAM (MB) |\n| --- | --- | --- | --- |"));
+    assert!(!md.contains("\\input{"));
+
+    // 9. Inspect Standalone Printable HTML (.html)
+    let html = owner
+        .get(srv.url(&format!("/api/projects/{}/export/html", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("<!DOCTYPE html>"));
+    assert!(html.contains("@media print"));
+    assert!(html.contains("<h2>Method &amp; Theoretical Guarantees</h2>"));
+    assert!(html.contains("<blockquote>"));
+    assert!(html.contains("<table>"));
+    assert!(html.contains("<thead><tr><th>Configuration</th>"));
+    assert!(html.contains("<td><strong>78</strong></td>"));
+    assert!(html.contains("<span class=\"math-inline\">$50\\times$</span>"));
+    assert!(html.contains("<pre><code>printf(&quot;100% verbatim % intact&quot;);</code></pre>"));
+    assert!(!html.contains("<p>| Configuration"));
+    assert!(!html.contains("**Abstract.**"));
+
+    // 10. Create snapshot, export native Git .bundle, and `git clone` it to confirm working repo
+    owner
+        .post(srv.url(&format!("/api/projects/{}/snapshots", project_id)))
+        .json(&json!({ "label": "Camera-ready snapshot" }))
+        .send()
+        .await
+        .unwrap();
+    let bundle_bytes = owner
+        .get(srv.url(&format!("/api/projects/{}/git/bundle", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert!(bundle_bytes.starts_with(b"# v2 git bundle"));
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle_path = tmp.path().join("pub.bundle");
+    let clone_dir = tmp.path().join("cloned");
+    std::fs::write(&bundle_path, &bundle_bytes).unwrap();
+    let clone_out = std::process::Command::new("git")
+        .args(["clone", bundle_path.to_str().unwrap(), clone_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        clone_out.status.success(),
+        "git clone failed: {}",
+        String::from_utf8_lossy(&clone_out.stderr)
+    );
+    assert!(clone_dir.join("main.tex").is_file());
+    assert!(clone_dir.join("sections/method.tex").is_file());
+    assert!(clone_dir.join("references.bib").is_file());
+}
