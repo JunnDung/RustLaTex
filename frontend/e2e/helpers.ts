@@ -76,6 +76,8 @@ export async function createProjectFromDashboard(
   await expect(page).toHaveURL(/\/project\/[^/]+$/);
   await expect(page.locator('#editor-mount .cm-content')).toBeVisible();
   await expect(page.locator('#sync-badge')).toContainText(/Synced · #\d+/);
+  // Wait for initial Yjs `sync_state` hydration so subsequent edits replace, rather than race with, the starter doc
+  await expect.poll(() => getEditorDoc(page)).toContain('\\documentclass');
 
   const match = page.url().match(/\/project\/([^/?#]+)$/);
   expect(match, 'Expected workspace URL to include project ID').not.toBeNull();
