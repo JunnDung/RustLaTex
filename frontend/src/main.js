@@ -393,6 +393,12 @@ async function renderWorkspace(projectId) {
     comments: boot.comments || [],
     snapshots: boot.snapshots || [],
     chatMessages: boot.chat_messages || [],
+    proposals: boot.proposals || [],
+    mcpTokens: boot.mcp_tokens || [],
+    mcpAudit: boot.mcp_audit || [],
+    aiSubTab: 'proposals', // 'proposals' | 'copilot' | 'feed'
+    aiLastReply: '',
+    aiBusy: false,
     unreadChat: 0,
     availableEngines: boot.available_engines || [],
     isReadOnly: boot.me.role === 'viewer',
@@ -493,6 +499,7 @@ async function renderWorkspace(projectId) {
           <button class="rail-btn" data-tab="symbols" title="${esc(t('tabSymbols'))}">∑</button>
           <button class="rail-btn" data-tab="comments" title="${esc(t('tabComments'))}">💬<span id="comments-badge" class="rail-badge" style="display:none">0</span></button>
           <button class="rail-btn" data-tab="chat" title="${esc(t('tabChat'))}">🗨<span id="chat-badge" class="rail-badge" style="display:none">0</span></button>
+          <button class="rail-btn" data-tab="ai" title="${esc(t('tabAi'))}">🤖<span id="proposals-badge" class="rail-badge" style="display:none">0</span></button>
         </aside>
 
         <aside class="sidebar">
@@ -759,6 +766,28 @@ async function renderWorkspace(projectId) {
             }
           }
           break;
+        case 'proposal_created':
+          if (msg.proposal && !state.proposals.some((p) => p.id === msg.proposal.id)) {
+            state.proposals.unshift(msg.proposal);
+            updateProposalsBadge();
+            showToast(`🤖 New AI Proposal: ${msg.proposal.title}`);
+            if (state.sidebarTab === 'ai') renderSidebar();
+          }
+          break;
+        case 'proposal_updated':
+          if (msg.proposal) {
+            state.proposals = state.proposals.map((p) => (p.id === msg.proposal.id ? msg.proposal : p));
+            updateProposalsBadge();
+            if (state.sidebarTab === 'ai') renderSidebar();
+          }
+          break;
+        case 'mcp_audit':
+          if (msg.entry) {
+            state.mcpAudit.unshift(msg.entry);
+            if (state.mcpAudit.length > 60) state.mcpAudit.pop();
+            if (state.sidebarTab === 'ai' && state.aiSubTab === 'feed') renderSidebar();
+          }
+          break;
         case 'member_joined':
           if (msg.member && !state.members.some((m) => m.id === msg.member.id)) {
             state.members.push(msg.member);
@@ -970,7 +999,9 @@ async function renderWorkspace(projectId) {
         state.files
           .filter((f) => !f.is_binary)
           .map(async (f) => {
-            if (!forceReopen && editorCtrl && editorCtrl.fileId === f.id) {
+            const fEpochChanged =
+              editorCtrl && editorCtrl.fileId === f.id && editorCtrl.docEpoch !== (f.doc_epoch || 1);
+            if (!forceReopen && !fEpochChanged && editorCtrl && editorCtrl.fileId === f.id) {
               newMap[f.path] = editorCtrl.getText();
               return;
             }
@@ -1344,6 +1375,14 @@ async function renderWorkspace(projectId) {
     if (!badge) return;
     badge.style.display = state.unreadChat > 0 ? 'grid' : 'none';
     badge.textContent = String(state.unreadChat);
+  }
+
+  function updateProposalsBadge() {
+    const pendingCount = state.proposals.filter((p) => p.status === 'pending').length;
+    const badge = document.getElementById('proposals-badge');
+    if (!badge) return;
+    badge.style.display = pendingCount > 0 ? 'grid' : 'none';
+    badge.textContent = String(pendingCount);
   }
 
   function renderSidebar() {
@@ -1868,6 +1907,186 @@ async function renderWorkspace(projectId) {
           showToast(err.message);
         }
       };
+      return;
+    }
+
+    if (state.sidebarTab === 'ai') {
+      const pendingCount = state.proposals.filter((p) => p.status === 'pending').length;
+      head.innerHTML = `
+        <span>🤖 ${esc(t('tabAi'))}</span>
+        <button id="btn-open-mcp-studio" class="sm">🔌 MCP Studio</button>
+      `;
+      document.getElementById('btn-open-mcp-studio').onclick = () => openGitMcpModal();
+
+      const subTabsHtml = `
+        <div class="subtabs">
+          <button class="ai-subtab ${state.aiSubTab === 'proposals' ? 'active' : ''}" data-sub="proposals">${esc(t('aiProposals'))}${pendingCount ? ` (${pendingCount})` : ''}</button>
+          <button class="ai-subtab ${state.aiSubTab === 'copilot' ? 'active' : ''}" data-sub="copilot">${esc(t('aiCopilot'))}</button>
+          <button class="ai-subtab ${state.aiSubTab === 'feed' ? 'active' : ''}" data-sub="feed">${esc(t('mcpFeed'))}</button>
+        </div>
+      `;
+
+      if (state.aiSubTab === 'proposals') {
+        const listHtml =
+          state.proposals.length === 0
+            ? `<div style="padding:12px;color:var(--text-muted);font-size:12px;background:var(--bg-elevated);border:1px dashed var(--border);border-radius:8px">
+                 No AI proposals yet.<br/><br/>Connect an MCP agent (Claude Code, Cursor, Antigravity) using <strong>propose_edit</strong> or run a Copilot task to review visual diffs safely before applying!
+               </div>`
+            : state.proposals
+                .map(
+                  (p) => `
+              <div class="proposal-card ${esc(p.status)}">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
+                  <strong style="font-size:12.2px">${esc(p.title)}</strong>
+                  <span class="badge ${p.status === 'pending' ? 'accent' : p.status === 'accepted' ? '' : 'red'}">${esc(p.status)}</span>
+                </div>
+                <div style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">${esc(p.file_path)} · ${esc(p.agent_name)}</div>
+                ${p.rationale ? `<div style="font-size:11.5px;color:var(--text-muted)">${esc(p.rationale)}</div>` : ''}
+                <div style="display:flex;gap:5px;margin-top:3px">
+                  <button class="sm primary btn-review-prop" data-id="${esc(p.id)}" style="flex:1;justify-content:center">${esc(t('reviewDiff'))}</button>
+                </div>
+              </div>
+            `
+                )
+                .join('');
+        content.innerHTML = subTabsHtml + listHtml;
+        content.querySelectorAll('.btn-review-prop').forEach((btn) => {
+          btn.onclick = () => openProposalDiffModal(btn.dataset.id);
+        });
+      } else if (state.aiSubTab === 'copilot') {
+        const savedBase = localStorage.getItem('rustlatex.ai.baseUrl') || 'http://localhost:11434/v1';
+        const savedModel = localStorage.getItem('rustlatex.ai.model') || 'qwen2.5-coder:7b';
+        const savedKey = localStorage.getItem('rustlatex.ai.apiKey') || '';
+        const curFile = state.files.find((f) => f.id === state.activeFileId)?.path || state.project.main_file;
+
+        content.innerHTML = `
+          ${subTabsHtml}
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <button id="btn-copy-ai-ctx" class="sm" style="justify-content:center">📋 ${esc(t('copyAiContext'))} (No Key Needed)</button>
+            <div style="font-size:11px;color:var(--text-muted);font-weight:700;margin-top:2px">BYOK / Local Ollama (OpenAI-Compatible)</div>
+            <div style="display:flex;gap:4px">
+              <button class="sm ai-preset" data-url="http://localhost:11434/v1" data-model="qwen2.5-coder:7b" style="flex:1;justify-content:center">Ollama</button>
+              <button class="sm ai-preset" data-url="https://api.openai.com/v1" data-model="gpt-4o-mini" style="flex:1;justify-content:center">OpenAI</button>
+              <button class="sm ai-preset" data-url="https://openrouter.ai/api/v1" data-model="anthropic/claude-3.5-sonnet" style="flex:1;justify-content:center">OpenRouter</button>
+            </div>
+            <input type="text" id="ai-base-url" value="${esc(savedBase)}" placeholder="Base URL (e.g. http://localhost:11434/v1)" style="font-size:11.5px;padding:5px 7px" />
+            <input type="text" id="ai-model" value="${esc(savedModel)}" placeholder="Model (e.g. qwen2.5-coder:7b)" style="font-size:11.5px;padding:5px 7px" />
+            <input type="password" id="ai-key" value="${esc(savedKey)}" placeholder="API Key (optional for local Ollama)" style="font-size:11.5px;padding:5px 7px;background:var(--bg-input);border:1px solid var(--border);border-radius:7px" />
+            <div style="font-size:11px;color:var(--text-muted)">Target: <code>${esc(curFile)}</code></div>
+            <div class="ai-action-grid">
+              <button class="ai-run-task" data-task="fix_errors" ${state.aiBusy || state.isReadOnly ? 'disabled' : ''}>🪄 Fix Errors</button>
+              <button class="ai-run-task" data-task="polish" ${state.aiBusy || state.isReadOnly ? 'disabled' : ''}>✍️ Polish Prose</button>
+              <button class="ai-run-task" data-task="translate_en" ${state.aiBusy || state.isReadOnly ? 'disabled' : ''}>🌐 To English</button>
+              <button class="ai-run-task" data-task="translate_vi" ${state.aiBusy || state.isReadOnly ? 'disabled' : ''}>🇻🇳 Sang Việt</button>
+              <button class="ai-run-task" data-task="peer_review" ${state.aiBusy ? 'disabled' : ''}>🔎 Peer Review</button>
+              <button class="ai-run-task" data-task="formula" ${state.aiBusy ? 'disabled' : ''}>🧮 Formula</button>
+            </div>
+            <textarea id="ai-custom-inst" rows="2" placeholder="Describe a formula or custom LaTeX request…" style="font-size:12px"></textarea>
+            <button id="btn-ai-custom" class="primary sm" style="justify-content:center" ${state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? '⏳ Running AI…' : '✨ Run Custom Assist'}</button>
+            ${
+              state.aiLastReply
+                ? `<div style="display:flex;flex-direction:column;gap:5px">
+                     <pre class="code-block-copy" style="max-height:180px;white-space:pre-wrap">${esc(state.aiLastReply)}</pre>
+                     <button id="btn-insert-ai-reply" class="sm primary" style="justify-content:center">Insert at Cursor</button>
+                   </div>`
+                : ''
+            }
+          </div>
+        `;
+
+        document.getElementById('btn-copy-ai-ctx').onclick = async () => {
+          try {
+            const res = await api(
+              `/api/projects/${encodeURIComponent(projectId)}/ai/context?file_path=${encodeURIComponent(curFile)}`
+            );
+            await navigator.clipboard?.writeText(res.bundle);
+            showToast('Copied structured AI Context Bundle to clipboard!');
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+
+        content.querySelectorAll('.ai-preset').forEach((btn) => {
+          btn.onclick = () => {
+            document.getElementById('ai-base-url').value = btn.dataset.url;
+            document.getElementById('ai-model').value = btn.dataset.model;
+            localStorage.setItem('rustlatex.ai.baseUrl', btn.dataset.url);
+            localStorage.setItem('rustlatex.ai.model', btn.dataset.model);
+          };
+        });
+
+        const runAi = async (task) => {
+          const base_url = document.getElementById('ai-base-url').value.trim();
+          const model = document.getElementById('ai-model').value.trim();
+          const api_key = document.getElementById('ai-key').value.trim();
+          const instruction = document.getElementById('ai-custom-inst').value.trim();
+          localStorage.setItem('rustlatex.ai.baseUrl', base_url);
+          localStorage.setItem('rustlatex.ai.model', model);
+          localStorage.setItem('rustlatex.ai.apiKey', api_key);
+          state.aiBusy = true;
+          renderSidebar();
+          try {
+            const res = await api(`/api/projects/${encodeURIComponent(projectId)}/ai/assist`, {
+              method: 'POST',
+              body: { base_url, api_key, model, task, file_path: curFile, instruction, submit_as_proposal: true },
+            });
+            state.aiLastReply = res.reply || '';
+            if (res.proposal) {
+              if (!state.proposals.some((p) => p.id === res.proposal.id)) {
+                state.proposals.unshift(res.proposal);
+              }
+              updateProposalsBadge();
+              openProposalDiffModal(res.proposal.id);
+            } else {
+              showToast('AI reply ready!');
+            }
+          } catch (err) {
+            showToast(err.message, 4500);
+          } finally {
+            state.aiBusy = false;
+            renderSidebar();
+          }
+        };
+
+        content.querySelectorAll('.ai-run-task').forEach((btn) => {
+          btn.onclick = () => runAi(btn.dataset.task);
+        });
+        document.getElementById('btn-ai-custom').onclick = () => runAi('custom');
+        const insBtn = document.getElementById('btn-insert-ai-reply');
+        if (insBtn) {
+          insBtn.onclick = () => {
+            editorCtrl?.insertText(state.aiLastReply);
+            showToast('Inserted AI output at cursor');
+          };
+        }
+      } else {
+        // Live MCP Audit Feed
+        const feedHtml =
+          state.mcpAudit.length === 0
+            ? `<p style="color:var(--text-muted);font-size:12px">No MCP tool calls yet. Open <strong>MCP Studio</strong> to generate an agent key and inspect live tools.</p>`
+            : state.mcpAudit
+                .map(
+                  (e) => `
+              <div class="audit-row">
+                <div style="display:flex;justify-content:space-between;gap:4px">
+                  <strong style="color:var(--accent)">${esc(e.tool_or_uri)}</strong>
+                  <span class="badge ${e.status === 'ok' ? 'accent' : 'red'}" style="font-size:10px;padding:0 5px">${esc(e.status)} · ${e.duration_ms}ms</span>
+                </div>
+                <div style="color:var(--text-muted)">${esc(e.summary)}</div>
+                <div style="font-size:10.5px;color:var(--text-dim)">${esc(e.actor_name)} · ${esc(e.method)}</div>
+              </div>
+            `
+                )
+                .join('');
+        content.innerHTML = subTabsHtml + feedHtml;
+      }
+
+      content.querySelectorAll('.ai-subtab').forEach((btn) => {
+        btn.onclick = () => {
+          state.aiSubTab = btn.dataset.sub;
+          renderSidebar();
+        };
+      });
     }
   }
 
@@ -2253,69 +2472,329 @@ async function renderWorkspace(projectId) {
     };
   }
 
-  async function openGitMcpModal() {
+  async function openProposalDiffModal(proposalId) {
+    try {
+      const data = await api(
+        `/api/projects/${encodeURIComponent(projectId)}/proposals/${encodeURIComponent(proposalId)}/diff`
+      );
+      const p = data.proposal;
+      showModal(
+        `🤖 AI Proposal: ${p.title}`,
+        `
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+          <div>
+            <code style="color:var(--accent)">${esc(p.file_path)}</code>
+            <span class="badge" style="margin-left:6px">${esc(p.agent_name)}</span>
+            <span class="badge ${p.status === 'pending' ? 'accent' : p.status === 'accepted' ? '' : 'red'}" style="margin-left:4px">${esc(p.status)}</span>
+          </div>
+          <div style="font-family:var(--font-mono);font-size:12px">
+            <span style="color:var(--accent)">+${data.additions}</span>
+            <span style="color:var(--red);margin-left:6px">-${data.deletions}</span>
+          </div>
+        </div>
+        ${p.rationale ? `<div style="font-size:12.5px;color:var(--text-muted);background:var(--bg-panel);padding:8px 10px;border-radius:7px">${esc(p.rationale)}</div>` : ''}
+        <div class="diff-file">
+          <div class="diff-lines" style="max-height:46vh">
+            ${(data.lines || [])
+              .map(
+                (ln) => `
+              <div class="diff-line ${esc(ln.tag)}">
+                <span style="color:var(--text-dim)">${ln.old_line ?? ''}</span>
+                <span style="color:var(--text-dim)">${ln.new_line ?? ''}</span>
+                <span>${ln.tag === 'insert' ? '+' : ln.tag === 'delete' ? '-' : ' '}</span>
+                <span>${esc(ln.text)}</span>
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+        </div>
+        ${
+          p.status === 'pending' && !state.isReadOnly
+            ? `<div style="display:flex;justify-content:flex-end;gap:8px">
+                 <button id="btn-prop-reject" class="danger">${esc(t('rejectProposal'))}</button>
+                 <button id="btn-prop-accept" class="primary">✅ ${esc(t('acceptApply'))}</button>
+               </div>`
+            : ''
+        }
+      `,
+        true
+      );
+      setTimeout(() => {
+        document
+          .querySelector('#modal-body .diff-line.insert, #modal-body .diff-line.delete')
+          ?.scrollIntoView({ block: 'center' });
+      }, 20);
+
+      const acc = document.getElementById('btn-prop-accept');
+      if (acc) {
+        acc.onclick = async () => {
+          try {
+            const res = await api(
+              `/api/projects/${encodeURIComponent(projectId)}/proposals/${encodeURIComponent(proposalId)}/accept`,
+              { method: 'POST' }
+            );
+            state.proposals = state.proposals.map((x) => (x.id === res.proposal.id ? res.proposal : x));
+            updateProposalsBadge();
+            closeModal();
+            await reloadProjectFiles(true);
+            renderSidebar();
+            showToast('Accepted AI edit (snapshot saved automatically)!');
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+      const rej = document.getElementById('btn-prop-reject');
+      if (rej) {
+        rej.onclick = async () => {
+          try {
+            const res = await api(
+              `/api/projects/${encodeURIComponent(projectId)}/proposals/${encodeURIComponent(proposalId)}/reject`,
+              { method: 'POST' }
+            );
+            state.proposals = state.proposals.map((x) => (x.id === res.proposal.id ? res.proposal : x));
+            updateProposalsBadge();
+            closeModal();
+            renderSidebar();
+            showToast('Rejected AI proposal');
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function openGitMcpModal(newlyCreatedSecret = null) {
+    const freshSecret =
+      typeof newlyCreatedSecret === 'string' && newlyCreatedSecret.length > 0
+        ? newlyCreatedSecret
+        : null;
     let gitStatus = { git_available: false, commit_count: 1, clone_hint: '' };
     try {
-      gitStatus = await api(`/api/projects/${encodeURIComponent(projectId)}/git/status`);
+      const [gs, toks] = await Promise.all([
+        api(`/api/projects/${encodeURIComponent(projectId)}/git/status`),
+        api(`/api/projects/${encodeURIComponent(projectId)}/mcp/tokens`),
+      ]);
+      gitStatus = gs;
+      state.mcpTokens = toks.tokens || [];
     } catch {
       // ignore
     }
     const mcpUrl = `${window.location.origin}/api/projects/${projectId}/mcp`;
-    const mcpSnippet = JSON.stringify(
-      {
-        mcpServers: {
-          rustlatex: {
-            url: mcpUrl,
-            headers: {
-              Authorization: 'Bearer <YOUR_MEMBER_TOKEN>',
+    const displayToken = freshSecret || '<CREATE_AGENT_KEY_ABOVE>';
+
+    const configs = {
+      http: JSON.stringify(
+        {
+          mcpServers: {
+            rustlatex: {
+              url: mcpUrl,
+              headers: { Authorization: `Bearer ${displayToken}` },
             },
           },
         },
-      },
-      null,
-      2
-    );
+        null,
+        2
+      ),
+      claudeCode: `claude mcp add --transport http rustlatex "${mcpUrl}" --header "Authorization: Bearer ${displayToken}"`,
+      stdio: JSON.stringify(
+        {
+          mcpServers: {
+            rustlatex: {
+              command: 'rustlatex',
+              args: ['--mcp-stdio', '--url', mcpUrl, '--token', displayToken],
+            },
+          },
+        },
+        null,
+        2
+      ),
+    };
+
+    const tokensHtml =
+      state.mcpTokens.length === 0
+        ? `<div style="font-size:12px;color:var(--text-muted)">No scoped agent keys created yet.</div>`
+        : state.mcpTokens
+            .map(
+              (tk) => `
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 10px;background:var(--bg-panel);border:1px solid var(--border);border-radius:8px;font-size:12px">
+            <div>
+              <strong>${esc(tk.label)}</strong>
+              <span class="badge ${tk.scope === 'write' ? 'accent' : ''}" style="margin-left:5px">${esc(tk.scope)}</span>
+              <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">${esc(tk.token_prefix)}… ${tk.last_used_at ? `· used ${new Date(tk.last_used_at).toLocaleTimeString()}` : ''}</div>
+            </div>
+            ${
+              tk.revoked_at
+                ? `<span class="badge red">Revoked</span>`
+                : !state.isReadOnly
+                  ? `<button class="danger sm btn-revoke-mcp-tok" data-id="${esc(tk.id)}">${esc(t('revoke'))}</button>`
+                  : ''
+            }
+          </div>
+        `
+            )
+            .join('');
 
     showModal(
-      'Git Export & AI / MCP Integration',
+      '🔌 MCP Studio (Full Spec: 15 Tools · 5 Resources · 6 Prompts) & Git Export',
       `
       <div style="display:flex;flex-direction:column;gap:8px;padding-bottom:12px;border-bottom:1px solid var(--border)">
-        <strong>🔀 Native Git Repository Bundle (Full Snapshot History)</strong>
-        <p style="margin:0;font-size:12.2px;color:var(--text-muted)">
-          Exports all ${gitStatus.commit_count} project snapshots as authentic Git commits into a portable <code>.bundle</code> file you can clone locally or push to GitHub/GitLab.
-        </p>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <button id="btn-dl-git-bundle" class="primary sm" ${!gitStatus.git_available ? 'disabled' : ''}>⬇ Download .bundle Repo</button>
-          <span class="badge">${gitStatus.git_available ? esc(gitStatus.git_version) : 'git CLI not found on host'}</span>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong>🔑 Scoped MCP Agent Keys</strong>
+          <button id="btn-inspect-mcp" class="sm primary">🧪 ${esc(t('inspectMcp'))}</button>
         </div>
-        ${gitStatus.clone_hint ? `<pre class="code-block-copy">${esc(gitStatus.clone_hint)}</pre>` : ''}
+        ${
+          !state.isReadOnly
+            ? `<form id="mcp-token-form" style="display:flex;gap:6px;flex-wrap:wrap">
+                 <input type="text" id="mcp-tok-label" placeholder="Agent name (e.g. Claude Code, Cursor)" value="Claude Code" style="flex:1;min-width:150px" />
+                 <select id="mcp-tok-scope">
+                   <option value="write" selected>write (Direct Edit + Proposals + Compile)</option>
+                   <option value="read">read (Read-Only + Safe Diff Proposals)</option>
+                 </select>
+                 <select id="mcp-tok-exp">
+                   <option value="">No expiry</option>
+                   <option value="86400">24 hours</option>
+                   <option value="604800" selected>7 days</option>
+                   <option value="2592000">30 days</option>
+                 </select>
+                 <button type="submit" class="primary sm">${esc(t('createMcpKey'))}</button>
+               </form>`
+            : ''
+        }
+        ${
+          freshSecret
+            ? `<div style="display:flex;gap:6px;padding:8px;background:var(--accent-soft);border:1px solid var(--accent);border-radius:8px;align-items:center">
+                 <input type="text" id="new-mcp-secret" value="${esc(freshSecret)}" readonly style="flex:1;font-family:var(--font-mono);font-size:11.5px" />
+                 <button id="btn-copy-secret" class="primary sm">Copy Key</button>
+               </div>`
+            : ''
+        }
+        <div style="display:flex;flex-direction:column;gap:5px">${tokensHtml}</div>
+        <div id="mcp-inspect-result"></div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:8px;padding-bottom:12px;border-bottom:1px solid var(--border)">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
+          <strong>⚡ 1-Click Client Configs (Streamable HTTP &amp; --mcp-stdio)</strong>
+          <div class="segmented">
+            <button class="mcp-cfg-tab active" data-cfg="http">Cursor / VS Code / HTTP</button>
+            <button class="mcp-cfg-tab" data-cfg="claudeCode">Claude Code CLI</button>
+            <button class="mcp-cfg-tab" data-cfg="stdio">Claude Desktop (stdio)</button>
+          </div>
+        </div>
+        <pre id="mcp-cfg-code" class="code-block-copy">${esc(configs.http)}</pre>
+        <div style="display:flex;justify-content:flex-end">
+          <button id="btn-copy-mcp-cfg" class="sm">Copy Config</button>
+        </div>
       </div>
 
       <div style="display:flex;flex-direction:column;gap:8px">
-        <strong>🤖 Native MCP (Model Context Protocol) Endpoint for AI Assistants</strong>
-        <p style="margin:0;font-size:12.2px;color:var(--text-muted)">
-          Connect Claude Code, Cursor, or Antigravity directly to this project via JSON-RPC 2.0 MCP (<code>list_files</code>, <code>read_file</code>, <code>write_file</code>, <code>compile_pdf</code>, <code>get_diagnostics</code>, <code>search_project</code>). Every AI edit automatically captures a revertible snapshot and syncs live to all browsers.
-        </p>
-        <div style="display:flex;gap:6px;align-items:center">
-          <input type="text" value="${esc(mcpUrl)}" readonly style="flex:1;font-family:var(--font-mono);font-size:12px" />
-          <button id="btn-copy-mcp-url" class="sm">Copy URL</button>
+        <strong>🔀 Native Git Repository Bundle (${gitStatus.commit_count} commits from Snapshot history)</strong>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button id="btn-dl-git-bundle" class="primary sm" ${!gitStatus.git_available ? 'disabled' : ''}>⬇ Download .bundle Repo</button>
+          <span class="badge">${gitStatus.git_available ? esc(gitStatus.git_version) : 'git CLI not found'}</span>
         </div>
-        <pre class="code-block-copy">${esc(mcpSnippet)}</pre>
+        ${gitStatus.clone_hint ? `<pre class="code-block-copy">${esc(gitStatus.clone_hint)}</pre>` : ''}
       </div>
-    `
+    `,
+      true
     );
+
+    const form = document.getElementById('mcp-token-form');
+    if (form) {
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const label = document.getElementById('mcp-tok-label').value.trim();
+        const scope = document.getElementById('mcp-tok-scope').value;
+        const expVal = document.getElementById('mcp-tok-exp').value;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(projectId)}/mcp/tokens`, {
+            method: 'POST',
+            body: { label, scope, expires_in_seconds: expVal ? Number(expVal) : null },
+          });
+          showToast(`Created MCP agent key for ${res.token.label}`);
+          openGitMcpModal(res.secret);
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    }
+
+    const copySec = document.getElementById('btn-copy-secret');
+    if (copySec) {
+      copySec.onclick = () => {
+        navigator.clipboard?.writeText(freshSecret);
+        showToast('Copied MCP agent key!');
+      };
+    }
+
+    document.querySelectorAll('.btn-revoke-mcp-tok').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api(`/api/projects/${encodeURIComponent(projectId)}/mcp/tokens/${encodeURIComponent(btn.dataset.id)}`, {
+            method: 'DELETE',
+          });
+          showToast('MCP key revoked');
+          openGitMcpModal();
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    });
+
+    let activeCfg = 'http';
+    document.querySelectorAll('.mcp-cfg-tab').forEach((btn) => {
+      btn.onclick = () => {
+        activeCfg = btn.dataset.cfg;
+        document.querySelectorAll('.mcp-cfg-tab').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        document.getElementById('mcp-cfg-code').textContent = configs[activeCfg];
+      };
+    });
+    document.getElementById('btn-copy-mcp-cfg').onclick = () => {
+      navigator.clipboard?.writeText(configs[activeCfg]);
+      showToast('Copied MCP config!');
+    };
+
+    document.getElementById('btn-inspect-mcp').onclick = async () => {
+      const box = document.getElementById('mcp-inspect-result');
+      box.innerHTML = `<span style="font-size:12px;color:var(--text-muted)">Probing live MCP server…</span>`;
+      try {
+        const rpc = (id, method, params = {}) =>
+          api(`/api/projects/${encodeURIComponent(projectId)}/mcp`, {
+            method: 'POST',
+            body: { jsonrpc: '2.0', id, method, params },
+          });
+        const [initR, toolsR, resR, promR] = await Promise.all([
+          rpc(1, 'initialize', { protocolVersion: '2025-11-25' }),
+          rpc(2, 'tools/list'),
+          rpc(3, 'resources/list'),
+          rpc(4, 'prompts/list'),
+        ]);
+        const tools = toolsR.result?.tools || [];
+        const resources = resR.result?.resources || [];
+        const prompts = promR.result?.prompts || [];
+        box.innerHTML = `
+          <div style="background:var(--bg-panel);border:1px solid var(--accent);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:7px;font-size:12px">
+            <div><strong style="color:var(--accent)">✓ MCP Server Healthy</strong> · protocol <code>${esc(initR.result?.protocolVersion)}</code> · v${esc(initR.result?.serverInfo?.version)}</div>
+            <div><strong>Tools (${tools.length}):</strong> <div class="mcp-chip-grid" style="margin-top:4px">${tools.map((x) => `<span class="badge">${esc(x.name)}</span>`).join('')}</div></div>
+            <div><strong>Resources (${resources.length}):</strong> <div class="mcp-chip-grid" style="margin-top:4px">${resources.map((x) => `<span class="badge">${esc(x.uri)}</span>`).join('')}</div></div>
+            <div><strong>Academic Prompts (${prompts.length}):</strong> <div class="mcp-chip-grid" style="margin-top:4px">${prompts.map((x) => `<span class="badge accent">${esc(x.name)}</span>`).join('')}</div></div>
+          </div>
+        `;
+      } catch (err) {
+        box.innerHTML = `<span style="color:var(--red);font-size:12px">${esc(err.message)}</span>`;
+      }
+    };
 
     const dlBtn = document.getElementById('btn-dl-git-bundle');
     if (dlBtn) {
       dlBtn.onclick = () => {
         window.location.href = `/api/projects/${encodeURIComponent(projectId)}/git/bundle`;
-      };
-    }
-    const copyMcp = document.getElementById('btn-copy-mcp-url');
-    if (copyMcp) {
-      copyMcp.onclick = () => {
-        navigator.clipboard?.writeText(mcpUrl);
-        showToast('Copied MCP endpoint URL!');
       };
     }
   }
@@ -2325,7 +2804,8 @@ async function renderWorkspace(projectId) {
     const commands = [
       { label: '▶ Compile PDF', hint: 'Ctrl+Enter', run: () => triggerCompile(false) },
       { label: '🔍 Search Across All Files', hint: 'Ctrl+Shift+F', run: () => { state.sidebarTab = 'search'; renderSidebar(); setTimeout(() => document.getElementById('proj-search-input')?.focus(), 40); } },
-      { label: '⚡ Git Repo Bundle & MCP AI Config', hint: 'Modal', run: () => openGitMcpModal() },
+      { label: '🤖 Open AI & MCP Hub', hint: 'Sidebar', run: () => { state.sidebarTab = 'ai'; renderSidebar(); } },
+      { label: '⚡ MCP Studio & Git Repo Bundle', hint: 'Modal', run: () => openGitMcpModal() },
       { label: '🗨 Open Team Chat', hint: 'Sidebar', run: () => { state.sidebarTab = 'chat'; renderSidebar(); } },
       { label: '👥 Share & Team Invites', hint: 'Modal', run: () => openShareModal() },
       { label: '🕘 Version History & Diff', hint: 'Modal', run: () => openHistoryModal() },
@@ -2392,7 +2872,7 @@ async function renderWorkspace(projectId) {
   document.getElementById('btn-lang').onclick = toggleLang;
   document.getElementById('btn-share').onclick = openShareModal;
   document.getElementById('btn-history').onclick = openHistoryModal;
-  document.getElementById('btn-git-mcp').onclick = openGitMcpModal;
+  document.getElementById('btn-git-mcp').onclick = () => openGitMcpModal();
   document.getElementById('btn-font-dec').onclick = () => {
     state.fontSize = Math.max(11, state.fontSize - 1);
     localStorage.setItem('rustlatex.fontSize', String(state.fontSize));
@@ -2579,6 +3059,7 @@ async function renderWorkspace(projectId) {
   // Initial render + connect WebSocket + open main file
   updateSyncBadge();
   updateCommentsBadge();
+  updateProposalsBadge();
   renderSidebar();
   renderDiagnosticsDrawer(false);
   renderPreviewBannerAndMeta();

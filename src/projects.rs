@@ -154,6 +154,9 @@ pub async fn get_project(
     let comments = state.db.list_comments(&project_id)?;
     let snapshots = state.db.list_snapshots(&project_id)?;
     let chat_messages = state.db.list_chat_messages(&project_id, 100)?;
+    let proposals = state.db.list_ai_proposals(&project_id)?;
+    let mcp_tokens = state.db.list_mcp_tokens(&project_id)?;
+    let mcp_audit = state.db.list_mcp_audit(&project_id, 50)?;
 
     Ok(Json(json!({
         "project": project,
@@ -165,6 +168,9 @@ pub async fn get_project(
         "comments": comments,
         "snapshots": snapshots,
         "chat_messages": chat_messages,
+        "proposals": proposals,
+        "mcp_tokens": mcp_tokens,
+        "mcp_audit": mcp_audit,
         "available_engines": detect_available_engines(),
     })))
 }

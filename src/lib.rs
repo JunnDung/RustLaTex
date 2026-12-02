@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod archive;
 pub mod auth;
 pub mod bibtex;
@@ -145,12 +146,48 @@ pub fn build_router(state: AppState) -> Router {
             "/api/projects/{project_id}/chat",
             get(chat::list_chat).post(chat::send_chat),
         )
-        // Project-Wide Search & Native MCP AI Endpoint
+        // Project-Wide Search & Full-Spec MCP Server + Keys + Audit + Proposals + AI Assist
         .route(
             "/api/projects/{project_id}/search",
             get(mcp::search_project_files),
         )
         .route("/api/projects/{project_id}/mcp", post(mcp::mcp_endpoint))
+        .route(
+            "/api/projects/{project_id}/mcp/tokens",
+            get(mcp::list_mcp_tokens).post(mcp::create_mcp_token),
+        )
+        .route(
+            "/api/projects/{project_id}/mcp/tokens/{token_id}",
+            delete(mcp::revoke_mcp_token),
+        )
+        .route(
+            "/api/projects/{project_id}/mcp/audit",
+            get(mcp::list_mcp_audit),
+        )
+        .route(
+            "/api/projects/{project_id}/proposals",
+            get(mcp::list_proposals).post(mcp::create_proposal),
+        )
+        .route(
+            "/api/projects/{project_id}/proposals/{proposal_id}/diff",
+            get(mcp::diff_proposal),
+        )
+        .route(
+            "/api/projects/{project_id}/proposals/{proposal_id}/accept",
+            post(mcp::accept_proposal),
+        )
+        .route(
+            "/api/projects/{project_id}/proposals/{proposal_id}/reject",
+            post(mcp::reject_proposal),
+        )
+        .route(
+            "/api/projects/{project_id}/ai/context",
+            get(ai::get_ai_context_bundle),
+        )
+        .route(
+            "/api/projects/{project_id}/ai/assist",
+            post(ai::run_ai_assist),
+        )
         // DOI / arXiv Citation Lookup & BibTeX Formatter
         .route(
             "/api/projects/{project_id}/bibtex/lookup",

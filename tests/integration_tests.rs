@@ -1313,7 +1313,7 @@ async fn test_mcp_jsonrpc_ai_bridge_git_bundle_and_bibtex_tools() {
         .json()
         .await
         .unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 15);
 
     // 2. MCP write_file creates an automatic revertible snapshot and updates content
     let snaps_before: Value = owner
@@ -1459,4 +1459,509 @@ async fn test_mcp_jsonrpc_ai_bridge_git_bundle_and_bibtex_tools() {
     let cr = parse_crossref_json("10.1007/978-3-642-24550-3_29", &crossref_json).unwrap();
     assert_eq!(cr.year, "2011");
     assert!(cr.bibtex.contains("@inproceedings{shapiro2011"));
+}
+
+#[tokio::test]
+async fn test_mcp_v04_full_spec_tokens_resources_prompts_proposals_and_audit() {
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({
+            "title": "MCP v0.4 Full Spec Paper",
+            "template": "ieee",
+            "owner_name": "Dr. MCP"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+    let mcp_url = srv.url(&format!("/api/projects/{}/mcp", project_id));
+
+    // 1. Create scoped MCP agent tokens (read + write)
+    let read_tok_res: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/mcp/tokens", project_id)))
+        .json(&json!({ "label": "Reviewer Bot", "scope": "read", "expires_in_seconds": 3600 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let read_secret = read_tok_res["secret"].as_str().unwrap().to_string();
+    let read_tok_id = read_tok_res["token"]["id"].as_str().unwrap().to_string();
+    assert!(read_secret.starts_with("rlt_mcp_"));
+
+    let write_tok_res: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/mcp/tokens", project_id)))
+        .json(&json!({ "label": "Claude Code", "scope": "write" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let write_secret = write_tok_res["secret"].as_str().unwrap().to_string();
+    assert!(write_secret.starts_with("rlt_mcp_"));
+
+    let http = Client::new();
+
+    // 2. Protocol handshake: initialize, notifications/initialized (202), ping
+    let init_resp = http
+        .post(&mcp_url)
+        .bearer_auth(&read_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    assert_eq!(
+        init_resp
+            .headers()
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("2025-11-25")
+    );
+    let init_json: Value = init_resp.json().await.unwrap();
+    assert_eq!(init_json["result"]["protocolVersion"], "2025-11-25");
+    assert!(init_json["result"]["capabilities"]["resources"].is_object());
+    assert!(init_json["result"]["capabilities"]["prompts"].is_object());
+
+    let notif_resp = http
+        .post(&mcp_url)
+        .bearer_auth(&read_secret)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notif_resp.status(), StatusCode::ACCEPTED);
+
+    let ping_json: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&read_secret)
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ping_json["result"], json!({}));
+
+    // 3. Resources (list, templates/list, read)
+    let res_list: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&read_secret)
+        .json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resources = res_list["result"]["resources"].as_array().unwrap();
+    assert!(resources.len() >= 5);
+
+    let tpl_list: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&read_secret)
+        .json(&json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/templates/list" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        tpl_list["result"]["resourceTemplates"][0]["uriTemplate"],
+        "rustlatex://project/files/{path}"
+    );
+
+    let read_summary: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&read_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "resources/read",
+            "params": { "uri": "rustlatex://project/summary" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        read_summary["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("MCP v0.4 Full Spec Paper")
+    );
+
+    let read_main_res: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&read_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "resources/read",
+            "params": { "uri": "rustlatex://project/files/main.tex" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let orig_main = read_main_res["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(orig_main.contains("\\documentclass"));
+
+    // 4. Prompts (list & get)
+    let prompts_list: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&read_secret)
+        .json(&json!({ "jsonrpc": "2.0", "id": 7, "method": "prompts/list" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prompts_list["result"]["prompts"].as_array().unwrap().len(), 6);
+
+    let prompt_get: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&read_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "prompts/get",
+            "params": {
+                "name": "translate_academic_paper",
+                "arguments": { "file_path": "main.tex", "target_language": "Vietnamese" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        prompt_get["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Vietnamese")
+    );
+
+    // 5. Read-only scope enforcement: write_file & patch_file must be denied
+    let denied_write: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&read_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "write_file",
+                "arguments": { "path": "hack.tex", "content": "nope" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(denied_write["result"]["isError"], true);
+    assert!(
+        denied_write["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Forbidden")
+    );
+
+    // 6. Write-scoped token: patch_file, read_file with line range, get_outline_and_labels, comments & chat
+    let patched_marker = "SURGICAL_PATCH_MARKER \\ref{ghost_label} \\cite{ghost_cite}";
+    let patch_res: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "patch_file",
+                "arguments": {
+                    "path": "main.tex",
+                    "old_text": "\\end{document}",
+                    "new_text": format!("{}\n\\end{{document}}", patched_marker),
+                    "summary": "MCP surgical patch"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patch_res["result"]["isError"], false);
+
+    let ranged_read: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&read_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "read_file",
+                "arguments": { "path": "main.tex", "start_line": 1, "end_line": 5 }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        ranged_read["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("1: ")
+    );
+
+    let outline_res: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&read_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "get_outline_and_labels", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let outline_text = outline_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(outline_text.contains("ghost_label"));
+    assert!(outline_text.contains("ghost_cite"));
+
+    // Agent review comment & team chat (with scoped token where actor.member is None)
+    let comment_res: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "add_review_comment",
+                "arguments": {
+                    "file_path": "main.tex",
+                    "line_number": 3,
+                    "body": "Consider clarifying Theorem 1 assumptions."
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(comment_res["result"]["isError"], false);
+
+    let chat_res: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "post_team_chat",
+                "arguments": { "body": "Claude Code finished citation audit!" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(chat_res["result"]["isError"], false);
+
+    // 7. Human-in-the-Loop AI Diff Proposals (propose_edit -> diff -> accept / reject)
+    let proposed_text = format!("{}\n% ACCEPTED_BY_HUMAN_DIFF\n", orig_main);
+    let prop1_res: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&read_secret) // even a read token can submit safe reviewable proposals!
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "propose_edit",
+                "arguments": {
+                    "path": "main.tex",
+                    "title": "Tighten Abstract & Remove Ghost Refs",
+                    "rationale": "Fixes broken references cleanly",
+                    "proposed_content": proposed_text
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prop1_res["result"]["isError"], false);
+    let prop1_payload: Value =
+        serde_json::from_str(prop1_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let prop1_id = prop1_payload["proposal_id"].as_str().unwrap().to_string();
+
+    let prop2_res: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "propose_edit",
+                "arguments": {
+                    "path": "main.tex",
+                    "title": "Unwanted Rewrite",
+                    "proposed_content": "discard me"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prop2_payload: Value =
+        serde_json::from_str(prop2_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let prop2_id = prop2_payload["proposal_id"].as_str().unwrap().to_string();
+
+    let diff_res: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/proposals/{}/diff", project_id, prop1_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(diff_res["additions"].as_u64().unwrap() >= 1);
+
+    let accept_res: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/proposals/{}/accept", project_id, prop1_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(accept_res["proposal"]["status"], "accepted");
+
+    let reject_res: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/proposals/{}/reject", project_id, prop2_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reject_res["proposal"]["status"], "rejected");
+
+    // Verify accepted content is now live in main.tex
+    let after_accept: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&write_secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "resources/read",
+            "params": { "uri": "rustlatex://project/files/main.tex" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        after_accept["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("% ACCEPTED_BY_HUMAN_DIFF")
+    );
+
+    // 8. Token revocation takes effect immediately
+    let del_status = owner
+        .delete(srv.url(&format!(
+            "/api/projects/{}/mcp/tokens/{}",
+            project_id, read_tok_id
+        )))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(del_status, StatusCode::OK);
+
+    let revoked_call = http
+        .post(&mcp_url)
+        .bearer_auth(&read_secret)
+        .json(&json!({ "jsonrpc": "2.0", "id": 18, "method": "ping" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_call.status(), StatusCode::FORBIDDEN);
+
+    // 9. Audit log & AI Context Bundle
+    let audit: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/mcp/audit", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = audit["entries"].as_array().unwrap();
+    assert!(entries.len() >= 8);
+    assert!(entries.iter().any(|e| e["tool_or_uri"] == "patch_file"));
+    assert!(entries.iter().any(|e| e["tool_or_uri"] == "propose_edit"));
+
+    let ctx: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/ai/context?file_path=main.tex", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bundle = ctx["bundle"].as_str().unwrap();
+    assert!(bundle.contains("MCP v0.4 Full Spec Paper"));
+    assert!(bundle.contains("% ACCEPTED_BY_HUMAN_DIFF"));
 }

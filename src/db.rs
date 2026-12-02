@@ -126,6 +126,49 @@ pub struct ChatMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToken {
+    pub id: String,
+    pub project_id: String,
+    pub label: String,
+    pub scope: String, // "read" | "write"
+    pub token_prefix: String,
+    pub created_by: String,
+    pub expires_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiProposal {
+    pub id: String,
+    pub project_id: String,
+    pub file_path: String,
+    pub title: String,
+    pub rationale: String,
+    pub agent_name: String,
+    pub base_revision: i64,
+    pub proposed_content: String,
+    pub status: String, // "pending" | "accepted" | "rejected"
+    pub resolved_by: Option<String>,
+    pub created_at: String,
+    pub resolved_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpAuditEntry {
+    pub id: i64,
+    pub project_id: String,
+    pub actor_name: String,
+    pub method: String,
+    pub tool_or_uri: String,
+    pub status: String,
+    pub summary: String,
+    pub duration_ms: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildRecord {
     pub id: String,
     pub project_id: String,
@@ -374,6 +417,51 @@ impl Database {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_chat_project ON chat_messages(project_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS mcp_tokens (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                label TEXT NOT NULL,
+                scope TEXT NOT NULL CHECK(scope IN ('read', 'write')),
+                token_prefix TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_by TEXT NOT NULL,
+                expires_at TEXT,
+                revoked_at TEXT,
+                last_used_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_mcp_tokens_project ON mcp_tokens(project_id);
+            CREATE INDEX IF NOT EXISTS idx_mcp_tokens_hash ON mcp_tokens(token_hash);
+
+            CREATE TABLE IF NOT EXISTS ai_proposals (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                file_path TEXT NOT NULL,
+                title TEXT NOT NULL,
+                rationale TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL,
+                base_revision INTEGER NOT NULL,
+                proposed_content TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'accepted', 'rejected')),
+                resolved_by TEXT,
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_ai_proposals_project ON ai_proposals(project_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS mcp_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                actor_name TEXT NOT NULL,
+                method TEXT NOT NULL,
+                tool_or_uri TEXT NOT NULL,
+                status TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_mcp_audit_project ON mcp_audit_log(project_id, id DESC);
             "#,
         )?;
         // Safe migration for existing v0.2 SQLite databases missing doc_epoch
@@ -1784,6 +1872,294 @@ impl Database {
             body: body.trim().to_string(),
             created_at: now,
         })
+    }
+
+    // ---- Scoped MCP Agent Tokens ----
+
+    pub fn create_mcp_token(
+        &self,
+        project_id: &str,
+        created_by: &str,
+        label: &str,
+        scope: &str,
+        expires_in_secs: Option<i64>,
+    ) -> Result<(McpToken, String), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let raw_secret = format!("rlt_mcp_{}", generate_secret_token());
+        let token_prefix = raw_secret.chars().take(16).collect::<String>();
+        let token_hash = hash_token(&raw_secret);
+        let safe_scope = if scope == "read" { "read" } else { "write" };
+        let now = Utc::now();
+        let created_at = now.to_rfc3339();
+        let expires_at = expires_in_secs.map(|s| (now + chrono::Duration::seconds(s)).to_rfc3339());
+        let clean_label = if label.trim().is_empty() {
+            "MCP Agent".to_string()
+        } else {
+            label.trim().to_string()
+        };
+
+        conn.execute(
+            "INSERT INTO mcp_tokens (id, project_id, label, scope, token_prefix, token_hash, created_by, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, project_id, clean_label, safe_scope, token_prefix, token_hash, created_by, expires_at, created_at],
+        )?;
+
+        Ok((
+            McpToken {
+                id,
+                project_id: project_id.to_string(),
+                label: clean_label,
+                scope: safe_scope.to_string(),
+                token_prefix,
+                created_by: created_by.to_string(),
+                expires_at,
+                revoked_at: None,
+                last_used_at: None,
+                created_at,
+            },
+            raw_secret,
+        ))
+    }
+
+    pub fn list_mcp_tokens(&self, project_id: &str) -> Result<Vec<McpToken>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, label, scope, token_prefix, created_by, expires_at, revoked_at, last_used_at, created_at
+             FROM mcp_tokens WHERE project_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![project_id], |row| {
+            Ok(McpToken {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                label: row.get(2)?,
+                scope: row.get(3)?,
+                token_prefix: row.get(4)?,
+                created_by: row.get(5)?,
+                expires_at: row.get(6)?,
+                revoked_at: row.get(7)?,
+                last_used_at: row.get(8)?,
+                created_at: row.get(9)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn revoke_mcp_token(&self, project_id: &str, token_id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE mcp_tokens SET revoked_at = ?1 WHERE id = ?2 AND project_id = ?3 AND revoked_at IS NULL",
+            params![now_iso(), token_id, project_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn find_active_mcp_token(&self, raw_token: &str, project_id: &str) -> Result<Option<McpToken>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let hash = hash_token(raw_token);
+        let found: Option<McpToken> = conn
+            .query_row(
+                "SELECT id, project_id, label, scope, token_prefix, created_by, expires_at, revoked_at, last_used_at, created_at
+                 FROM mcp_tokens
+                 WHERE token_hash = ?1 AND project_id = ?2 AND revoked_at IS NULL",
+                params![hash, project_id],
+                |row| {
+                    Ok(McpToken {
+                        id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        label: row.get(2)?,
+                        scope: row.get(3)?,
+                        token_prefix: row.get(4)?,
+                        created_by: row.get(5)?,
+                        expires_at: row.get(6)?,
+                        revoked_at: row.get(7)?,
+                        last_used_at: row.get(8)?,
+                        created_at: row.get(9)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(tok) = found {
+            if let Some(ref exp) = tok.expires_at
+                && let Ok(dt) = DateTime::parse_from_rfc3339(exp)
+                && Utc::now() > dt.with_timezone(&Utc)
+            {
+                return Ok(None);
+            }
+            let _ = conn.execute(
+                "UPDATE mcp_tokens SET last_used_at = ?1 WHERE id = ?2",
+                params![now_iso(), tok.id],
+            );
+            return Ok(Some(tok));
+        }
+        Ok(None)
+    }
+
+    // ---- Human-in-the-Loop AI Diff Proposals ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_ai_proposal(
+        &self,
+        project_id: &str,
+        file_path: &str,
+        title: &str,
+        rationale: &str,
+        agent_name: &str,
+        base_revision: i64,
+        proposed_content: &str,
+    ) -> Result<AiProposal, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO ai_proposals (id, project_id, file_path, title, rationale, agent_name, base_revision, proposed_content, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9)",
+            params![id, project_id, file_path, title.trim(), rationale.trim(), agent_name.trim(), base_revision, proposed_content, now],
+        )?;
+        Ok(AiProposal {
+            id,
+            project_id: project_id.to_string(),
+            file_path: file_path.to_string(),
+            title: title.trim().to_string(),
+            rationale: rationale.trim().to_string(),
+            agent_name: agent_name.trim().to_string(),
+            base_revision,
+            proposed_content: proposed_content.to_string(),
+            status: "pending".to_string(),
+            resolved_by: None,
+            created_at: now,
+            resolved_at: None,
+        })
+    }
+
+    pub fn list_ai_proposals(&self, project_id: &str) -> Result<Vec<AiProposal>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, file_path, title, rationale, agent_name, base_revision,
+                    proposed_content, status, resolved_by, created_at, resolved_at
+             FROM ai_proposals WHERE project_id = ?1 ORDER BY rowid DESC LIMIT 50",
+        )?;
+        let rows = stmt.query_map(params![project_id], |row| {
+            Ok(AiProposal {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                file_path: row.get(2)?,
+                title: row.get(3)?,
+                rationale: row.get(4)?,
+                agent_name: row.get(5)?,
+                base_revision: row.get(6)?,
+                proposed_content: row.get(7)?,
+                status: row.get(8)?,
+                resolved_by: row.get(9)?,
+                created_at: row.get(10)?,
+                resolved_at: row.get(11)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn get_ai_proposal(&self, project_id: &str, proposal_id: &str) -> Result<Option<AiProposal>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, project_id, file_path, title, rationale, agent_name, base_revision,
+                    proposed_content, status, resolved_by, created_at, resolved_at
+             FROM ai_proposals WHERE id = ?1 AND project_id = ?2",
+            params![proposal_id, project_id],
+            |row| {
+                Ok(AiProposal {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    file_path: row.get(2)?,
+                    title: row.get(3)?,
+                    rationale: row.get(4)?,
+                    agent_name: row.get(5)?,
+                    base_revision: row.get(6)?,
+                    proposed_content: row.get(7)?,
+                    status: row.get(8)?,
+                    resolved_by: row.get(9)?,
+                    created_at: row.get(10)?,
+                    resolved_at: row.get(11)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn resolve_ai_proposal(
+        &self,
+        project_id: &str,
+        proposal_id: &str,
+        status: &str,
+        resolved_by: &str,
+    ) -> Result<Option<AiProposal>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        let changed = conn.execute(
+            "UPDATE ai_proposals SET status = ?1, resolved_by = ?2, resolved_at = ?3
+             WHERE id = ?4 AND project_id = ?5 AND status = 'pending'",
+            params![status, resolved_by, now, proposal_id, project_id],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_ai_proposal(project_id, proposal_id)
+    }
+
+    // ---- MCP Live Audit Log ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_mcp_audit(
+        &self,
+        project_id: &str,
+        actor_name: &str,
+        method: &str,
+        tool_or_uri: &str,
+        status: &str,
+        summary: &str,
+        duration_ms: i64,
+    ) -> Result<McpAuditEntry, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO mcp_audit_log (project_id, actor_name, method, tool_or_uri, status, summary, duration_ms, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![project_id, actor_name, method, tool_or_uri, status, summary, duration_ms, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(McpAuditEntry {
+            id,
+            project_id: project_id.to_string(),
+            actor_name: actor_name.to_string(),
+            method: method.to_string(),
+            tool_or_uri: tool_or_uri.to_string(),
+            status: status.to_string(),
+            summary: summary.to_string(),
+            duration_ms,
+            created_at: now,
+        })
+    }
+
+    pub fn list_mcp_audit(&self, project_id: &str, limit: i64) -> Result<Vec<McpAuditEntry>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, actor_name, method, tool_or_uri, status, summary, duration_ms, created_at
+             FROM mcp_audit_log WHERE project_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![project_id, limit], |row| {
+            Ok(McpAuditEntry {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                actor_name: row.get(2)?,
+                method: row.get(3)?,
+                tool_or_uri: row.get(4)?,
+                status: row.get(5)?,
+                summary: row.get(6)?,
+                duration_ms: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })?;
+        rows.collect()
     }
 }
 
