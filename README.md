@@ -26,7 +26,7 @@ Self-host it on your own laptop, lab server, or Docker container as a single **1
 | **Resource Footprint** | SaaS / ~1,800 MB CE | 2 containers | ~680 MB (1 user) | **Single 15.7 MB Rust binary (8.2 MB idle / 14.7 MB for 8 active browsers)** |
 | **License** | Proprietary / AGPL+Pro | AGPL-3.0 | MIT | **MIT (100% Free & Open Source)** |
 
-### Measured Release Benchmarks (v0.6.0 Windows x64, 15 Integration Tests + Playwright E2E)
+### Measured Release Benchmarks (v0.6.0 Windows x64, Rust Unit & Integration Suite + Playwright E2E)
 
 | Metric | Measured Result |
 |---|---|
@@ -177,17 +177,33 @@ docker compose up --build -d
 ## Development & Testing
 
 ```sh
-# Run all 15 Rust release integration tests (MCP 2026-07-28 + Tasks MRTR + SSE, SyncTeX, OpenAlex, arXiv .tar.gz, Streaming AI + OCR, CRDT stress)
-cargo test --release
+# Run all Rust unit & integration tests (MCP 2026-07-28 + Tasks MRTR + SSE, SyncTeX, OpenAlex, arXiv .tar.gz, Streaming AI + OCR, CRDT stress)
+cargo test --locked
 
 # Strict Clippy lint check (0 warnings)
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --locked -- -D warnings
 
 # Rebuild frontend assets after editing frontend/src/* (Vite 8 + Rolldown)
 cd frontend
 npm install
 npm run build
+
+# Install Chromium once (if not already present) and run the checked-in Playwright E2E suite
+npx playwright install chromium
+npm run test:e2e
 ```
+
+### Playwright E2E Suite (`frontend/playwright.config.ts`, `frontend/e2e/`)
+
+The Chromium E2E suite automatically builds stale frontend assets (via `npm run build`), launches the release binary (`cargo run --release --locked`) on `127.0.0.1:3133` with an isolated SQLite database under `target/playwright-e2e/`, and verifies all five core user flows end-to-end without requiring external TeX binaries:
+
+- `frontend/e2e/editor-katex.spec.ts` — Opening the app, editing LaTeX in CodeMirror 6, live KaTeX 0.19 preview, word counter, and floating math preview card.
+- `frontend/e2e/fast-pdf.spec.ts` — Compiling to a valid PDF via the built-in Rust Fast-PDF fallback path (`auto` → `builtin`), diagnostics drawer, and last-good PDF preservation on syntax error.
+- `frontend/e2e/synctex.spec.ts` — Multi-page forward SyncTeX (`Sync Cursor → PDF`) and reverse SyncTeX (`PDF → Source`) jumps.
+- `frontend/e2e/collaboration.spec.ts` — Two isolated browser contexts joining via invite link, live online avatars, Yjs awareness cursors, and bidirectional CRDT edit convergence.
+- `frontend/e2e/persistence.spec.ts` — SQLite WAL durability across browser reload and a cold browser context without IndexedDB.
+
+Optional environment variables: `RUSTLATEX_E2E_PORT` (default `3133`), `RUSTLATEX_E2E_BASE_URL` (attach to an already-running server), `RUSTLATEX_E2E_FORCE_FRONTEND_BUILD=1` (force a fresh Vite build before launch).
 
 ---
 
