@@ -396,9 +396,22 @@ async function renderWorkspace(projectId) {
     proposals: boot.proposals || [],
     mcpTokens: boot.mcp_tokens || [],
     mcpAudit: boot.mcp_audit || [],
-    aiSubTab: 'proposals', // 'proposals' | 'copilot' | 'feed'
+    aiSubTab: 'proposals', // 'proposals' | 'copilot' | 'ocr' | 'feed'
     aiLastReply: '',
+    aiStreamText: '',
+    aiModels: [],
     aiBusy: false,
+    ocrImageUrl: '',
+    ocrResult: '',
+    ocrMode: 'equation',
+    ocrBusy: false,
+    openAlexQuery: '',
+    openAlexResults: [],
+    openAlexBusy: false,
+    pdfPage: 1,
+    pdfZoom: 'page-width',
+    wordGoal: Number(localStorage.getItem(`rustlatex.goal.${projectId}`)) || 2500,
+    readinessVenue: 'neurips',
     unreadChat: 0,
     availableEngines: boot.available_engines || [],
     isReadOnly: boot.me.role === 'viewer',
@@ -462,6 +475,7 @@ async function renderWorkspace(projectId) {
           <div id="avatar-stack" class="avatar-stack"></div>
           <button id="btn-share" class="sm">👥 ${esc(t('share'))}</button>
           <button id="btn-history" class="sm">🕘 ${esc(t('history'))}</button>
+          <button id="btn-readiness" class="sm">📊 ${esc(t('readinessExport'))}</button>
           <button id="btn-git-mcp" class="sm">⚡ ${esc(t('gitMcp'))}</button>
           <button id="btn-export-zip" class="sm">📦 ${esc(t('exportZip'))}</button>
           <button id="btn-download-pdf" class="sm">⬇ ${esc(t('downloadPdf'))}</button>
@@ -560,11 +574,15 @@ async function renderWorkspace(projectId) {
         <div class="statusbar-group">
           <span id="sb-pos">Ln 1, Col 1</span>
           <span id="sb-words">0 ${esc(t('words'))}</span>
+          <button id="sb-goal" class="word-goal-btn" title="Click to set writing word goal">
+            <span id="sb-goal-label">${esc(t('wordGoal'))}: 0/${state.wordGoal}</span>
+            <span class="word-goal-bar"><span id="sb-goal-fill" class="word-goal-fill" style="width:0%"></span></span>
+          </button>
           <span id="sb-main">Main: ${esc(state.project.main_file)}</span>
         </div>
         <div class="statusbar-group">
           <span id="sb-rev">${esc(t('rev'))} #${state.project.revision}</span>
-          <span>RustLaTex · MIT</span>
+          <span>RustLaTex v0.6 · MIT</span>
         </div>
       </footer>
     </div>
@@ -936,6 +954,7 @@ async function renderWorkspace(projectId) {
         state.wordCount = countLatexWords(text);
         const wEl = document.getElementById('sb-words');
         if (wEl) wEl.textContent = `${state.wordCount} ${t('words')}`;
+        updateWordGoalBar();
         scheduleInstantPreview();
         if (state.sidebarTab === 'outline' || state.sidebarTab === 'bibtex') {
           scheduleSidebarRefresh();
@@ -1137,7 +1156,7 @@ async function renderWorkspace(projectId) {
       return;
     }
 
-    // Compiled PDF view
+    // Compiled PDF view with Bidirectional SyncTeX Toolbar
     if (!state.project.last_good_build_id) {
       body.innerHTML = `
         <div class="pdf-empty">
@@ -1150,8 +1169,97 @@ async function renderWorkspace(projectId) {
       return;
     }
 
-    const pdfUrl = `/api/projects/${encodeURIComponent(projectId)}/pdf?b=${encodeURIComponent(state.project.last_good_build_id)}&t=${state.pdfCacheBust}`;
-    body.innerHTML = `<iframe class="pdf-frame" src="${pdfUrl}" title="Compiled PDF"></iframe>`;
+    const totalPages = Math.max(1, state.latestBuild?.page_count || 1);
+    state.pdfPage = Math.max(1, Math.min(state.pdfPage, totalPages));
+    const zoomParam = state.pdfZoom === 'page-width' ? 'page-width' : state.pdfZoom;
+    const pdfUrl = `/api/projects/${encodeURIComponent(projectId)}/pdf?b=${encodeURIComponent(state.project.last_good_build_id)}&t=${state.pdfCacheBust}#page=${state.pdfPage}&zoom=${encodeURIComponent(zoomParam)}`;
+    body.innerHTML = `
+      <div class="pdf-viewer-wrap">
+        <div class="pdf-toolbar">
+          <div class="pdf-toolbar-group">
+            <button id="btn-synctex-forward" class="sm primary" title="Jump PDF to current editor cursor (SyncTeX)">🎯 ${esc(t('synctexForward'))}</button>
+            <button id="btn-synctex-reverse" class="sm" title="Jump editor to start of this PDF page (SyncTeX)">↩ ${esc(t('synctexReverse'))}</button>
+          </div>
+          <div class="pdf-toolbar-group">
+            <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--text-muted)">
+              Pg
+              <input type="number" id="pdf-page-input" min="1" max="${totalPages}" value="${state.pdfPage}" style="width:48px;padding:2px 5px;font-size:11.5px" />
+              / ${totalPages}
+            </label>
+            <select id="pdf-zoom-select" style="padding:2px 5px;font-size:11.5px">
+              <option value="page-width" ${state.pdfZoom === 'page-width' ? 'selected' : ''}>Fit Width</option>
+              <option value="page-fit" ${state.pdfZoom === 'page-fit' ? 'selected' : ''}>Fit Page</option>
+              <option value="100" ${state.pdfZoom === '100' ? 'selected' : ''}>100%</option>
+              <option value="125" ${state.pdfZoom === '125' ? 'selected' : ''}>125%</option>
+              <option value="150" ${state.pdfZoom === '150' ? 'selected' : ''}>150%</option>
+            </select>
+          </div>
+        </div>
+        <iframe class="pdf-frame" src="${pdfUrl}" title="Compiled PDF"></iframe>
+      </div>
+    `;
+
+    document.getElementById('btn-synctex-forward').onclick = () => syncCursorToPdf();
+    document.getElementById('btn-synctex-reverse').onclick = () => syncPdfPageToSource(state.pdfPage);
+    document.getElementById('pdf-page-input').onchange = (e) => {
+      state.pdfPage = Math.max(1, Math.min(totalPages, Number(e.target.value) || 1));
+      renderPreviewBody();
+    };
+    document.getElementById('pdf-zoom-select').onchange = (e) => {
+      state.pdfZoom = e.target.value;
+      renderPreviewBody();
+    };
+  }
+
+  function updateWordGoalBar() {
+    let totalWords = 0;
+    for (const [p, txt] of Object.entries(state.filesContentMap)) {
+      if (p.toLowerCase().endsWith('.tex')) totalWords += countLatexWords(txt);
+    }
+    const goal = Math.max(100, state.wordGoal || 2500);
+    const pct = Math.min(100, Math.round((totalWords / goal) * 100));
+    const lbl = document.getElementById('sb-goal-label');
+    const fill = document.getElementById('sb-goal-fill');
+    if (lbl) lbl.textContent = `${t('wordGoal')}: ${totalWords}/${goal} (${pct}%)`;
+    if (fill) fill.style.width = `${pct}%`;
+  }
+
+  async function syncCursorToPdf() {
+    if (!state.project.last_good_build_id) {
+      showToast('Compile PDF first!');
+      return;
+    }
+    const curFile = state.files.find((f) => f.id === state.activeFileId)?.path || state.project.main_file;
+    const curLine = editorCtrl ? editorCtrl.getCurrentLine() : state.cursor.line;
+    try {
+      const res = await api(
+        `/api/projects/${encodeURIComponent(projectId)}/synctex?file=${encodeURIComponent(curFile)}&line=${curLine}`
+      );
+      state.pdfPage = res.page || 1;
+      if (state.previewMode !== 'pdf') {
+        state.previewMode = 'pdf';
+        document.getElementById('mode-instant')?.classList.remove('active');
+        document.getElementById('mode-pdf')?.classList.add('active');
+      }
+      renderPreviewBody();
+      showToast(`SyncTeX → Page ${res.page}/${res.total_pages} (${curFile}:${curLine})`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function syncPdfPageToSource(page) {
+    try {
+      const res = await api(`/api/projects/${encodeURIComponent(projectId)}/synctex?page=${page}`);
+      if (res.file && res.line) {
+        openFileByPath(res.file, res.line);
+        showToast(`SyncTeX ← Page ${res.page} → ${res.file}:${res.line}`);
+      } else {
+        showToast('No SyncTeX source anchor on this page');
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
   }
 
   // ---------------- Compile Trigger (Wait-for-save first!) ----------------
@@ -1656,16 +1764,67 @@ async function renderWorkspace(projectId) {
           }
         };
       }
+      // Live project-wide citation audit (missing in .bib vs unused in .bib)
+      const citedKeys = new Set();
+      for (const [p, txt] of Object.entries(state.filesContentMap)) {
+        if (!p.toLowerCase().endsWith('.tex')) continue;
+        for (const m of txt.matchAll(/\\cite[a-zA-Z*]*(?:\[[^\]]*\])*\{([^}]+)\}/g)) {
+          m[1].split(',').map((k) => k.trim()).filter(Boolean).forEach((k) => citedKeys.add(k));
+        }
+      }
+      const bibKeySet = new Set(entries.map((e) => e.key));
+      const missingKeys = Array.from(citedKeys).filter((k) => !bibKeySet.has(k));
+      const unusedKeys = Array.from(bibKeySet).filter((k) => !citedKeys.has(k));
+
+      const openAlexHtml =
+        state.openAlexResults.length > 0
+          ? `<div style="margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--border)">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
+                <span style="font-size:11px;font-weight:700;color:var(--accent)">🌐 OpenAlex (${state.openAlexResults.length})</span>
+                <button id="btn-clear-oa" class="ghost sm" style="padding:1px 5px;font-size:10.5px">Clear</button>
+              </div>
+              ${state.openAlexResults
+                .map(
+                  (p, idx) => `
+                <div class="openalex-card">
+                  <div style="font-size:11.8px;font-weight:600;line-height:1.3">${esc(p.title)}</div>
+                  <div style="font-size:10.8px;color:var(--text-muted)">${esc(p.author.split(' and ').slice(0, 3).join(', '))}${p.author.includes(' and ') ? '' : ''} · ${esc(p.year)}${p.venue ? ` · ${esc(p.venue)}` : ''}</div>
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-top:2px">
+                    <span class="badge" style="font-size:10px;padding:0 5px">${p.cited_by_count != null ? `★ ${p.cited_by_count} cites` : esc(p.source)}</span>
+                    <div style="display:flex;gap:4px">
+                      ${p.oa_url ? `<a href="${esc(p.oa_url)}" target="_blank" rel="noopener noreferrer" style="font-size:10.5px;color:var(--blue);text-decoration:none;padding:2px 4px">Link ↗</a>` : ''}
+                      ${!state.isReadOnly ? `<button class="sm primary btn-import-oa" data-oa-idx="${idx}" style="padding:2px 6px;font-size:10.5px">+ Import</button>` : ''}
+                    </div>
+                  </div>
+                </div>
+              `
+                )
+                .join('')}
+            </div>`
+          : '';
+
       content.innerHTML = `
         ${
           !state.isReadOnly
-            ? `<form id="doi-lookup-form" style="display:flex;gap:4px;margin-bottom:8px">
-                <input type="text" id="doi-input" placeholder="${esc(t('doiPlaceholder'))}" style="flex:1;min-width:0;padding:5px 7px;font-size:11.5px" />
-                <button type="submit" class="primary sm">${esc(t('fetchCite'))}</button>
+            ? `<form id="doi-lookup-form" style="display:flex;flex-direction:column;gap:5px;margin-bottom:8px">
+                <input type="text" id="doi-input" value="${esc(state.openAlexQuery)}" placeholder="DOI, arXiv ID, or paper title / topic…" style="width:100%;padding:5px 7px;font-size:11.5px" />
+                <div style="display:flex;gap:4px">
+                  <button type="submit" class="primary sm" style="flex:1;justify-content:center">${esc(t('fetchCite'))} DOI/arXiv</button>
+                  <button type="button" id="btn-search-oa" class="sm" style="flex:1;justify-content:center" ${state.openAlexBusy ? 'disabled' : ''}>${state.openAlexBusy ? '⏳…' : `🌐 ${esc(t('searchOpenAlex'))}`}</button>
+                </div>
               </form>`
             : ''
         }
-        <input type="text" id="bib-filter" placeholder="Filter citations…" style="width:100%;margin-bottom:8px;padding:5px 8px;font-size:12px" />
+        ${
+          missingKeys.length > 0 || unusedKeys.length > 0
+            ? `<div class="mcp-chip-grid" style="margin-bottom:8px">
+                ${missingKeys.length > 0 ? `<span class="badge red" title="${esc(missingKeys.join(', '))}">⚠ ${missingKeys.length} missing</span>` : ''}
+                ${unusedKeys.length > 0 ? `<span class="badge amber" title="${esc(unusedKeys.join(', '))}">ℹ ${unusedKeys.length} unused</span>` : ''}
+              </div>`
+            : ''
+        }
+        ${openAlexHtml}
+        <input type="text" id="bib-filter" placeholder="Filter project .bib (${entries.length})…" style="width:100%;margin-bottom:8px;padding:5px 8px;font-size:12px" />
         <div id="bib-list"></div>
       `;
       const doiForm = document.getElementById('doi-lookup-form');
@@ -1675,20 +1834,71 @@ async function renderWorkspace(projectId) {
           const q = document.getElementById('doi-input').value.trim();
           if (!q) return;
           try {
-            showToast('Fetching BibTeX from DOI / arXiv…');
+            showToast('Fetching verified BibTeX…');
             const res = await api(`/api/projects/${encodeURIComponent(projectId)}/bibtex/lookup`, {
               method: 'POST',
               body: { query: q, append_to_bib: true },
             });
             document.getElementById('doi-input').value = '';
+            state.openAlexQuery = '';
             await reloadProjectFiles();
             renderSidebar();
-            showToast(`Imported @${res.citation.key} into ${res.appended_to}`);
+            showToast(`Imported @${res.citation.key} (${res.citation.source}) into ${res.appended_to}`);
           } catch (err) {
             showToast(err.message);
           }
         };
       }
+      const oaBtn = document.getElementById('btn-search-oa');
+      if (oaBtn) {
+        oaBtn.onclick = async () => {
+          const q = (document.getElementById('doi-input')?.value || '').trim();
+          if (!q) {
+            showToast('Type a paper title, author, or topic to search OpenAlex');
+            return;
+          }
+          state.openAlexQuery = q;
+          state.openAlexBusy = true;
+          renderSidebar();
+          try {
+            const res = await api(`/api/projects/${encodeURIComponent(projectId)}/bibtex/search`, {
+              method: 'POST',
+              body: { query: q, limit: 6 },
+            });
+            state.openAlexResults = res.results || [];
+            if (state.openAlexResults.length === 0) showToast('No matching papers found on OpenAlex');
+          } catch (err) {
+            showToast(err.message);
+          } finally {
+            state.openAlexBusy = false;
+            renderSidebar();
+          }
+        };
+      }
+      const clearOa = document.getElementById('btn-clear-oa');
+      if (clearOa) {
+        clearOa.onclick = () => {
+          state.openAlexResults = [];
+          renderSidebar();
+        };
+      }
+      content.querySelectorAll('.btn-import-oa').forEach((btn) => {
+        btn.onclick = async () => {
+          const paper = state.openAlexResults[Number(btn.dataset.oaIdx)];
+          if (!paper) return;
+          try {
+            const res = await api(`/api/projects/${encodeURIComponent(projectId)}/bibtex/append`, {
+              method: 'POST',
+              body: { bibtex: paper.bibtex, key: paper.key },
+            });
+            await reloadProjectFiles();
+            renderSidebar();
+            showToast(`Imported @${paper.key} into ${res.appended_to}`);
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      });
       const renderBibList = (q = '') => {
         const ql = q.toLowerCase();
         const filtered = entries.filter(
@@ -1919,9 +2129,10 @@ async function renderWorkspace(projectId) {
       document.getElementById('btn-open-mcp-studio').onclick = () => openGitMcpModal();
 
       const subTabsHtml = `
-        <div class="subtabs">
+        <div class="subtabs four">
           <button class="ai-subtab ${state.aiSubTab === 'proposals' ? 'active' : ''}" data-sub="proposals">${esc(t('aiProposals'))}${pendingCount ? ` (${pendingCount})` : ''}</button>
           <button class="ai-subtab ${state.aiSubTab === 'copilot' ? 'active' : ''}" data-sub="copilot">${esc(t('aiCopilot'))}</button>
+          <button class="ai-subtab ${state.aiSubTab === 'ocr' ? 'active' : ''}" data-sub="ocr">📷 ${esc(t('aiOcr'))}</button>
           <button class="ai-subtab ${state.aiSubTab === 'feed' ? 'active' : ''}" data-sub="feed">${esc(t('mcpFeed'))}</button>
         </div>
       `;
@@ -1930,7 +2141,7 @@ async function renderWorkspace(projectId) {
         const listHtml =
           state.proposals.length === 0
             ? `<div style="padding:12px;color:var(--text-muted);font-size:12px;background:var(--bg-elevated);border:1px dashed var(--border);border-radius:8px">
-                 No AI proposals yet.<br/><br/>Connect an MCP agent (Claude Code, Cursor, Antigravity) using <strong>propose_edit</strong> or run a Copilot task to review visual diffs safely before applying!
+                 No AI proposals yet.<br/><br/>Connect an MCP agent (Claude Code, Cursor, Antigravity) using <strong>propose_edit</strong> or run a streaming Copilot task to review visual diffs safely before applying!
                </div>`
             : state.proposals
                 .map(
@@ -1955,42 +2166,57 @@ async function renderWorkspace(projectId) {
         });
       } else if (state.aiSubTab === 'copilot') {
         const savedBase = localStorage.getItem('rustlatex.ai.baseUrl') || 'http://localhost:11434/v1';
-        const savedModel = localStorage.getItem('rustlatex.ai.model') || 'qwen2.5-coder:7b';
+        const savedModel = localStorage.getItem('rustlatex.ai.model') || 'qwen3-coder:latest';
         const savedKey = localStorage.getItem('rustlatex.ai.apiKey') || '';
         const curFile = state.files.find((f) => f.id === state.activeFileId)?.path || state.project.main_file;
+        const selInfo = editorCtrl?.getSelectionInfo() || null;
 
         content.innerHTML = `
           ${subTabsHtml}
           <div style="display:flex;flex-direction:column;gap:8px">
             <button id="btn-copy-ai-ctx" class="sm" style="justify-content:center">📋 ${esc(t('copyAiContext'))} (No Key Needed)</button>
-            <div style="font-size:11px;color:var(--text-muted);font-weight:700;margin-top:2px">BYOK / Local Ollama (OpenAI-Compatible)</div>
-            <div style="display:flex;gap:4px">
-              <button class="sm ai-preset" data-url="http://localhost:11434/v1" data-model="qwen2.5-coder:7b" style="flex:1;justify-content:center">Ollama</button>
-              <button class="sm ai-preset" data-url="https://api.openai.com/v1" data-model="gpt-4o-mini" style="flex:1;justify-content:center">OpenAI</button>
-              <button class="sm ai-preset" data-url="https://openrouter.ai/api/v1" data-model="anthropic/claude-3.5-sonnet" style="flex:1;justify-content:center">OpenRouter</button>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:2px">
+              <span style="font-size:11px;color:var(--text-muted);font-weight:700">Streaming BYOK / Local Ollama</span>
+              <button id="btn-detect-models" class="ghost sm" style="padding:1px 6px;font-size:10.5px">🔍 Models</button>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px">
+              <button class="sm ai-preset" data-url="http://localhost:11434/v1" data-model="qwen3-coder:latest" style="justify-content:center">Ollama (Qwen3)</button>
+              <button class="sm ai-preset" data-url="https://api.openai.com/v1" data-model="gpt-5-mini" style="justify-content:center">OpenAI (GPT-5)</button>
+              <button class="sm ai-preset" data-url="https://openrouter.ai/api/v1" data-model="anthropic/claude-sonnet-4.6" style="justify-content:center">OpenRouter</button>
+              <button class="sm ai-preset" data-url="https://generativelanguage.googleapis.com/v1beta/openai" data-model="gemini-2.5-flash" style="justify-content:center">Gemini</button>
             </div>
             <input type="text" id="ai-base-url" value="${esc(savedBase)}" placeholder="Base URL (e.g. http://localhost:11434/v1)" style="font-size:11.5px;padding:5px 7px" />
-            <input type="text" id="ai-model" value="${esc(savedModel)}" placeholder="Model (e.g. qwen2.5-coder:7b)" style="font-size:11.5px;padding:5px 7px" />
+            <input type="text" id="ai-model" list="ai-models-datalist" value="${esc(savedModel)}" placeholder="Model (e.g. qwen3-coder:latest)" style="font-size:11.5px;padding:5px 7px" />
+            <datalist id="ai-models-datalist">
+              ${state.aiModels.map((m) => `<option value="${esc(m)}"></option>`).join('')}
+            </datalist>
             <input type="password" id="ai-key" value="${esc(savedKey)}" placeholder="API Key (optional for local Ollama)" style="font-size:11.5px;padding:5px 7px;background:var(--bg-input);border:1px solid var(--border);border-radius:7px" />
-            <div style="font-size:11px;color:var(--text-muted)">Target: <code>${esc(curFile)}</code></div>
+            <div style="font-size:11px;color:var(--text-muted);display:flex;justify-content:space-between;align-items:center;gap:4px">
+              <span>Target: <code>${esc(curFile)}</code></span>
+              ${selInfo ? `<span class="badge accent" style="font-size:10px;padding:0 5px">🎯 L${selInfo.startLine}–${selInfo.endLine}</span>` : ''}
+            </div>
             <div class="ai-action-grid">
               <button class="ai-run-task" data-task="fix_errors" ${state.aiBusy || state.isReadOnly ? 'disabled' : ''}>🪄 Fix Errors</button>
-              <button class="ai-run-task" data-task="polish" ${state.aiBusy || state.isReadOnly ? 'disabled' : ''}>✍️ Polish Prose</button>
+              <button class="ai-run-task" data-task="polish" ${state.aiBusy || state.isReadOnly ? 'disabled' : ''}>✍️ Polish${selInfo ? ' Sel' : ''}</button>
               <button class="ai-run-task" data-task="translate_en" ${state.aiBusy || state.isReadOnly ? 'disabled' : ''}>🌐 To English</button>
               <button class="ai-run-task" data-task="translate_vi" ${state.aiBusy || state.isReadOnly ? 'disabled' : ''}>🇻🇳 Sang Việt</button>
               <button class="ai-run-task" data-task="peer_review" ${state.aiBusy ? 'disabled' : ''}>🔎 Peer Review</button>
               <button class="ai-run-task" data-task="formula" ${state.aiBusy ? 'disabled' : ''}>🧮 Formula</button>
             </div>
-            <textarea id="ai-custom-inst" rows="2" placeholder="Describe a formula or custom LaTeX request…" style="font-size:12px"></textarea>
-            <button id="btn-ai-custom" class="primary sm" style="justify-content:center" ${state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? '⏳ Running AI…' : '✨ Run Custom Assist'}</button>
-            ${
-              state.aiLastReply
-                ? `<div style="display:flex;flex-direction:column;gap:5px">
-                     <pre class="code-block-copy" style="max-height:180px;white-space:pre-wrap">${esc(state.aiLastReply)}</pre>
-                     <button id="btn-insert-ai-reply" class="sm primary" style="justify-content:center">Insert at Cursor</button>
-                   </div>`
-                : ''
-            }
+            <textarea id="ai-custom-inst" rows="2" placeholder="Describe a formula, rewrite instruction, or question…" style="font-size:12px"></textarea>
+            <button id="btn-ai-custom" class="primary sm" style="justify-content:center" ${state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? '⚡ Streaming…' : '✨ Stream AI Assist'}</button>
+            <div id="ai-stream-slot">
+              ${
+                state.aiBusy
+                  ? `<div class="ai-stream-box" id="ai-stream-live">${esc(state.aiStreamText || 'Connecting to AI stream…')}</div>`
+                  : state.aiLastReply
+                    ? `<div style="display:flex;flex-direction:column;gap:5px">
+                         <pre class="code-block-copy" style="max-height:180px;white-space:pre-wrap">${esc(state.aiLastReply)}</pre>
+                         <button id="btn-insert-ai-reply" class="sm primary" style="justify-content:center">Insert at Cursor</button>
+                       </div>`
+                    : ''
+              }
+            </div>
           </div>
         `;
 
@@ -2001,6 +2227,22 @@ async function renderWorkspace(projectId) {
             );
             await navigator.clipboard?.writeText(res.bundle);
             showToast('Copied structured AI Context Bundle to clipboard!');
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+
+        document.getElementById('btn-detect-models').onclick = async () => {
+          const base_url = document.getElementById('ai-base-url').value.trim();
+          const api_key = document.getElementById('ai-key').value.trim();
+          try {
+            const res = await api(`/api/projects/${encodeURIComponent(projectId)}/ai/models`, {
+              method: 'POST',
+              body: { base_url, api_key },
+            });
+            state.aiModels = res.models || [];
+            showToast(`Detected ${state.aiModels.length} model(s) from provider`);
+            renderSidebar();
           } catch (err) {
             showToast(err.message);
           }
@@ -2020,25 +2262,81 @@ async function renderWorkspace(projectId) {
           const model = document.getElementById('ai-model').value.trim();
           const api_key = document.getElementById('ai-key').value.trim();
           const instruction = document.getElementById('ai-custom-inst').value.trim();
+          const liveSel = editorCtrl?.getSelectionInfo() || null;
           localStorage.setItem('rustlatex.ai.baseUrl', base_url);
           localStorage.setItem('rustlatex.ai.model', model);
           localStorage.setItem('rustlatex.ai.apiKey', api_key);
           state.aiBusy = true;
+          state.aiStreamText = '';
           renderSidebar();
+
           try {
-            const res = await api(`/api/projects/${encodeURIComponent(projectId)}/ai/assist`, {
+            const resp = await fetch(`/api/projects/${encodeURIComponent(projectId)}/ai/stream`, {
               method: 'POST',
-              body: { base_url, api_key, model, task, file_path: curFile, instruction, submit_as_proposal: true },
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                base_url,
+                api_key,
+                model,
+                task: task === 'custom' && liveSel && instruction ? 'selection_rewrite' : task,
+                file_path: curFile,
+                instruction,
+                submit_as_proposal: true,
+                selected_text: liveSel?.text || null,
+                selection_start_line: liveSel?.startLine || null,
+                selection_end_line: liveSel?.endLine || null,
+              }),
             });
-            state.aiLastReply = res.reply || '';
-            if (res.proposal) {
-              if (!state.proposals.some((p) => p.id === res.proposal.id)) {
-                state.proposals.unshift(res.proposal);
+            if (!resp.ok) {
+              const errData = await resp.json().catch(() => ({}));
+              throw new Error(errData.message || `Stream failed (${resp.status})`);
+            }
+            const reader = resp.body.getReader();
+            const decoder = new TextDecoder();
+            let buf = '';
+            let finalProposal = null;
+            let finalReply = '';
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buf += decoder.decode(value, { stream: true });
+              let nl;
+              while ((nl = buf.indexOf('\n')) >= 0) {
+                const line = buf.slice(0, nl).trim();
+                buf = buf.slice(nl + 1);
+                if (!line.startsWith('data:')) continue;
+                const raw = line.slice(5).trim();
+                if (!raw) continue;
+                try {
+                  const ev = JSON.parse(raw);
+                  if (ev.error) throw new Error(ev.error);
+                  if (ev.delta) {
+                    state.aiStreamText += ev.delta;
+                    const liveBox = document.getElementById('ai-stream-live');
+                    if (liveBox) {
+                      liveBox.textContent = state.aiStreamText;
+                      liveBox.scrollTop = liveBox.scrollHeight;
+                    }
+                  }
+                  if (ev.done) {
+                    finalReply = ev.reply || state.aiStreamText;
+                    finalProposal = ev.proposal || null;
+                  }
+                } catch (parseErr) {
+                  if (parseErr.message && !parseErr.message.includes('JSON')) throw parseErr;
+                }
+              }
+            }
+            state.aiLastReply = finalReply || state.aiStreamText;
+            if (finalProposal) {
+              if (!state.proposals.some((p) => p.id === finalProposal.id)) {
+                state.proposals.unshift(finalProposal);
               }
               updateProposalsBadge();
-              openProposalDiffModal(res.proposal.id);
+              openProposalDiffModal(finalProposal.id);
             } else {
-              showToast('AI reply ready!');
+              showToast('AI streaming reply ready!');
             }
           } catch (err) {
             showToast(err.message, 4500);
@@ -2057,6 +2355,126 @@ async function renderWorkspace(projectId) {
           insBtn.onclick = () => {
             editorCtrl?.insertText(state.aiLastReply);
             showToast('Inserted AI output at cursor');
+          };
+        }
+      } else if (state.aiSubTab === 'ocr') {
+        const savedBase = localStorage.getItem('rustlatex.ai.baseUrl') || 'http://localhost:11434/v1';
+        const savedVisionModel =
+          localStorage.getItem('rustlatex.ai.visionModel') ||
+          localStorage.getItem('rustlatex.ai.model') ||
+          'qwen3-vl:latest';
+        const savedKey = localStorage.getItem('rustlatex.ai.apiKey') || '';
+        const katexPreview =
+          state.ocrResult && state.ocrMode === 'equation'
+            ? renderMathSnippetHtml(
+                state.ocrResult
+                  .replace(/\\begin\{equation\*?\}|\\end\{equation\*?\}|^\$\$|\$\$$|^\\\[|\\\]$/g, '')
+                  .trim(),
+                true,
+                extractMathMacros(state.filesContentMap)
+              )
+            : '';
+
+        content.innerHTML = `
+          ${subTabsHtml}
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div style="font-size:11.5px;color:var(--text-muted)">Convert screenshots of handwritten math, equations, or tables to LaTeX via any Vision LLM (Ollama Qwen3-VL / GPT-5 / Gemini).</div>
+            <input type="text" id="ocr-model" value="${esc(savedVisionModel)}" placeholder="Vision model (e.g. qwen3-vl:latest, gpt-5-mini)" style="font-size:11.5px;padding:5px 7px" />
+            <div style="display:flex;gap:4px">
+              <button class="sm ocr-mode-btn ${state.ocrMode === 'equation' ? 'primary' : ''}" data-mode="equation" style="flex:1;justify-content:center">∑ Equation</button>
+              <button class="sm ocr-mode-btn ${state.ocrMode === 'table' ? 'primary' : ''}" data-mode="table" style="flex:1;justify-content:center">⊞ Table</button>
+              <button class="sm ocr-mode-btn ${state.ocrMode === 'document' ? 'primary' : ''}" data-mode="document" style="flex:1;justify-content:center">📄 Page</button>
+            </div>
+            <div id="ocr-dropzone" class="ocr-dropzone" tabindex="0">
+              <input type="file" id="ocr-file-input" accept="image/*" style="display:none" />
+              ${
+                state.ocrImageUrl
+                  ? `<img src="${state.ocrImageUrl}" class="ocr-preview-img" alt="OCR preview" />
+                     <div style="margin-top:6px;font-size:11px">Click or paste (Ctrl+V) to replace image</div>`
+                  : `📷 Click to choose an image,<br/>drop here, or press <strong>Ctrl+V</strong> to paste a screenshot`
+              }
+            </div>
+            <button id="btn-run-ocr" class="primary sm" style="justify-content:center" ${state.ocrBusy || !state.ocrImageUrl ? 'disabled' : ''}>${state.ocrBusy ? '⏳ Transcribing…' : '✨ Convert Image → LaTeX'}</button>
+            ${
+              katexPreview
+                ? `<div class="ocr-katex-box">${katexPreview}</div>`
+                : ''
+            }
+            ${
+              state.ocrResult
+                ? `<pre class="code-block-copy" style="max-height:140px;white-space:pre-wrap">${esc(state.ocrResult)}</pre>
+                   <button id="btn-insert-ocr" class="primary sm" style="justify-content:center">Insert LaTeX at Cursor</button>`
+                : ''
+            }
+          </div>
+        `;
+
+        const readImageFile = (file) => {
+          if (!file || !file.type.startsWith('image/')) return;
+          const reader = new FileReader();
+          reader.onload = () => {
+            state.ocrImageUrl = String(reader.result || '');
+            state.ocrResult = '';
+            renderSidebar();
+          };
+          reader.readAsDataURL(file);
+        };
+
+        const dz = document.getElementById('ocr-dropzone');
+        const finp = document.getElementById('ocr-file-input');
+        dz.onclick = () => finp.click();
+        finp.onchange = () => readImageFile(finp.files?.[0]);
+        dz.ondragover = (e) => {
+          e.preventDefault();
+          dz.classList.add('active');
+        };
+        dz.ondragleave = () => dz.classList.remove('active');
+        dz.ondrop = (e) => {
+          e.preventDefault();
+          dz.classList.remove('active');
+          readImageFile(e.dataTransfer?.files?.[0]);
+        };
+        dz.onpaste = (e) => {
+          const items = Array.from(e.clipboardData?.items || []);
+          const imgItem = items.find((it) => it.type.startsWith('image/'));
+          if (imgItem) readImageFile(imgItem.getAsFile());
+        };
+        content.querySelectorAll('.ocr-mode-btn').forEach((btn) => {
+          btn.onclick = () => {
+            state.ocrMode = btn.dataset.mode;
+            renderSidebar();
+          };
+        });
+        document.getElementById('btn-run-ocr').onclick = async () => {
+          const model = document.getElementById('ocr-model').value.trim();
+          localStorage.setItem('rustlatex.ai.visionModel', model);
+          state.ocrBusy = true;
+          renderSidebar();
+          try {
+            const res = await api(`/api/projects/${encodeURIComponent(projectId)}/ai/ocr`, {
+              method: 'POST',
+              body: {
+                base_url: savedBase,
+                api_key: savedKey,
+                model,
+                image_data_url: state.ocrImageUrl,
+                mode: state.ocrMode,
+              },
+            });
+            state.ocrResult = res.latex || '';
+            showToast('Image transcribed to LaTeX!');
+          } catch (err) {
+            showToast(err.message, 4500);
+          } finally {
+            state.ocrBusy = false;
+            renderSidebar();
+          }
+        };
+        const insOcr = document.getElementById('btn-insert-ocr');
+        if (insOcr) {
+          insOcr.onclick = () => {
+            editorCtrl?.insertText(state.ocrResult);
+            showToast('Inserted OCR LaTeX at cursor!');
           };
         }
       } else {
@@ -2640,7 +3058,7 @@ async function renderWorkspace(projectId) {
             .join('');
 
     showModal(
-      '🔌 MCP Studio (MCP 2026-07-28 · 15 Tools · Resources · 6 Prompts · SSE) & Git',
+      '🔌 MCP Studio (MCP 2026-07-28 · Tasks · 18 Tools · 6 Resources · 7 Prompts · SSE) & Git',
       `
       <div style="display:flex;flex-direction:column;gap:8px;padding-bottom:12px;border-bottom:1px solid var(--border)">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
@@ -2766,8 +3184,10 @@ async function renderWorkspace(projectId) {
       try {
         const meta2026 = {
           'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-          'io.modelcontextprotocol/clientInfo': { name: 'rustlatex-inspector', version: '0.5.0' },
-          'io.modelcontextprotocol/clientCapabilities': {},
+          'io.modelcontextprotocol/clientInfo': { name: 'rustlatex-inspector', version: '0.6.0' },
+          'io.modelcontextprotocol/clientCapabilities': {
+            extensions: { 'io.modelcontextprotocol/tasks': {} },
+          },
         };
         const rpc = (id, method, params = {}) =>
           api(`/api/projects/${encodeURIComponent(projectId)}/mcp`, {
@@ -2789,15 +3209,17 @@ async function renderWorkspace(projectId) {
         const schemaCount = tools.filter((x) => x.outputSchema).length;
         const caps = disc.capabilities || {};
         const subCap = caps.subscriptions?.resourceSubscriptions ? 'subscriptions/listen (SSE)' : '';
+        const tasksCap = caps.extensions?.['io.modelcontextprotocol/tasks'] ? 'io.modelcontextprotocol/tasks (MRTR)' : '';
         box.innerHTML = `
           <div style="background:var(--bg-panel);border:1px solid var(--accent);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:7px;font-size:12px">
             <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px">
-              <span><strong style="color:var(--accent)">✓ MCP Server Healthy</strong> · primary <code>${esc(versions[0])}</code> (MCP 2.0 Stateless) · v${esc(srvInfo.version || '0.5.0')}</span>
+              <span><strong style="color:var(--accent)">✓ MCP Server Healthy</strong> · primary <code>${esc(versions[0])}</code> (MCP 2.0 Stateless) · v${esc(srvInfo.version || '0.6.0')}</span>
               <span style="font-size:11px;color:var(--text-muted)">ttlMs=${esc(String(disc.ttlMs ?? 0))} · scope=${esc(disc.cacheScope || 'private')}</span>
             </div>
             <div class="mcp-chip-grid">
               ${versions.map((v, idx) => `<span class="badge ${idx === 0 ? 'accent' : ''}">${esc(v)}</span>`).join('')}
               ${subCap ? `<span class="badge accent">⚡ ${esc(subCap)}</span>` : ''}
+              ${tasksCap ? `<span class="badge accent">🔄 ${esc(tasksCap)}</span>` : ''}
               <span class="badge">📐 ${schemaCount}/${tools.length} outputSchema + structuredContent</span>
               <span class="badge">✨ completion/complete</span>
             </div>
@@ -2823,10 +3245,167 @@ async function renderWorkspace(projectId) {
     }
   }
 
+  async function openReadinessExportModal(venueOverride = null) {
+    if (venueOverride) state.readinessVenue = venueOverride;
+    const venue = state.readinessVenue || 'neurips';
+    let rep;
+    try {
+      rep = await api(
+        `/api/projects/${encodeURIComponent(projectId)}/readiness?venue=${encodeURIComponent(venue)}`
+      );
+    } catch (err) {
+      showToast(err.message);
+      return;
+    }
+
+    const scoreColor = rep.score >= 85 ? 'var(--accent)' : rep.score >= 65 ? 'var(--amber)' : 'var(--red)';
+    const sevIcon = (sev) => (sev === 'pass' ? '✅' : sev === 'error' ? '❌' : sev === 'warning' ? '⚠️' : 'ℹ️');
+
+    showModal(
+      `📊 ${t('readinessExport')} — arXiv, Camera-Ready, Markdown & HTML`,
+      `
+      <div class="readiness-hero">
+        <div style="display:flex;align-items:center;gap:14px">
+          <div class="readiness-score" style="color:${scoreColor}">${rep.score}/100</div>
+          <div>
+            <div style="font-weight:700;font-size:13.5px">${rep.ready_for_submission ? '✅ Ready for Submission' : '⚠️ Review Items Before Submitting'}</div>
+            <div style="font-size:11.8px;color:var(--text-muted)">
+              ${rep.total_words} words · Abstract ${rep.abstract_words}/${rep.max_abstract_words}w · ~${rep.estimated_pages}/${rep.max_pages} pages (${esc(rep.venue)})
+            </div>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px">
+          <label style="font-size:11.5px;color:var(--text-muted)">Venue:</label>
+          <select id="readiness-venue-select" style="padding:4px 8px;font-size:12px">
+            <option value="neurips" ${venue === 'neurips' ? 'selected' : ''}>NeurIPS (9p)</option>
+            <option value="icml" ${venue === 'icml' ? 'selected' : ''}>ICML (8p)</option>
+            <option value="iclr" ${venue === 'iclr' ? 'selected' : ''}>ICLR (10p)</option>
+            <option value="ieee" ${venue === 'ieee' ? 'selected' : ''}>IEEE Conf (6p)</option>
+            <option value="acm" ${venue === 'acm' ? 'selected' : ''}>ACM (10p)</option>
+            <option value="thesis" ${venue === 'thesis' ? 'selected' : ''}>Thesis / PhD</option>
+            <option value="general" ${venue === 'general' ? 'selected' : ''}>General (12p)</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:6px">
+        <strong>Pre-Flight Checklist</strong>
+        ${(rep.checks || [])
+          .map(
+            (c) => `
+          <div class="readiness-check-row ${esc(c.severity)}">
+            <div>
+              <div style="font-weight:600">${sevIcon(c.severity)} ${esc(c.title)}</div>
+              <div style="font-size:11.5px;color:var(--text-muted)">${esc(c.detail)}</div>
+            </div>
+            <span class="badge ${c.severity === 'pass' ? 'accent' : c.severity === 'error' ? 'red' : c.severity === 'warning' ? 'amber' : ''}">${esc(c.severity)}</span>
+          </div>
+        `
+          )
+          .join('')}
+      </div>
+
+      ${
+        rep.todo_leaks && rep.todo_leaks.length > 0
+          ? `<div style="display:flex;flex-direction:column;gap:5px">
+              <strong>⚠️ TODO / Comment Leaks (click to jump)</strong>
+              <div class="mcp-chip-grid">
+                ${rep.todo_leaks
+                  .slice(0, 10)
+                  .map(
+                    (tk) =>
+                      `<button class="sm btn-jump-todo" data-file="${esc(tk.file)}" data-line="${tk.line}">${esc(tk.file)}:${tk.line}</button>`
+                  )
+                  .join('')}
+              </div>
+            </div>`
+          : ''
+      }
+
+      ${
+        rep.section_words && rep.section_words.length > 0
+          ? `<div style="display:flex;flex-direction:column;gap:5px">
+              <strong>Word Breakdown by Section</strong>
+              <div class="mcp-chip-grid">
+                ${rep.section_words
+                  .slice(0, 12)
+                  .map(
+                    (s) =>
+                      `<span class="badge" title="${esc(s.file)}:${s.line}">${esc(s.title)}: <strong>${s.words}w</strong></span>`
+                  )
+                  .join('')}
+              </div>
+            </div>`
+          : ''
+      }
+
+      <div style="display:flex;flex-direction:column;gap:8px;padding-top:10px;border-top:1px solid var(--border)">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+          <strong>🚀 1-Click arXiv & Multi-Format Export</strong>
+          <div style="display:flex;gap:12px;font-size:12px">
+            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+              <input type="checkbox" id="exp-flatten" checked /> Flatten \\input files
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+              <input type="checkbox" id="exp-strip-comments" checked /> Strip % comments
+            </label>
+          </div>
+        </div>
+        <div class="export-card-grid">
+          <button id="btn-exp-arxiv-tgz" class="primary sm" style="justify-content:center">📦 arXiv .tar.gz</button>
+          <button id="btn-exp-arxiv-zip" class="sm" style="justify-content:center">🗜 arXiv .zip</button>
+          <button id="btn-exp-arxiv-tex" class="sm" style="justify-content:center">📄 Flattened .tex</button>
+          <button id="btn-exp-markdown" class="sm" style="justify-content:center">📝 Markdown (.md)</button>
+          <button id="btn-exp-html" class="sm" style="justify-content:center">🌐 Standalone HTML</button>
+          <button id="btn-exp-git-bundle" class="sm" style="justify-content:center">🔀 Git .bundle</button>
+        </div>
+      </div>
+    `,
+      true
+    );
+
+    document.getElementById('readiness-venue-select').onchange = (e) => {
+      openReadinessExportModal(e.target.value);
+    };
+    document.querySelectorAll('.btn-jump-todo').forEach((btn) => {
+      btn.onclick = () => {
+        closeModal();
+        openFileByPath(btn.dataset.file, Number(btn.dataset.line));
+      };
+    });
+    const buildArxivUrl = (fmt) => {
+      const flatten = document.getElementById('exp-flatten')?.checked ?? true;
+      const strip = document.getElementById('exp-strip-comments')?.checked ?? true;
+      return `/api/projects/${encodeURIComponent(projectId)}/export/arxiv?format=${encodeURIComponent(fmt)}&flatten=${flatten}&strip_comments=${strip}`;
+    };
+    document.getElementById('btn-exp-arxiv-tgz').onclick = () => {
+      window.location.href = buildArxivUrl('tar.gz');
+    };
+    document.getElementById('btn-exp-arxiv-zip').onclick = () => {
+      window.location.href = buildArxivUrl('zip');
+    };
+    document.getElementById('btn-exp-arxiv-tex').onclick = () => {
+      window.location.href = buildArxivUrl('tex');
+    };
+    document.getElementById('btn-exp-markdown').onclick = () => {
+      window.location.href = `/api/projects/${encodeURIComponent(projectId)}/export/markdown`;
+    };
+    document.getElementById('btn-exp-html').onclick = () => {
+      window.location.href = `/api/projects/${encodeURIComponent(projectId)}/export/html`;
+    };
+    document.getElementById('btn-exp-git-bundle').onclick = () => {
+      window.location.href = `/api/projects/${encodeURIComponent(projectId)}/git/bundle`;
+    };
+  }
+
   function openCommandPalette() {
     const { outline } = getProjectMeta();
     const commands = [
       { label: '▶ Compile PDF', hint: 'Ctrl+Enter', run: () => triggerCompile(false) },
+      { label: '🎯 SyncTeX: Jump Cursor to PDF Page', hint: 'SyncTeX', run: () => syncCursorToPdf() },
+      { label: '📊 Publication Readiness & arXiv Export', hint: 'Modal', run: () => openReadinessExportModal() },
+      { label: '📷 Image → LaTeX Vision OCR', hint: 'AI Hub', run: () => { state.sidebarTab = 'ai'; state.aiSubTab = 'ocr'; renderSidebar(); } },
+      { label: '🌐 Search Academic Papers (OpenAlex)', hint: 'BibTeX', run: () => { state.sidebarTab = 'bibtex'; renderSidebar(); setTimeout(() => document.getElementById('doi-input')?.focus(), 40); } },
       { label: '🔍 Search Across All Files', hint: 'Ctrl+Shift+F', run: () => { state.sidebarTab = 'search'; renderSidebar(); setTimeout(() => document.getElementById('proj-search-input')?.focus(), 40); } },
       { label: '🤖 Open AI & MCP Hub', hint: 'Sidebar', run: () => { state.sidebarTab = 'ai'; renderSidebar(); } },
       { label: '⚡ MCP Studio & Git Repo Bundle', hint: 'Modal', run: () => openGitMcpModal() },
@@ -2896,7 +3475,18 @@ async function renderWorkspace(projectId) {
   document.getElementById('btn-lang').onclick = toggleLang;
   document.getElementById('btn-share').onclick = openShareModal;
   document.getElementById('btn-history').onclick = openHistoryModal;
+  document.getElementById('btn-readiness').onclick = () => openReadinessExportModal();
   document.getElementById('btn-git-mcp').onclick = () => openGitMcpModal();
+  document.getElementById('sb-goal').onclick = () => {
+    const next = prompt('Set project word count goal:', String(state.wordGoal));
+    const parsed = Number(next);
+    if (parsed && parsed >= 100) {
+      state.wordGoal = Math.round(parsed);
+      localStorage.setItem(`rustlatex.goal.${projectId}`, String(state.wordGoal));
+      updateWordGoalBar();
+      showToast(`Word goal set to ${state.wordGoal} words`);
+    }
+  };
   document.getElementById('btn-font-dec').onclick = () => {
     state.fontSize = Math.max(11, state.fontSize - 1);
     localStorage.setItem('rustlatex.fontSize', String(state.fontSize));
@@ -3084,6 +3674,7 @@ async function renderWorkspace(projectId) {
   updateSyncBadge();
   updateCommentsBadge();
   updateProposalsBadge();
+  updateWordGoalBar();
   renderSidebar();
   renderDiagnosticsDrawer(false);
   renderPreviewBannerAndMeta();

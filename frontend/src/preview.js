@@ -240,6 +240,13 @@ export function renderInstantLatexHtml({
 
   const citedOrder = [];
   const citedSet = new Set();
+  const footnotes = [];
+
+  function sanitizeHref(rawUrl) {
+    const trimmed = String(rawUrl || '').trim();
+    if (/^(https?:\/\/|mailto:|#)/i.test(trimmed)) return trimmed;
+    return '#';
+  }
 
   function formatInline(raw) {
     // Protect inline math $...$ before HTML escaping
@@ -256,6 +263,7 @@ export function renderInstantLatexHtml({
       .replace(/\\\\/g, '<br/>')
       .replace(/\\quad\b/g, '&emsp;')
       .replace(/\\qquad\b/g, '&emsp;&emsp;')
+      .replace(/\\noindent\b/g, '')
       .replace(/~/g, '&nbsp;')
       .replace(/\\%/g, '%')
       .replace(/\\&amp;/g, '&amp;')
@@ -265,8 +273,15 @@ export function renderInstantLatexHtml({
       .replace(/---/g, '&mdash;')
       .replace(/--/g, '&ndash;');
 
+    // Footnotes
+    s = s.replace(/\\footnote\{([^{}]*)\}/g, (_, body) => {
+      const n = footnotes.length + 1;
+      footnotes.push(body);
+      return `<sup class="paper-fn-ref" title="${body.replace(/"/g, '&quot;')}">[${n}]</sup>`;
+    });
+
     // Resolve citations
-    s = s.replace(/\\cite(?:\[[^\]]*\])?\{([^}]+)\}/g, (_, keyStr) => {
+    s = s.replace(/\\cite[a-zA-Z*]*(?:\[[^\]]*\])*\{([^}]+)\}/g, (_, keyStr) => {
       const keys = keyStr.split(',').map((k) => k.trim()).filter(Boolean);
       const nums = keys.map((k) => {
         if (!citedSet.has(k)) {
@@ -296,8 +311,9 @@ export function renderInstantLatexHtml({
         .replace(/\\emph\{([^{}]*)\}/g, '<em>$1</em>')
         .replace(/\\texttt\{([^{}]*)\}/g, '<code style="background:#f1f5f9;padding:1px 4px;border-radius:3px;font-size:0.9em">$1</code>')
         .replace(/\\underline\{([^{}]*)\}/g, '<u>$1</u>')
-        .replace(/\\href\{([^}]*)\}\{([^{}]*)\}/g, '<a href="$1" target="_blank" rel="noopener">$2</a>')
-        .replace(/\\url\{([^}]*)\}/g, '<a href="$1" target="_blank" rel="noopener">$1</a>')
+        .replace(/\\textsc\{([^{}]*)\}/g, '<span style="font-variant:small-caps">$1</span>')
+        .replace(/\\href\{([^}]*)\}\{([^{}]*)\}/g, (_, u, label) => `<a href="${sanitizeHref(u)}" target="_blank" rel="noopener noreferrer">${label}</a>`)
+        .replace(/\\url\{([^}]*)\}/g, (_, u) => `<a href="${sanitizeHref(u)}" target="_blank" rel="noopener noreferrer">${u}</a>`)
         .replace(/\\label\{[^}]*\}/g, '');
     }
 
@@ -310,7 +326,7 @@ export function renderInstantLatexHtml({
   let inBody = false;
   let paraLines = [];
   let paraOrigin = null;
-  let sec = 0, sub = 0, subsub = 0, eq = 0, tab = 0, fig = 0;
+  let sec = 0, sub = 0, subsub = 0, eq = 0, tab = 0, fig = 0, alg = 0;
 
   const flushPara = () => {
     if (paraLines.length > 0 && paraOrigin) {
@@ -366,10 +382,14 @@ export function renderInstantLatexHtml({
       continue;
     }
 
-    // Verbatim / lstlisting
-    if (t.includes('\\begin{verbatim}') || t.includes('\\begin{lstlisting}')) {
+    // Verbatim / lstlisting / minted
+    if (t.includes('\\begin{verbatim}') || t.includes('\\begin{lstlisting}') || t.includes('\\begin{minted}')) {
       flushPara();
-      const endTag = t.includes('lstlisting') ? '\\end{lstlisting}' : '\\end{verbatim}';
+      const endTag = t.includes('lstlisting')
+        ? '\\end{lstlisting}'
+        : t.includes('minted')
+          ? '\\end{minted}'
+          : '\\end{verbatim}';
       const code = [];
       i++;
       while (i < expanded.length && !expanded[i].text.includes(endTag)) {
@@ -377,6 +397,74 @@ export function renderInstantLatexHtml({
         i++;
       }
       parts.push(`<pre class="paper-verbatim" ${attr}><code>${escapeHtml(code.join('\n'))}</code></pre>`);
+      continue;
+    }
+
+    // Algorithm / Algorithmic pseudocode box (NeurIPS / ICML / IEEE style)
+    if (t.includes('\\begin{algorithm}') || t.includes('\\begin{algorithmic}')) {
+      flushPara();
+      const isOuter = t.includes('\\begin{algorithm}');
+      const endTag = isOuter ? '\\end{algorithm}' : '\\end{algorithmic}';
+      alg++;
+      let caption = '';
+      const steps = [];
+      let lineNum = 0;
+      i++;
+      while (i < expanded.length && !stripComment(expanded[i].text).includes(endTag)) {
+        const l = stripComment(expanded[i].text).trim();
+        const cap = extractBraced(l, '\\caption');
+        if (cap !== null) {
+          caption = cap;
+        } else if (
+          l &&
+          !l.startsWith('\\label{') &&
+          !l.startsWith('\\begin{algorithmic}') &&
+          !l.startsWith('\\end{algorithmic}')
+        ) {
+          if (l.startsWith('\\Require')) {
+            steps.push(`<div class="alg-io"><strong>Require:</strong> ${formatInline(l.replace(/^\\Require\s*/, ''))}</div>`);
+          } else if (l.startsWith('\\Ensure')) {
+            steps.push(`<div class="alg-io"><strong>Ensure:</strong> ${formatInline(l.replace(/^\\Ensure\s*/, ''))}</div>`);
+          } else {
+            lineNum++;
+            const rendered = l
+              .replace(/^\\State\s*/, '')
+              .replace(/^\\For\{([^}]*)\}/, '<strong>for</strong> $1 <strong>do</strong>')
+              .replace(/^\\EndFor\b/, '<strong>end for</strong>')
+              .replace(/^\\While\{([^}]*)\}/, '<strong>while</strong> $1 <strong>do</strong>')
+              .replace(/^\\EndWhile\b/, '<strong>end while</strong>')
+              .replace(/^\\If\{([^}]*)\}/, '<strong>if</strong> $1 <strong>then</strong>')
+              .replace(/^\\ElsIf\{([^}]*)\}/, '<strong>else if</strong> $1 <strong>then</strong>')
+              .replace(/^\\Else\b/, '<strong>else</strong>')
+              .replace(/^\\EndIf\b/, '<strong>end if</strong>')
+              .replace(/^\\Return\s*/, '<strong>return</strong> ');
+            steps.push(
+              `<div class="alg-line"><span class="alg-ln">${lineNum}:</span><span>${formatInline(rendered)}</span></div>`
+            );
+          }
+        }
+        i++;
+      }
+      parts.push(
+        `<div class="paper-algorithm" ${attr}>
+          <div class="paper-algorithm-head"><strong>Algorithm ${alg}</strong>${caption ? ` — ${formatInline(caption)}` : ''}</div>
+          <div class="paper-algorithm-body">${steps.join('')}</div>
+        </div>`
+      );
+      continue;
+    }
+
+    // Callout / tcolorbox
+    if (t.includes('\\begin{tcolorbox}')) {
+      flushPara();
+      const buf = [];
+      i++;
+      while (i < expanded.length && !stripComment(expanded[i].text).includes('\\end{tcolorbox}')) {
+        const l = stripComment(expanded[i].text).trim();
+        if (l) buf.push(l);
+        i++;
+      }
+      parts.push(`<div class="paper-callout" ${attr}>${formatInline(buf.join(' '))}</div>`);
       continue;
     }
 
@@ -495,22 +583,22 @@ export function renderInstantLatexHtml({
       continue;
     }
 
-    // Table
-    if (t.includes('\\begin{table}') || t.includes('\\begin{tabular}')) {
+    // Table / tabular / tabularx
+    if (t.includes('\\begin{table}') || t.includes('\\begin{tabular}') || t.includes('\\begin{tabularx}')) {
       flushPara();
       const isTable = t.includes('\\begin{table}');
-      const endTag = isTable ? '\\end{table}' : '\\end{tabular}';
+      const endTag = isTable ? '\\end{table}' : t.includes('\\begin{tabularx}') ? '\\end{tabularx}' : '\\end{tabular}';
       if (isTable) tab++;
       let caption = '';
       const rows = [];
-      let inTabular = t.includes('\\begin{tabular}');
+      let inTabular = t.includes('\\begin{tabular}') || t.includes('\\begin{tabularx}');
       i++;
       while (i < expanded.length && !stripComment(expanded[i].text).includes(endTag)) {
         const l = stripComment(expanded[i].text).trim();
         const cap = extractBraced(l, '\\caption');
         if (cap !== null) caption = cap;
-        if (l.includes('\\begin{tabular}')) { inTabular = true; i++; continue; }
-        if (l.includes('\\end{tabular}')) { inTabular = false; i++; continue; }
+        if (l.includes('\\begin{tabular}') || l.includes('\\begin{tabularx}')) { inTabular = true; i++; continue; }
+        if (l.includes('\\end{tabular}') || l.includes('\\end{tabularx}')) { inTabular = false; i++; continue; }
         if (inTabular && l && !/^\\(?:toprule|midrule|bottomrule|hline)/.test(l)) {
           const cleanRow = l.replace(/\\\\\s*$/, '').trim();
           if (cleanRow) {
@@ -602,6 +690,14 @@ export function renderInstantLatexHtml({
     paraLines.push(t);
   }
   flushPara();
+
+  // Render Footnotes if any
+  if (footnotes.length > 0) {
+    const fnHtml = footnotes
+      .map((fn, idx) => `<div class="paper-fn-item"><strong>[${idx + 1}]</strong> ${fn}</div>`)
+      .join('');
+    parts.push(`<div class="paper-footnotes">${fnHtml}</div>`);
+  }
 
   // Render References if citations exist
   if (citedOrder.length > 0) {

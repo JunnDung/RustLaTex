@@ -6,6 +6,7 @@ pub mod build;
 pub mod chat;
 pub mod comments;
 pub mod db;
+pub mod export;
 pub mod files;
 pub mod git_sync;
 pub mod history;
@@ -23,13 +24,14 @@ use axum::{
 };
 use tower_http::trace::TraceLayer;
 
-use crate::{build::BuildCoordinator, db::Database, sync::SyncHub};
+use crate::{build::BuildCoordinator, db::Database, mcp::McpTaskStore, sync::SyncHub};
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
     pub sync: SyncHub,
     pub builds: BuildCoordinator,
+    pub tasks: McpTaskStore,
 }
 
 impl AppState {
@@ -38,6 +40,7 @@ impl AppState {
             db,
             sync: SyncHub::new(),
             builds: BuildCoordinator::new(),
+            tasks: McpTaskStore::new(),
         }
     }
 }
@@ -113,12 +116,30 @@ pub fn build_router(state: AppState) -> Router {
             "/api/projects/{project_id}/export.zip",
             get(archive::export_project_zip),
         )
-        // PDF compilation & artifact
+        // PDF compilation, artifact & SyncTeX bidirectional jump
         .route(
             "/api/projects/{project_id}/builds",
             get(build::get_builds).post(build::trigger_build),
         )
         .route("/api/projects/{project_id}/pdf", get(build::get_latest_pdf))
+        .route("/api/projects/{project_id}/synctex", get(build::lookup_synctex))
+        // Publication Readiness & Multi-Format Export (arXiv .tar.gz/.zip/.tex, Markdown, HTML)
+        .route(
+            "/api/projects/{project_id}/readiness",
+            get(export::get_readiness_report),
+        )
+        .route(
+            "/api/projects/{project_id}/export/arxiv",
+            get(export::export_arxiv_archive),
+        )
+        .route(
+            "/api/projects/{project_id}/export/markdown",
+            get(export::export_markdown),
+        )
+        .route(
+            "/api/projects/{project_id}/export/html",
+            get(export::export_standalone_html),
+        )
         // Version History (Snapshots & Diffs)
         .route(
             "/api/projects/{project_id}/snapshots",
@@ -185,13 +206,38 @@ pub fn build_router(state: AppState) -> Router {
             get(ai::get_ai_context_bundle),
         )
         .route(
+            "/api/projects/{project_id}/ai/models",
+            post(ai::list_ai_models),
+        )
+        .route(
             "/api/projects/{project_id}/ai/assist",
             post(ai::run_ai_assist),
         )
-        // DOI / arXiv Citation Lookup & BibTeX Formatter
+        .route(
+            "/api/projects/{project_id}/ai/stream",
+            post(ai::stream_ai_assist),
+        )
+        .route(
+            "/api/projects/{project_id}/ai/ocr",
+            post(ai::run_image_to_latex_ocr)
+                .layer(DefaultBodyLimit::max(14 * 1024 * 1024)),
+        )
+        // DOI / arXiv / OpenAlex Literature Search, Citation Audit & BibTeX Formatter
         .route(
             "/api/projects/{project_id}/bibtex/lookup",
             post(bibtex::lookup_citation),
+        )
+        .route(
+            "/api/projects/{project_id}/bibtex/search",
+            post(bibtex::search_literature),
+        )
+        .route(
+            "/api/projects/{project_id}/bibtex/append",
+            post(bibtex::append_citation),
+        )
+        .route(
+            "/api/projects/{project_id}/bibtex/audit",
+            get(bibtex::audit_bibliography),
         )
         .route(
             "/api/projects/{project_id}/bibtex/format",

@@ -168,6 +168,20 @@ pub struct McpAuditEntry {
     pub created_at: String,
 }
 
+pub struct SyncTexIndex {
+    pub build_id: String,
+    pub source_revision: i64,
+    pub page_count: usize,
+    pub entries: Vec<SyncTexEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncTexEntry {
+    pub file: String,
+    pub line: usize,
+    pub page: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildRecord {
     pub id: String,
@@ -182,6 +196,10 @@ pub struct BuildRecord {
     pub triggered_by: Option<String>,
     pub created_at: String,
     pub finished_at: Option<String>,
+    #[serde(default)]
+    pub page_count: usize,
+    #[serde(default)]
+    pub has_synctex: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -366,6 +384,8 @@ impl Database {
                 pdf_blob BLOB,
                 log_text TEXT NOT NULL DEFAULT '',
                 diagnostics_json TEXT NOT NULL DEFAULT '[]',
+                synctex_json TEXT NOT NULL DEFAULT '[]',
+                page_count INTEGER NOT NULL DEFAULT 0,
                 duration_ms INTEGER,
                 triggered_by TEXT,
                 created_at TEXT NOT NULL,
@@ -464,9 +484,17 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_mcp_audit_project ON mcp_audit_log(project_id, id DESC);
             "#,
         )?;
-        // Safe migration for existing v0.2 SQLite databases missing doc_epoch
+        // Safe migrations for existing SQLite databases
         let _ = conn.execute(
             "ALTER TABLE project_files ADD COLUMN doc_epoch INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE builds ADD COLUMN synctex_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE builds ADD COLUMN page_count INTEGER NOT NULL DEFAULT 0",
             [],
         );
         Ok(())
@@ -1425,6 +1453,8 @@ impl Database {
             triggered_by: triggered_by.map(|s| s.to_string()),
             created_at: now,
             finished_at: None,
+            page_count: 0,
+            has_synctex: false,
         })
     }
 
@@ -1441,17 +1471,64 @@ impl Database {
         diagnostics: &[Diagnostic],
         duration_ms: i64,
     ) -> Result<BuildRecord, rusqlite::Error> {
+        self.finish_build_with_synctex(
+            build_id,
+            project_id,
+            source_revision,
+            engine_used,
+            succeeded,
+            pdf_blob,
+            log_text,
+            diagnostics,
+            &[],
+            0,
+            duration_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_build_with_synctex(
+        &self,
+        build_id: &str,
+        project_id: &str,
+        source_revision: i64,
+        engine_used: &str,
+        succeeded: bool,
+        pdf_blob: Option<&[u8]>,
+        log_text: &str,
+        diagnostics: &[Diagnostic],
+        synctex: &[SyncTexEntry],
+        page_count: usize,
+        duration_ms: i64,
+    ) -> Result<BuildRecord, rusqlite::Error> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let finished_at = now_iso();
         let status = if succeeded { "succeeded" } else { "failed" };
         let diag_json = serde_json::to_string(diagnostics).unwrap_or_else(|_| "[]".to_string());
+        let synctex_json = serde_json::to_string(synctex).unwrap_or_else(|_| "[]".to_string());
+        let resolved_pages = if page_count > 0 {
+            page_count
+        } else {
+            synctex.iter().map(|s| s.page).max().unwrap_or(0)
+        };
 
         tx.execute(
             "UPDATE builds SET engine = ?1, status = ?2, pdf_blob = ?3, log_text = ?4, diagnostics_json = ?5,
-                    duration_ms = ?6, finished_at = ?7
-             WHERE id = ?8",
-            params![engine_used, status, pdf_blob, log_text, diag_json, duration_ms, finished_at, build_id],
+                    synctex_json = ?6, page_count = ?7, duration_ms = ?8, finished_at = ?9
+             WHERE id = ?10",
+            params![
+                engine_used,
+                status,
+                pdf_blob,
+                log_text,
+                diag_json,
+                synctex_json,
+                resolved_pages as i64,
+                duration_ms,
+                finished_at,
+                build_id
+            ],
         )?;
 
         if succeeded && pdf_blob.is_some() {
@@ -1486,6 +1563,8 @@ impl Database {
             triggered_by,
             created_at,
             finished_at: Some(finished_at),
+            page_count: resolved_pages,
+            has_synctex: !synctex.is_empty(),
         })
     }
 
@@ -1493,7 +1572,8 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT id, project_id, source_revision, engine, status, log_text, diagnostics_json,
-                    duration_ms, pdf_blob IS NOT NULL, triggered_by, created_at, finished_at
+                    duration_ms, pdf_blob IS NOT NULL, triggered_by, created_at, finished_at,
+                    page_count, length(synctex_json) > 2
              FROM builds WHERE project_id = ?1 ORDER BY rowid DESC LIMIT 1",
             params![project_id],
             |row| {
@@ -1512,6 +1592,8 @@ impl Database {
                     triggered_by: row.get(9)?,
                     created_at: row.get(10)?,
                     finished_at: row.get(11)?,
+                    page_count: row.get::<_, i64>(12).unwrap_or(0).max(0) as usize,
+                    has_synctex: row.get::<_, i64>(13).unwrap_or(0) != 0,
                 })
             },
         )
@@ -1522,7 +1604,8 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, source_revision, engine, status, log_text, diagnostics_json,
-                    duration_ms, pdf_blob IS NOT NULL, triggered_by, created_at, finished_at
+                    duration_ms, pdf_blob IS NOT NULL, triggered_by, created_at, finished_at,
+                    page_count, length(synctex_json) > 2
              FROM builds WHERE project_id = ?1 ORDER BY rowid DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![project_id, limit], |row| {
@@ -1541,9 +1624,37 @@ impl Database {
                 triggered_by: row.get(9)?,
                 created_at: row.get(10)?,
                 finished_at: row.get(11)?,
+                page_count: row.get::<_, i64>(12).unwrap_or(0).max(0) as usize,
+                has_synctex: row.get::<_, i64>(13).unwrap_or(0) != 0,
             })
         })?;
         rows.collect()
+    }
+
+    pub fn get_last_good_synctex(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<SyncTexIndex>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT b.id, b.source_revision, b.page_count, b.synctex_json
+             FROM projects p
+             JOIN builds b ON b.id = p.last_good_build_id
+             WHERE p.id = ?1",
+            params![project_id],
+            |row| {
+                let raw: String = row.get(3)?;
+                let entries: Vec<SyncTexEntry> = serde_json::from_str(&raw).unwrap_or_default();
+                let pc = row.get::<_, i64>(2).unwrap_or(0).max(0) as usize;
+                Ok(SyncTexIndex {
+                    build_id: row.get(0)?,
+                    source_revision: row.get(1)?,
+                    page_count: pc,
+                    entries,
+                })
+            },
+        )
+        .optional()
     }
 
     pub fn get_last_good_pdf(&self, project_id: &str) -> Result<Option<(String, i64, Vec<u8>)>, rusqlite::Error> {

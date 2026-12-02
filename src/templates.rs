@@ -37,6 +37,18 @@ pub fn list_templates() -> Vec<TemplateMeta> {
             main_file: "main.tex",
         },
         TemplateMeta {
+            id: "neurips",
+            name: "NeurIPS / ICLR ML Paper",
+            description: "Modern ML research template with AMS theorems, pseudocode algorithm, ablation table, and references.",
+            main_file: "main.tex",
+        },
+        TemplateMeta {
+            id: "thesis",
+            name: "Master's / PhD Thesis",
+            description: "Multi-chapter academic thesis with custom macros, chapter files, and structured bibliography.",
+            main_file: "main.tex",
+        },
+        TemplateMeta {
             id: "vn-report",
             name: "Báo cáo Khoa học (Tiếng Việt)",
             description: "Mẫu báo cáo nghiên cứu tiếng Việt UTF-8 đầy đủ chương mục, bảng biểu và tài liệu tham khảo.",
@@ -71,6 +83,58 @@ pub fn get_template(id: &str) -> ProjectTemplate {
                 TemplateFile {
                     path: "main.tex",
                     content: IEEE_MAIN_TEX.as_bytes(),
+                    is_binary: false,
+                    mime_type: "application/x-tex",
+                },
+                TemplateFile {
+                    path: "references.bib",
+                    content: SAMPLE_BIB.as_bytes(),
+                    is_binary: false,
+                    mime_type: "application/x-bibtex",
+                },
+            ],
+        },
+        "neurips" => ProjectTemplate {
+            meta: list_templates().into_iter().find(|t| t.id == "neurips").unwrap(),
+            files: vec![
+                TemplateFile {
+                    path: "main.tex",
+                    content: NEURIPS_MAIN_TEX.as_bytes(),
+                    is_binary: false,
+                    mime_type: "application/x-tex",
+                },
+                TemplateFile {
+                    path: "sections/method.tex",
+                    content: NEURIPS_METHOD_TEX.as_bytes(),
+                    is_binary: false,
+                    mime_type: "application/x-tex",
+                },
+                TemplateFile {
+                    path: "references.bib",
+                    content: SAMPLE_BIB.as_bytes(),
+                    is_binary: false,
+                    mime_type: "application/x-bibtex",
+                },
+            ],
+        },
+        "thesis" => ProjectTemplate {
+            meta: list_templates().into_iter().find(|t| t.id == "thesis").unwrap(),
+            files: vec![
+                TemplateFile {
+                    path: "main.tex",
+                    content: THESIS_MAIN_TEX.as_bytes(),
+                    is_binary: false,
+                    mime_type: "application/x-tex",
+                },
+                TemplateFile {
+                    path: "chapters/ch1_intro.tex",
+                    content: THESIS_CH1_TEX.as_bytes(),
+                    is_binary: false,
+                    mime_type: "application/x-tex",
+                },
+                TemplateFile {
+                    path: "chapters/ch2_related.tex",
+                    content: THESIS_CH2_TEX.as_bytes(),
                     is_binary: false,
                     mime_type: "application/x-tex",
                 },
@@ -425,4 +489,144 @@ For any two concurrent edits $A$ and $B$:
 \section{Slide 4: Get Started}
 Run \texttt{cargo run --locked} or \texttt{docker compose up}, open your browser, and share an invite link!
 \end{document}
+"#;
+
+const NEURIPS_MAIN_TEX: &str = r#"\documentclass[10pt]{article}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+
+\title{Sparse State-Space Collaborative Optimization for Fast Document Synthesis}
+\author{Anonymous Authors \\ Submitted to NeurIPS / ICLR 2026}
+\date{2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We propose a deterministic, low-memory collaborative optimization framework for structured scientific documents. By combining conflict-free state vectors with incremental sub-millisecond verification, our approach achieves strong convergence bounds while reducing peak memory usage by over $50\times$ relative to cloud-hosted baselines.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:neurips-intro}
+Large-scale collaborative research workflows demand reproducible typesetting, sub-second mathematical feedback, and verified citation grounding \cite{shapiro2011crdt,lamport1994latex}.
+
+\input{sections/method}
+
+\section{Ablation Study}
+\label{sec:ablation}
+
+Table~\ref{tab:ablation} summarizes wall-clock build latency and peak RSS memory across configurations.
+
+\begin{table}[h]
+\centering
+\caption{Ablation over synchronization and compilation engines}
+\label{tab:ablation}
+\begin{tabular}{lrrr}
+\toprule
+Configuration & P95 Sync (ms) & Build Time (ms) & Peak RAM (MB) \\
+\midrule
+Cloud Baseline & 310 & 4,200 & 1,800 \\
+RustLaTex (Tectonic) & 98 & 620 & 94 \\
+RustLaTex (Fast-PDF) & \textbf{78} & \textbf{3} & \textbf{15} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Conclusion}
+Our analysis and benchmarks establish that lightweight single-binary architectures can outperform multi-service cloud stacks on both latency and reproducibility.
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}
+"#;
+
+const NEURIPS_METHOD_TEX: &str = r#"\section{Method \& Theoretical Guarantees}
+\label{sec:neurips-method}
+
+Let $\mathcal{S}$ denote the state lattice of replicated document edits equipped with a join-semilattice merge operator $\sqcup$.
+
+\begin{theorem}[Strong Eventual Convergence]
+\label{thm:convergence}
+For any finite set of concurrent edit deltas $\{ \delta_1, \dots, \delta_k \}$ generated offline across $N$ co-authors, every replica delivering the same set converges to an identical state $S^* = \bigsqcup_{i=1}^{k} \delta_i$.
+\end{theorem}
+
+\begin{proof}
+Because $\sqcup$ is associative, commutative, and idempotent over causal state vectors, permutation of delivery order leaves $S^*$ invariant \cite{shapiro2011crdt}.
+\end{proof}
+
+\begin{algorithm}[h]
+\caption{Persist-Before-Ack CRDT Synchronization}
+\label{alg:sync}
+\begin{algorithmic}[1]
+\Require Incoming delta $\delta$, client vector $V_c$, WAL storage $\mathcal{D}$
+\Ensure Durable revision $r$ and broadcast delta
+\State Apply $\delta$ to in-memory Yrs document $S \leftarrow S \sqcup \delta$
+\State Commit $(\delta, r+1)$ atomically to SQLite WAL $\mathcal{D}$
+\State Send $\text{ACK}(r+1)$ to originating peer
+\State Broadcast $\delta$ to all active collaborators in room
+\end{algorithmic}
+\end{algorithm}
+"#;
+
+const THESIS_MAIN_TEX: &str = r#"\documentclass[12pt,a4paper]{report}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+
+\title{Local-First Collaborative Systems for Reproducible Scientific Authoring}
+\author{Candidate Name \\ Department of Computer Science \\ Advisor: Prof. Advisor Name}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This thesis investigates conflict-free real-time collaboration, deterministic incremental compilation, and verifiable AI-agent protocols (MCP) for academic writing environments.
+\end{abstract}
+
+\tableofcontents
+
+\input{chapters/ch1_intro}
+\input{chapters/ch2_related}
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}
+"#;
+
+const THESIS_CH1_TEX: &str = r#"\chapter{Introduction}
+\label{ch:intro}
+
+\section{Motivation}
+Scientific manuscripts evolve across months of iterative collaboration among advisors, students, and automated research assistants \cite{knuth1984tex,lamport1994latex}.
+
+\section{Research Contributions}
+\begin{enumerate}
+  \item A single-binary Rust architecture achieving sub-15 MB memory footprints for multi-user editing.
+  \item Human-in-the-loop visual diff proposals integrating MCP 2026-07-28 agents safely into academic drafts.
+  \item Deterministic arXiv camera-ready packaging with automated citation and cross-reference verification.
+\end{enumerate}
+"#;
+
+const THESIS_CH2_TEX: &str = r#"\chapter{Background \& Related Work}
+\label{ch:related}
+
+\section{Conflict-Free Replicated Data Types}
+State-based and operation-based CRDTs guarantee convergence without central locks \cite{shapiro2011crdt}. Given embedding vectors $x, y \in \mathbb{R}^d$, we measure semantic alignment via:
+\begin{equation}
+\label{eq:cosine}
+\text{sim}(x, y) = \frac{x^\top y}{\norm{x}_2 \norm{y}_2}
+\end{equation}
+
+Equation~\ref{eq:cosine} underpins our literature retrieval evaluation discussed in Chapter~\ref{ch:intro}.
 "#;

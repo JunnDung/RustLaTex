@@ -1,5 +1,5 @@
 # Stage 1: Build lightweight CodeMirror 6 + Yjs + KaTeX frontend bundle
-FROM node:22-slim AS frontend-builder
+FROM node:24-slim AS frontend-builder
 WORKDIR /build/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund

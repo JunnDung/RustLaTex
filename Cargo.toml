@@ -1,6 +1,6 @@
 [package]
 name = "rustlatex"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 description = "Fast, lightweight, open-source self-hosted collaborative LaTeX IDE built with Rust."
@@ -10,6 +10,7 @@ repository = "https://github.com/JunnDung/RustLaTex"
 axum = { version = "0.8", features = ["ws", "multipart"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 futures-util = "0.3"
 hex = "0.4"
 mime_guess = "2"

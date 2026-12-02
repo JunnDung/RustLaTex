@@ -146,6 +146,14 @@ async fn run_mcp_stdio_bridge(args: &[String]) -> io::Result<()> {
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", proto_ver)
             .json(&json_body);
+        if !method.is_empty() {
+            req = req.header("Mcp-Method", method);
+        }
+        if let Some(tool_or_prompt) = json_body["params"]["name"].as_str()
+            && !tool_or_prompt.is_empty()
+        {
+            req = req.header("Mcp-Name", tool_or_prompt);
+        }
         if !token.trim().is_empty() {
             req = req.bearer_auth(token.trim());
         }

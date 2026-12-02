@@ -4,12 +4,14 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use flate2::read::GzDecoder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
     env,
+    io::Read,
     path::{Path as StdPath, PathBuf},
     process::Stdio,
     sync::{Arc, LazyLock},
@@ -20,7 +22,7 @@ use tokio::{process::Command, sync::Mutex};
 use crate::{
     AppState,
     auth::{ApiError, require_project_member},
-    db::{BuildRecord, Diagnostic, QuickFix},
+    db::{BuildRecord, Diagnostic, QuickFix, SyncTexEntry},
     files::TokenQuery,
     latex_pdf::compile_latex_builtin,
 };
@@ -258,7 +260,7 @@ pub async fn trigger_build(
     let result = run_isolated_compile(&engine, &main_file, &file_map).await;
     let duration_ms = started.elapsed().as_millis() as i64;
 
-    let finished_build: BuildRecord = state.db.finish_build(
+    let finished_build: BuildRecord = state.db.finish_build_with_synctex(
         &build_row.id,
         &project_id,
         source_revision,
@@ -267,6 +269,8 @@ pub async fn trigger_build(
         result.pdf.as_deref(),
         &result.log,
         &result.diagnostics,
+        &result.synctex,
+        result.page_count,
         duration_ms,
     )?;
 
@@ -346,11 +350,104 @@ pub async fn get_latest_pdf(
     Ok(resp)
 }
 
+#[derive(Deserialize, Default)]
+pub struct SyncTexQuery {
+    pub file: Option<String>,
+    pub line: Option<usize>,
+    pub page: Option<usize>,
+    pub token: Option<String>,
+}
+
+/// Forward (file+line -> PDF page) & reverse (PDF page -> file+line) SyncTeX lookup
+/// backed by both external TeX `.synctex.gz` and Built-in Fast-PDF source maps.
+pub async fn lookup_synctex(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<SyncTexQuery>,
+    Path(project_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _member = require_project_member(&state.db, &headers, q.token.as_deref(), &project_id)?;
+    let Some(idx) = state.db.get_last_good_synctex(&project_id)? else {
+        return Err(ApiError::not_found("No compiled PDF SyncTeX index available yet"));
+    };
+    let build_id = idx.build_id;
+    let build_rev = idx.source_revision;
+    let page_count = idx.page_count;
+    let entries = idx.entries;
+
+    let total_pages = page_count.max(entries.iter().map(|e| e.page).max().unwrap_or(1));
+
+    // Forward SyncTeX: source file + line -> PDF page
+    if let Some(ref file_raw) = q.file {
+        let target_line = q.line.unwrap_or(1);
+        let norm = file_raw.replace('\\', "/").trim_start_matches("./").to_string();
+        let mut best: Option<&SyncTexEntry> = None;
+        let mut best_dist = usize::MAX;
+        for e in &entries {
+            if e.file == norm || e.file.ends_with(&norm) {
+                let dist = e.line.abs_diff(target_line);
+                // Prefer the closest line <= target_line on ties
+                let better = dist < best_dist
+                    || (dist == best_dist
+                        && best.map(|b| e.line <= target_line && b.line > target_line).unwrap_or(false));
+                if better {
+                    best_dist = dist;
+                    best = Some(e);
+                }
+            }
+        }
+        let page = best.map(|e| e.page).unwrap_or(1).clamp(1, total_pages);
+        return Ok(Json(json!({
+            "mode": "forward",
+            "build_id": build_id,
+            "build_revision": build_rev,
+            "total_pages": total_pages,
+            "file": norm,
+            "line": target_line,
+            "page": page,
+            "matched_line": best.map(|e| e.line),
+            "has_synctex": !entries.is_empty(),
+        })));
+    }
+
+    // Reverse SyncTeX: PDF page -> source file + lines
+    if let Some(page_req) = q.page {
+        let clamped = page_req.clamp(1, total_pages);
+        let matches: Vec<&SyncTexEntry> = entries.iter().filter(|e| e.page == clamped).collect();
+        let primary = matches
+            .first()
+            .copied()
+            .or_else(|| entries.iter().min_by_key(|e| e.page.abs_diff(clamped)));
+        return Ok(Json(json!({
+            "mode": "reverse",
+            "build_id": build_id,
+            "build_revision": build_rev,
+            "total_pages": total_pages,
+            "page": clamped,
+            "file": primary.map(|e| e.file.clone()),
+            "line": primary.map(|e| e.line),
+            "targets": matches.into_iter().take(20).cloned().collect::<Vec<_>>(),
+            "has_synctex": !entries.is_empty(),
+        })));
+    }
+
+    Ok(Json(json!({
+        "mode": "summary",
+        "build_id": build_id,
+        "build_revision": build_rev,
+        "total_pages": total_pages,
+        "entries_count": entries.len(),
+        "has_synctex": !entries.is_empty(),
+    })))
+}
+
 struct CompileResult {
     succeeded: bool,
     pdf: Option<Vec<u8>>,
     log: String,
     diagnostics: Vec<Diagnostic>,
+    synctex: Vec<SyncTexEntry>,
+    page_count: usize,
 }
 
 async fn run_isolated_compile(
@@ -371,6 +468,8 @@ async fn run_isolated_compile(
                 pdf: o.pdf,
                 log: o.log,
                 diagnostics: o.diagnostics,
+                synctex: o.synctex,
+                page_count: o.page_count,
             },
             Err(e) => CompileResult {
                 succeeded: false,
@@ -385,6 +484,8 @@ async fn run_isolated_compile(
                     hint: None,
                     quick_fix: None,
                 }],
+                synctex: vec![],
+                page_count: 0,
             },
         };
     }
@@ -404,6 +505,8 @@ async fn run_isolated_compile(
                 pdf: None,
                 log: format!("Failed to create isolated temp dir: {e}"),
                 diagnostics: vec![],
+                synctex: vec![],
+                page_count: 0,
             };
         }
     };
@@ -415,6 +518,8 @@ async fn run_isolated_compile(
             pdf: None,
             log: format!("Failed preparing build dirs: {e}"),
             diagnostics: vec![],
+            synctex: vec![],
+            page_count: 0,
         };
     }
 
@@ -430,6 +535,8 @@ async fn run_isolated_compile(
                 pdf: None,
                 log: format!("Failed writing snapshot file '{}': {e}", rel_path),
                 diagnostics: vec![],
+                synctex: vec![],
+                page_count: 0,
             };
         }
     }
@@ -449,6 +556,8 @@ async fn run_isolated_compile(
                 hint: Some("Choose an existing .tex file as Main File from the sidebar.".to_string()),
                 quick_fix: None,
             }],
+            synctex: vec![],
+            page_count: 0,
         };
     }
 
@@ -458,6 +567,7 @@ async fn run_isolated_compile(
         let mut c = Command::new(bin);
         c.arg("--outdir").arg(&out_dir);
         c.arg("--keep-logs");
+        c.arg("--synctex");
         if let Ok(bundle) = env::var("RUSTLATEX_TECTONIC_BUNDLE")
             && !bundle.trim().is_empty()
         {
@@ -474,6 +584,7 @@ async fn run_isolated_compile(
             .arg("-interaction=nonstopmode")
             .arg("-file-line-error")
             .arg("-halt-on-error")
+            .arg("-synctex=1")
             .arg("-output-directory")
             .arg(&out_dir)
             .arg(&main_path);
@@ -514,6 +625,8 @@ async fn run_isolated_compile(
                         text: "builtin".to_string(),
                     }),
                 }],
+                synctex: vec![],
+                page_count: 0,
             };
         }
         Err(_) => {
@@ -533,6 +646,8 @@ async fn run_isolated_compile(
                     hint: Some("Check for infinite TeX macro loops or raise RUSTLATEX_BUILD_TIMEOUT_SECS.".to_string()),
                     quick_fix: None,
                 }],
+                synctex: vec![],
+                page_count: 0,
             };
         }
     };
@@ -543,6 +658,8 @@ async fn run_isolated_compile(
         .unwrap_or("main");
     let pdf_path = out_dir.join(format!("{}.pdf", stem));
     let log_path = out_dir.join(format!("{}.log", stem));
+    let synctex_gz_path = out_dir.join(format!("{}.synctex.gz", stem));
+    let synctex_plain_path = out_dir.join(format!("{}.synctex", stem));
 
     let mut combined_log = String::new();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -567,11 +684,19 @@ async fn run_isolated_compile(
         && let Ok(pdf_bytes) = std::fs::read(&pdf_path)
         && pdf_bytes.starts_with(b"%PDF")
     {
+        let synctex_raw = read_synctex_text(&synctex_gz_path, &synctex_plain_path);
+        let (synctex, page_count) = if let Some(raw) = synctex_raw {
+            parse_synctex_text(&raw, &known_files, main_file)
+        } else {
+            (vec![], 1)
+        };
         return CompileResult {
             succeeded: true,
             pdf: Some(pdf_bytes),
             log: combined_log,
             diagnostics,
+            synctex,
+            page_count,
         };
     }
 
@@ -593,7 +718,99 @@ async fn run_isolated_compile(
         pdf: None,
         log: combined_log,
         diagnostics: final_diags,
+        synctex: vec![],
+        page_count: 0,
     }
+}
+
+fn read_synctex_text(gz_path: &StdPath, plain_path: &StdPath) -> Option<String> {
+    if let Ok(bytes) = std::fs::read(gz_path) {
+        let mut decoder = GzDecoder::new(&bytes[..]);
+        let mut text = String::new();
+        if decoder.read_to_string(&mut text).is_ok() && !text.is_empty() {
+            return Some(text);
+        }
+    }
+    std::fs::read_to_string(plain_path).ok()
+}
+
+/// Parses standard SyncTeX v1 text (from `tectonic --synctex`, `pdflatex/xelatex/lualatex -synctex=1`)
+/// into deduplicated `(file, line, page)` anchors for bidirectional PDF/Source navigation.
+pub fn parse_synctex_text(
+    raw: &str,
+    known_files: &HashSet<String>,
+    main_file: &str,
+) -> (Vec<SyncTexEntry>, usize) {
+    let mut tag_to_file: HashMap<usize, String> = HashMap::new();
+    let mut entries: Vec<SyncTexEntry> = Vec::new();
+    let mut seen: HashSet<(String, usize, usize)> = HashSet::new();
+    let mut current_page: usize = 0;
+    let mut max_page: usize = 1;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("Input:") {
+            if let Some((tag_str, path_str)) = rest.split_once(':')
+                && let Ok(tag) = tag_str.trim().parse::<usize>()
+            {
+                let norm = path_str.trim().replace('\\', "/");
+                if let Some(matched) = resolve_known_file_opt(&norm, known_files) {
+                    tag_to_file.insert(tag, matched);
+                } else if norm.ends_with(main_file) {
+                    tag_to_file.insert(tag, main_file.to_string());
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('{')
+            && let Ok(p) = rest.trim().parse::<usize>()
+        {
+            current_page = p;
+            if p > max_page {
+                max_page = p;
+            }
+            continue;
+        }
+        if current_page == 0 {
+            continue;
+        }
+        // Standard SyncTeX node records: h<tag>,<line>:..., v<tag>,<line>:..., x<tag>,<line>:..., (<tag>,<line>:..., [<tag>,<line>:...
+        let first = line.as_bytes().first().copied().unwrap_or(0);
+        if matches!(first, b'h' | b'v' | b'x' | b'k' | b'g' | b'$' | b'(' | b'[')
+            && let Some(colon) = line.find(':')
+        {
+            let head = &line[1..colon];
+            if let Some((tag_s, line_s)) = head.split_once(',')
+                && let (Ok(tag), Ok(src_line)) = (tag_s.parse::<usize>(), line_s.parse::<usize>())
+                && src_line > 0
+                && let Some(file) = tag_to_file.get(&tag)
+                && seen.insert((file.clone(), src_line, current_page))
+            {
+                entries.push(SyncTexEntry {
+                    file: file.clone(),
+                    line: src_line,
+                    page: current_page,
+                });
+                if entries.len() >= 4000 {
+                    break;
+                }
+            }
+        }
+    }
+    (entries, max_page)
+}
+
+fn resolve_known_file_opt(raw: &str, known: &HashSet<String>) -> Option<String> {
+    let trimmed = raw.trim_start_matches("./");
+    if known.contains(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    for k in known {
+        if trimmed.ends_with(k) {
+            return Some(k.clone());
+        }
+    }
+    None
 }
 
 static RE_LOG_FILE_LINE: LazyLock<Regex> =

@@ -806,6 +806,16 @@ export class CollabEditorController {
     wrapSelection(this.view, before, after);
   }
 
+  getSelectionInfo() {
+    if (!this.view) return null;
+    const sel = this.view.state.selection.main;
+    if (sel.empty) return null;
+    const text = this.view.state.sliceDoc(sel.from, sel.to);
+    const startLine = this.view.state.doc.lineAt(sel.from).number;
+    const endLine = this.view.state.doc.lineAt(sel.to).number;
+    return { text, startLine, endLine };
+  }
+
   setFontSize(px) {
     this.fontSize = px;
     this.view.dispatch({

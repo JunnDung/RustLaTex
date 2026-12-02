@@ -3,7 +3,7 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use crate::db::{Diagnostic, QuickFix};
+use crate::db::{Diagnostic, QuickFix, SyncTexEntry};
 
 static RE_INPUT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\(?:input|include)\{([^}]+)\}").unwrap());
 static RE_BEGIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\begin\{([^}]+)\}").unwrap());
@@ -32,6 +32,15 @@ pub struct BuiltinCompileOutput {
     pub pdf: Option<Vec<u8>>,
     pub log: String,
     pub diagnostics: Vec<Diagnostic>,
+    pub synctex: Vec<SyncTexEntry>,
+    pub page_count: usize,
+}
+
+#[derive(Debug, Clone)]
+struct LocatedBlock {
+    file: String,
+    line: usize,
+    block: Block,
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +133,8 @@ pub fn compile_latex_builtin(
             pdf: None,
             log: log_lines.join("\n"),
             diagnostics,
+            synctex: vec![],
+            page_count: 0,
         };
     };
 
@@ -161,6 +172,8 @@ pub fn compile_latex_builtin(
             pdf: None,
             log: log_lines.join("\n"),
             diagnostics,
+            synctex: vec![],
+            page_count: 0,
         };
     }
 
@@ -180,12 +193,13 @@ pub fn compile_latex_builtin(
         ));
     }
 
-    // 5. Render blocks into a multi-page PDF 1.4 byte stream
-    let (pdf_bytes, page_count) = render_blocks_to_pdf(&blocks);
+    // 5. Render blocks into a multi-page PDF 1.4 byte stream + accurate SyncTeX page map
+    let (pdf_bytes, page_count, synctex) = render_blocks_to_pdf(&blocks);
     log_lines.push(format!(
-        "Output written: {} pages, {} bytes (Built-in Rust Fast-PDF Engine).",
+        "Output written: {} pages, {} bytes, {} SyncTeX anchors (Built-in Rust Fast-PDF Engine).",
         page_count,
-        pdf_bytes.len()
+        pdf_bytes.len(),
+        synctex.len(),
     ));
 
     BuiltinCompileOutput {
@@ -193,6 +207,8 @@ pub fn compile_latex_builtin(
         pdf: Some(pdf_bytes),
         log: log_lines.join("\n"),
         diagnostics,
+        synctex,
+        page_count,
     }
 }
 
@@ -677,7 +693,7 @@ fn parse_document_blocks(
     files: &HashMap<String, Vec<u8>>,
     bib_entries: &HashMap<String, BibEntry>,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Vec<Block> {
+) -> Vec<LocatedBlock> {
     let mut title = String::new();
     let mut author = String::new();
     let mut date = Utc::now().format("%B %e, %Y").to_string();
@@ -745,10 +761,10 @@ fn parse_document_blocks(
         }
     }
 
-    // Second pass: build blocks and collect citations
+    // Second pass: build blocks with (file, line) provenance and collect citations
     let mut cited_order: Vec<String> = Vec::new();
     let mut cited_set: HashSet<String> = HashSet::new();
-    let mut blocks = Vec::new();
+    let mut blocks: Vec<LocatedBlock> = Vec::new();
 
     let mut sec = 0usize;
     let mut subsec = 0usize;
@@ -760,18 +776,40 @@ fn parse_document_blocks(
     let re_img = &*RE_IMG;
     let mut in_body = false;
     let mut para_buf = String::new();
+    let mut para_origin: Option<(String, usize)> = None;
     let mut i = 0usize;
 
-    let flush_para = |buf: &mut String, blocks: &mut Vec<Block>| {
+    let push_blk = |blocks: &mut Vec<LocatedBlock>, file: &str, line: usize, block: Block| {
+        blocks.push(LocatedBlock {
+            file: file.to_string(),
+            line,
+            block,
+        });
+    };
+
+    let flush_para = |buf: &mut String,
+                      origin: &mut Option<(String, usize)>,
+                      blocks: &mut Vec<LocatedBlock>| {
         let trimmed = buf.trim();
         if !trimmed.is_empty() {
-            blocks.push(Block::Paragraph(trimmed.to_string()));
+            let (f, ln) = origin
+                .take()
+                .unwrap_or_else(|| ("main.tex".to_string(), 1));
+            blocks.push(LocatedBlock {
+                file: f,
+                line: ln,
+                block: Block::Paragraph(trimmed.to_string()),
+            });
+        } else {
+            *origin = None;
         }
         buf.clear();
     };
 
     while i < lines.len() {
         let sl = &lines[i];
+        let origin_file = sl.file.clone();
+        let origin_line = sl.line_num;
         let active = strip_comment(&sl.text);
         let trimmed = active.trim();
 
@@ -781,7 +819,7 @@ fn parse_document_blocks(
             continue;
         }
         if trimmed.contains("\\end{document}") {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
             break;
         }
         if !in_body {
@@ -790,19 +828,24 @@ fn parse_document_blocks(
         }
 
         if trimmed.is_empty() {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
             i += 1;
             continue;
         }
 
         if trimmed.contains("\\maketitle") {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
             if !title.is_empty() {
-                blocks.push(Block::Title {
-                    title: title.clone(),
-                    author: author.clone(),
-                    date: date.clone(),
-                });
+                push_blk(
+                    &mut blocks,
+                    &origin_file,
+                    origin_line,
+                    Block::Title {
+                        title: title.clone(),
+                        author: author.clone(),
+                        date: date.clone(),
+                    },
+                );
             }
             i += 1;
             continue;
@@ -810,7 +853,7 @@ fn parse_document_blocks(
 
         // Abstract environment
         if trimmed.contains("\\begin{abstract}") {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
             let mut abs_lines = Vec::new();
             i += 1;
             while i < lines.len() {
@@ -831,16 +874,24 @@ fn parse_document_blocks(
                 }
                 i += 1;
             }
-            blocks.push(Block::Abstract(abs_lines.join(" ")));
+            push_blk(&mut blocks, &origin_file, origin_line, Block::Abstract(abs_lines.join(" ")));
             i += 1;
             continue;
         }
 
-        // Verbatim / lstlisting
-        if trimmed.contains("\\begin{verbatim}") || trimmed.contains("\\begin{lstlisting}") {
-            flush_para(&mut para_buf, &mut blocks);
+        // Verbatim / lstlisting / minted / algorithm
+        if trimmed.contains("\\begin{verbatim}")
+            || trimmed.contains("\\begin{lstlisting}")
+            || trimmed.contains("\\begin{minted}")
+            || trimmed.contains("\\begin{algorithm}")
+        {
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
             let end_marker = if trimmed.contains("lstlisting") {
                 "\\end{lstlisting}"
+            } else if trimmed.contains("minted") {
+                "\\end{minted}"
+            } else if trimmed.contains("algorithm") {
+                "\\end{algorithm}"
             } else {
                 "\\end{verbatim}"
             };
@@ -850,10 +901,33 @@ fn parse_document_blocks(
                 if lines[i].text.contains(end_marker) {
                     break;
                 }
-                code_lines.push(lines[i].text.clone());
+                let raw_l = lines[i].text.trim();
+                if end_marker == "\\end{algorithm}" {
+                    if let Some(cap) = extract_braced_arg(raw_l, "\\caption") {
+                        code_lines.push(format!("Algorithm: {}", clean_inline_tex(&cap)));
+                    } else if !raw_l.starts_with("\\label{")
+                        && !raw_l.starts_with("\\begin{algorithmic}")
+                        && !raw_l.starts_with("\\end{algorithmic}")
+                    {
+                        let cleaned = raw_l
+                            .replace("\\State ", "  ")
+                            .replace("\\Require ", "Require: ")
+                            .replace("\\Ensure ", "Ensure: ")
+                            .replace("\\For{", "for ")
+                            .replace("\\EndFor", "end for")
+                            .replace("\\If{", "if ")
+                            .replace("\\EndIf", "end if")
+                            .replace("\\Return ", "return ");
+                        if !cleaned.trim().is_empty() {
+                            code_lines.push(clean_inline_tex(&cleaned));
+                        }
+                    }
+                } else {
+                    code_lines.push(lines[i].text.clone());
+                }
                 i += 1;
             }
-            blocks.push(Block::Verbatim(code_lines));
+            push_blk(&mut blocks, &origin_file, origin_line, Block::Verbatim(code_lines));
             i += 1;
             continue;
         }
@@ -866,7 +940,7 @@ fn parse_document_blocks(
             || trimmed.starts_with("\\[")
             || trimmed.starts_with("$$")
         {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
             let numbered = trimmed.contains("\\begin{equation}") || trimmed.contains("\\begin{align}");
             let end_tag = if trimmed.contains("\\begin{equation*}") {
                 "\\end{equation*}"
@@ -910,17 +984,22 @@ fn parse_document_blocks(
             } else {
                 None
             };
-            blocks.push(Block::DisplayMath {
-                content: format_math_readable(&math_buf.join(" ")),
-                number: num,
-            });
+            push_blk(
+                &mut blocks,
+                &origin_file,
+                origin_line,
+                Block::DisplayMath {
+                    content: format_math_readable(&math_buf.join(" ")),
+                    number: num,
+                },
+            );
             i += 1;
             continue;
         }
 
         // Lists: itemize / enumerate
         if trimmed.contains("\\begin{itemize}") || trimmed.contains("\\begin{enumerate}") {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
             let is_enum = trimmed.contains("enumerate");
             let end_tag = if is_enum {
                 "\\end{enumerate}"
@@ -929,6 +1008,7 @@ fn parse_document_blocks(
             };
             let mut item_idx = 0usize;
             let mut cur_item = String::new();
+            let mut cur_item_line = origin_line;
             i += 1;
             while i < lines.len() {
                 let l = strip_comment(&lines[i].text).trim();
@@ -939,10 +1019,15 @@ fn parse_document_blocks(
                         } else {
                             "-".to_string()
                         };
-                        blocks.push(Block::ListItem {
-                            bullet,
-                            text: cur_item.trim().to_string(),
-                        });
+                        push_blk(
+                            &mut blocks,
+                            &origin_file,
+                            cur_item_line,
+                            Block::ListItem {
+                                bullet,
+                                text: cur_item.trim().to_string(),
+                            },
+                        );
                     }
                     break;
                 }
@@ -953,12 +1038,18 @@ fn parse_document_blocks(
                         } else {
                             "-".to_string()
                         };
-                        blocks.push(Block::ListItem {
-                            bullet,
-                            text: cur_item.trim().to_string(),
-                        });
+                        push_blk(
+                            &mut blocks,
+                            &origin_file,
+                            cur_item_line,
+                            Block::ListItem {
+                                bullet,
+                                text: cur_item.trim().to_string(),
+                            },
+                        );
                         cur_item.clear();
                     }
+                    cur_item_line = lines[i].line_num;
                     item_idx += 1;
                     let text_part = after_item
                         .trim()
@@ -996,7 +1087,7 @@ fn parse_document_blocks(
 
         // Quote environment
         if trimmed.contains("\\begin{quote}") {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
             let mut qbuf = Vec::new();
             i += 1;
             while i < lines.len() {
@@ -1017,14 +1108,14 @@ fn parse_document_blocks(
                 }
                 i += 1;
             }
-            blocks.push(Block::Quote(qbuf.join(" ")));
+            push_blk(&mut blocks, &origin_file, origin_line, Block::Quote(qbuf.join(" ")));
             i += 1;
             continue;
         }
 
         // AMS Theorem-like & Proof environments
         if let Some((thm_env, thm_title)) = detect_theorem_env(trimmed) {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
             let end_tag = format!("\\end{{{}}}", thm_env);
             let is_proof = thm_env == "proof";
             let mut tbuf = Vec::new();
@@ -1047,18 +1138,23 @@ fn parse_document_blocks(
                 }
                 i += 1;
             }
-            blocks.push(Block::Theorem {
-                header: thm_title,
-                body: tbuf.join(" "),
-                is_proof,
-            });
+            push_blk(
+                &mut blocks,
+                &origin_file,
+                origin_line,
+                Block::Theorem {
+                    header: thm_title,
+                    body: tbuf.join(" "),
+                    is_proof,
+                },
+            );
             i += 1;
             continue;
         }
 
         // Table / tabular
         if trimmed.contains("\\begin{table}") || trimmed.contains("\\begin{tabular}") {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
             let is_table_env = trimmed.contains("\\begin{table}");
             let end_tag = if is_table_env {
                 "\\end{table}"
@@ -1108,14 +1204,14 @@ fn parse_document_blocks(
                 }
                 i += 1;
             }
-            blocks.push(Block::Table { caption, rows });
+            push_blk(&mut blocks, &origin_file, origin_line, Block::Table { caption, rows });
             i += 1;
             continue;
         }
 
         // Figure environment
         if trimmed.contains("\\begin{figure}") {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
             fig += 1;
             let mut caption = None;
             let mut img_path = String::new();
@@ -1136,11 +1232,16 @@ fn parse_document_blocks(
             let jpeg_bytes = resolve_image_path(&img_path, files)
                 .and_then(|resolved| files.get(&resolved))
                 .and_then(|bytes| parse_jpeg_dimensions(bytes).map(|(w, h)| (bytes.clone(), w, h)));
-            blocks.push(Block::Figure {
-                caption,
-                path: img_path,
-                jpeg_bytes,
-            });
+            push_blk(
+                &mut blocks,
+                &origin_file,
+                origin_line,
+                Block::Figure {
+                    caption,
+                    path: img_path,
+                    jpeg_bytes,
+                },
+            );
             i += 1;
             continue;
         }
@@ -1149,70 +1250,100 @@ fn parse_document_blocks(
         if let Some(h) = extract_braced_arg(trimmed, "\\section*")
             .or_else(|| extract_braced_arg(trimmed, "\\chapter*"))
         {
-            flush_para(&mut para_buf, &mut blocks);
-            blocks.push(Block::Heading {
-                level: 1,
-                number: String::new(),
-                text: clean_inline_tex(&h),
-            });
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
+            push_blk(
+                &mut blocks,
+                &origin_file,
+                origin_line,
+                Block::Heading {
+                    level: 1,
+                    number: String::new(),
+                    text: clean_inline_tex(&h),
+                },
+            );
             i += 1;
             continue;
         }
         if let Some(h) = extract_braced_arg(trimmed, "\\section")
             .or_else(|| extract_braced_arg(trimmed, "\\chapter"))
         {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
             sec += 1;
             subsec = 0;
             subsub = 0;
-            blocks.push(Block::Heading {
-                level: 1,
-                number: format!("{}.", sec),
-                text: clean_inline_tex(&h),
-            });
+            push_blk(
+                &mut blocks,
+                &origin_file,
+                origin_line,
+                Block::Heading {
+                    level: 1,
+                    number: format!("{}.", sec),
+                    text: clean_inline_tex(&h),
+                },
+            );
             i += 1;
             continue;
         }
         if let Some(h) = extract_braced_arg(trimmed, "\\subsection*") {
-            flush_para(&mut para_buf, &mut blocks);
-            blocks.push(Block::Heading {
-                level: 2,
-                number: String::new(),
-                text: clean_inline_tex(&h),
-            });
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
+            push_blk(
+                &mut blocks,
+                &origin_file,
+                origin_line,
+                Block::Heading {
+                    level: 2,
+                    number: String::new(),
+                    text: clean_inline_tex(&h),
+                },
+            );
             i += 1;
             continue;
         }
         if let Some(h) = extract_braced_arg(trimmed, "\\subsection") {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
             subsec += 1;
             subsub = 0;
-            blocks.push(Block::Heading {
-                level: 2,
-                number: format!("{}.{}", sec, subsec),
-                text: clean_inline_tex(&h),
-            });
+            push_blk(
+                &mut blocks,
+                &origin_file,
+                origin_line,
+                Block::Heading {
+                    level: 2,
+                    number: format!("{}.{}", sec, subsec),
+                    text: clean_inline_tex(&h),
+                },
+            );
             i += 1;
             continue;
         }
         if let Some(h) = extract_braced_arg(trimmed, "\\subsubsection*") {
-            flush_para(&mut para_buf, &mut blocks);
-            blocks.push(Block::Heading {
-                level: 3,
-                number: String::new(),
-                text: clean_inline_tex(&h),
-            });
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
+            push_blk(
+                &mut blocks,
+                &origin_file,
+                origin_line,
+                Block::Heading {
+                    level: 3,
+                    number: String::new(),
+                    text: clean_inline_tex(&h),
+                },
+            );
             i += 1;
             continue;
         }
         if let Some(h) = extract_braced_arg(trimmed, "\\subsubsection") {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
             subsub += 1;
-            blocks.push(Block::Heading {
-                level: 3,
-                number: format!("{}.{}.{}", sec, subsec, subsub),
-                text: clean_inline_tex(&h),
-            });
+            push_blk(
+                &mut blocks,
+                &origin_file,
+                origin_line,
+                Block::Heading {
+                    level: 3,
+                    number: format!("{}.{}.{}", sec, subsec, subsub),
+                    text: clean_inline_tex(&h),
+                },
+            );
             i += 1;
             continue;
         }
@@ -1240,6 +1371,9 @@ fn parse_document_blocks(
             diagnostics,
         );
         if !resolved.is_empty() {
+            if para_origin.is_none() {
+                para_origin = Some((origin_file, origin_line));
+            }
             if !para_buf.is_empty() {
                 para_buf.push(' ');
             }
@@ -1248,15 +1382,25 @@ fn parse_document_blocks(
         i += 1;
     }
 
-    flush_para(&mut para_buf, &mut blocks);
+    flush_para(&mut para_buf, &mut para_origin, &mut blocks);
 
     // Append References section if any citations were used
     if !cited_order.is_empty() {
-        blocks.push(Block::Heading {
-            level: 1,
-            number: String::new(),
-            text: "References".to_string(),
-        });
+        let fallback_file = lines
+            .first()
+            .map(|l| l.file.as_str())
+            .unwrap_or("main.tex");
+        let fallback_line = lines.last().map(|l| l.line_num).unwrap_or(1);
+        push_blk(
+            &mut blocks,
+            fallback_file,
+            fallback_line,
+            Block::Heading {
+                level: 1,
+                number: String::new(),
+                text: "References".to_string(),
+            },
+        );
         for (idx, key) in cited_order.iter().enumerate() {
             let entry_text = if let Some(b) = bib_entries.get(key) {
                 let mut parts = Vec::new();
@@ -1276,10 +1420,15 @@ fn parse_document_blocks(
             } else {
                 format!("Undefined citation key: {}", key)
             };
-            blocks.push(Block::ListItem {
-                bullet: format!("[{}]", idx + 1),
-                text: entry_text,
-            });
+            push_blk(
+                &mut blocks,
+                fallback_file,
+                fallback_line,
+                Block::ListItem {
+                    bullet: format!("[{}]", idx + 1),
+                    text: entry_text,
+                },
+            );
         }
     }
 
@@ -1705,9 +1854,22 @@ impl PdfBuilder {
     }
 }
 
-fn render_blocks_to_pdf(blocks: &[Block]) -> (Vec<u8>, usize) {
+fn render_blocks_to_pdf(blocks: &[LocatedBlock]) -> (Vec<u8>, usize, Vec<SyncTexEntry>) {
     let mut b = PdfBuilder::new();
-    for block in blocks {
+    let mut synctex: Vec<SyncTexEntry> = Vec::new();
+    let mut seen_sync: HashSet<(String, usize, usize)> = HashSet::new();
+
+    for lb in blocks {
+        let block = &lb.block;
+        // Record 1-based page before laying out the block (and again if block crosses a page)
+        let start_page = b.pages.len() + 1;
+        if seen_sync.insert((lb.file.clone(), lb.line, start_page)) {
+            synctex.push(SyncTexEntry {
+                file: lb.file.clone(),
+                line: lb.line,
+                page: start_page,
+            });
+        }
         match block {
             Block::Title {
                 title,
@@ -1887,8 +2049,17 @@ fn render_blocks_to_pdf(blocks: &[Block]) -> (Vec<u8>, usize) {
                 b.y -= 8.0;
             }
         }
+        let end_page = b.pages.len() + 1;
+        if end_page != start_page && seen_sync.insert((lb.file.clone(), lb.line, end_page)) {
+            synctex.push(SyncTexEntry {
+                file: lb.file.clone(),
+                line: lb.line,
+                page: end_page,
+            });
+        }
     }
-    b.finalize()
+    let (pdf, page_count) = b.finalize();
+    (pdf, page_count, synctex)
 }
 
 fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {

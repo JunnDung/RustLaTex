@@ -2,27 +2,21 @@ import { defineConfig } from 'vite';
 import { resolve } from 'path';
 
 export default defineConfig({
-  root: resolve(__dirname),
+  root: resolve(import.meta.dirname),
   base: '/',
   build: {
-    outDir: resolve(__dirname, '../web/dist'),
+    outDir: resolve(import.meta.dirname, '../web/dist'),
     emptyOutDir: true,
     sourcemap: false,
     assetsInlineLimit: 4096,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks: {
-          codemirror: [
-            '@codemirror/state',
-            '@codemirror/view',
-            '@codemirror/language',
-            '@codemirror/commands',
-            '@codemirror/autocomplete',
-            '@codemirror/lint',
-            '@codemirror/search',
+        codeSplitting: {
+          groups: [
+            { name: 'codemirror', test: /node_modules[\\/]@codemirror[\\/]/ },
+            { name: 'collab', test: /node_modules[\\/](yjs|y-indexeddb|y-protocols|y-codemirror\.next|lib0)[\\/]/ },
+            { name: 'katex', test: /node_modules[\\/]katex[\\/]/ },
           ],
-          collab: ['yjs', 'y-indexeddb', 'y-protocols/awareness', 'y-codemirror.next'],
-          katex: ['katex'],
         },
       },
     },

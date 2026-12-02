@@ -1313,7 +1313,7 @@ async fn test_mcp_jsonrpc_ai_bridge_git_bundle_and_bibtex_tools() {
         .json()
         .await
         .unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 18);
 
     // 2. MCP write_file creates an automatic revertible snapshot and updates content
     let snaps_before: Value = owner
@@ -1639,7 +1639,7 @@ async fn test_mcp_v04_full_spec_tokens_resources_prompts_proposals_and_audit() {
         .json()
         .await
         .unwrap();
-    assert_eq!(prompts_list["result"]["prompts"].as_array().unwrap().len(), 6);
+    assert_eq!(prompts_list["result"]["prompts"].as_array().unwrap().len(), 7);
 
     let prompt_get: Value = http
         .post(&mcp_url)
@@ -2087,7 +2087,7 @@ async fn test_mcp_2026_07_28_stateless_discover_structured_completions_and_sse_s
     assert_eq!(tools_res["result"]["cacheScope"], "public");
     assert!(tools_res["result"]["ttlMs"].as_u64().unwrap() > 0);
     let tools = tools_res["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 18);
     for t in tools {
         assert!(t["annotations"].is_object(), "missing annotations on {}", t["name"]);
         assert!(t["outputSchema"].is_object(), "missing outputSchema on {}", t["name"]);
@@ -2254,4 +2254,642 @@ async fn test_mcp_2026_07_28_stateless_discover_structured_completions_and_sse_s
         upd_json["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
         "sub-live-42"
     );
+}
+
+#[tokio::test]
+async fn test_synctex_forward_reverse_and_external_parser() {
+    use rustlatex::build::parse_synctex_text;
+
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+
+    // Create project using the new NeurIPS multi-file template (theorem + algorithm + ablation table)
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({
+            "title": "NeurIPS SyncTeX Paper",
+            "owner_name": "Researcher",
+            "template": "neurips"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+    // Compile with built-in Rust Fast-PDF engine -> populates SyncTeX index & page_count
+    let build_res: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/builds", project_id)))
+        .json(&json!({ "engine": "builtin" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(build_res["build"]["status"], "succeeded");
+    assert!(build_res["build"]["page_count"].as_u64().unwrap() >= 1);
+    assert_eq!(build_res["build"]["has_synctex"], true);
+
+    // Forward SyncTeX lookup on included file sections/method.tex
+    let fwd: Value = owner
+        .get(srv.url(&format!(
+            "/api/projects/{}/synctex?file=sections/method.tex&line=10",
+            project_id
+        )))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fwd["mode"], "forward");
+    assert_eq!(fwd["has_synctex"], true);
+    assert!(fwd["page"].as_u64().unwrap() >= 1);
+    assert!(fwd["matched_line"].as_u64().is_some());
+
+    // Reverse SyncTeX lookup: page 1 -> source file & line
+    let rev: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/synctex?page=1", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev["mode"], "reverse");
+    assert!(rev["file"].as_str().is_some());
+    assert!(rev["line"].as_u64().unwrap() >= 1);
+
+    // Unit-test external TeX / Tectonic .synctex parser
+    let sample_synctex = "\
+SyncTeX Version:1
+Input:1:/tmp/src/main.tex
+Input:2:/tmp/src/sections/method.tex
+{1
+h1,12:4736286,7864320,1000,1000,0
+{2
+v2,24:4736286,9000000,1000,1000,0
+}2
+";
+    let known: HashSet<String> = ["main.tex", "sections/method.tex"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let (entries, pages) = parse_synctex_text(sample_synctex, &known, "main.tex");
+    assert_eq!(pages, 2);
+    assert!(entries.iter().any(|e| e.file == "main.tex" && e.line == 12 && e.page == 1));
+    assert!(entries.iter().any(|e| e.file == "sections/method.tex" && e.line == 24 && e.page == 2));
+}
+
+#[tokio::test]
+async fn test_openalex_parser_readiness_and_arxiv_export_suite() {
+    use flate2::read::GzDecoder;
+    use rustlatex::bibtex::parse_openalex_works;
+    use std::io::Read;
+
+    // 1. Unit-test OpenAlex JSON -> verified BibTeX parser
+    let mock_oa = json!({
+        "results": [{
+            "id": "https://openalex.org/W2626778328",
+            "display_name": "Attention Is All You Need",
+            "publication_year": 2017,
+            "type": "proceedings-article",
+            "cited_by_count": 145000,
+            "doi": "https://doi.org/10.48550/arXiv.1706.03762",
+            "open_access": { "oa_url": "https://arxiv.org/abs/1706.03762" },
+            "primary_location": { "source": { "display_name": "Advances in Neural Information Processing Systems" } },
+            "authorships": [
+                { "author": { "display_name": "Ashish Vaswani" } },
+                { "author": { "display_name": "Noam Shazeer" } }
+            ]
+        }]
+    });
+    let parsed = parse_openalex_works(&mock_oa);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].source, "openalex");
+    assert_eq!(parsed[0].cited_by_count, Some(145000));
+    assert!(parsed[0].bibtex.contains("@inproceedings{vaswani2017attention"));
+    assert!(parsed[0].bibtex.contains("10.48550/arXiv.1706.03762"));
+
+    // 2. Create multi-file project & inject a TODO comment + undefined cite
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({
+            "title": "Camera Ready Export Paper",
+            "owner_name": "Alice",
+            "template": "article"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+    owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({
+            "path": "sections/introduction.tex",
+            "content": "\\section{Introduction}\n% TODO: secret reviewer note should be stripped!\nAchieves 99\\% accuracy \\cite{lamport1994latex,missing2026}.\n"
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // 3. BibTeX audit
+    let bib_audit: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/bibtex/audit", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        bib_audit["undefined_citations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "missing2026")
+    );
+    assert!(
+        bib_audit["unused_entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "knuth1984tex")
+    );
+
+    // 4. Readiness report
+    let readiness: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/readiness?venue=neurips", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(readiness["venue"], "NeurIPS");
+    assert_eq!(readiness["max_pages"], 9);
+    assert_eq!(readiness["ready_for_submission"], false);
+    assert!(!readiness["todo_leaks"].as_array().unwrap().is_empty());
+
+    // 5. Export arXiv .tar.gz with flatten=true & strip_comments=true -> verify valid ustar + stripped TODO + preserved \%
+    let tgz_resp = owner
+        .get(srv.url(&format!(
+            "/api/projects/{}/export/arxiv?format=tar.gz&flatten=true&strip_comments=true",
+            project_id
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tgz_resp.status(), StatusCode::OK);
+    let tgz_bytes = tgz_resp.bytes().await.unwrap();
+    let mut gz = GzDecoder::new(&tgz_bytes[..]);
+    let mut tar_bytes = Vec::new();
+    gz.read_to_end(&mut tar_bytes).unwrap();
+    assert!(tar_bytes.len() >= 1536);
+    assert_eq!(&tar_bytes[257..262], b"ustar");
+    let tar_str = String::from_utf8_lossy(&tar_bytes);
+    assert!(tar_str.contains("\\section{Introduction}"));
+    assert!(tar_str.contains("99\\% accuracy"));
+    assert!(!tar_str.contains("secret reviewer note"));
+
+    // 6. Export Markdown & Standalone HTML
+    let md_text = owner
+        .get(srv.url(&format!("/api/projects/{}/export/markdown", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(md_text.contains("## Introduction"));
+
+    let html_text = owner
+        .get(srv.url(&format!("/api/projects/{}/export/html", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html_text.contains("<!DOCTYPE html>"));
+    assert!(html_text.contains("<h2>Introduction</h2>"));
+}
+
+#[tokio::test]
+async fn test_streaming_ai_copilot_models_and_vision_ocr() {
+    use axum::{
+        Router,
+        response::{IntoResponse, sse::{Event, Sse}},
+        routing::{get, post},
+    };
+    use futures_util::stream;
+    use std::convert::Infallible;
+
+    // Spin up a local mock OpenAI-compatible server for deterministic offline tests
+    let mock_router = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                axum::Json(json!({
+                    "data": [
+                        { "id": "qwen3-coder:latest" },
+                        { "id": "qwen3-vl:latest" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|axum::Json(body): axum::Json<Value>| async move {
+                let is_stream = body["stream"].as_bool().unwrap_or(false);
+                let is_vision = body["messages"][0]["content"].is_array();
+                if is_vision {
+                    return axum::Json(json!({
+                        "choices": [{
+                            "message": { "content": "```latex\n\\begin{equation}\nE = mc^2\n\\end{equation}\n```" }
+                        }]
+                    }))
+                    .into_response();
+                }
+                if is_stream {
+                    let chunks = vec![
+                        Ok::<Event, Infallible>(Event::default().data(
+                            json!({ "choices": [{ "delta": { "content": "Polished " } }] }).to_string(),
+                        )),
+                        Ok(Event::default().data(
+                            json!({ "choices": [{ "delta": { "content": "LaTeX sentence." } }] }).to_string(),
+                        )),
+                        Ok(Event::default().data("[DONE]")),
+                    ];
+                    return Sse::new(stream::iter(chunks)).into_response();
+                }
+                axum::Json(json!({
+                    "choices": [{ "message": { "content": "Fallback reply" } }]
+                }))
+                .into_response()
+            }),
+        );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+    let mock_base = format!("http://{}/v1", mock_addr);
+
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({ "title": "AI Stream & OCR Test", "owner_name": "Alice", "template": "blank" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+    owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({
+            "path": "main.tex",
+            "content": "\\documentclass{article}\n\\begin{document}\nRough draft line.\n\\end{document}\n"
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // 1. Model auto-detection
+    let models_res: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/ai/models", project_id)))
+        .json(&json!({ "base_url": mock_base }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models_res["count"], 2);
+    assert!(models_res["models"].as_array().unwrap().iter().any(|m| m == "qwen3-coder:latest"));
+
+    // 2. Streaming SSE selection rewrite -> emits token deltas + auto-creates spliced AI Diff Proposal!
+    let stream_text = owner
+        .post(srv.url(&format!("/api/projects/{}/ai/stream", project_id)))
+        .json(&json!({
+            "base_url": mock_base,
+            "model": "qwen3-coder:latest",
+            "task": "polish",
+            "file_path": "main.tex",
+            "selected_text": "Rough draft line.",
+            "selection_start_line": 3,
+            "selection_end_line": 3,
+            "submit_as_proposal": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(stream_text.contains("\"delta\":\"Polished \""));
+    assert!(stream_text.contains("\"done\":true"));
+    assert!(stream_text.contains("Polished LaTeX sentence."));
+    assert!(stream_text.contains("\\\\documentclass{article}"));
+
+    // 3. Multimodal Image-to-LaTeX Vision OCR
+    let ocr_res: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/ai/ocr", project_id)))
+        .json(&json!({
+            "base_url": mock_base,
+            "model": "qwen3-vl:latest",
+            "image_data_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            "mode": "equation"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ocr_res["latex"], "\\begin{equation}\nE = mc^2\n\\end{equation}");
+}
+
+#[tokio::test]
+async fn test_mcp_2026_07_28_tasks_extension_mrtr_and_new_tools() {
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({ "title": "MCP Tasks 2026 Paper", "owner_name": "Alice", "template": "neurips" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+    let tok_res: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/mcp/tokens", project_id)))
+        .json(&json!({ "label": "Tasks Agent", "scope": "write" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret = tok_res["secret"].as_str().unwrap().to_string();
+    let mcp_url = srv.url(&format!("/api/projects/{}/mcp", project_id));
+    let http = reqwest::Client::new();
+    let meta_tasks = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "test-tasks-client", "version": "1.0.0" },
+        "io.modelcontextprotocol/clientCapabilities": {
+            "extensions": { "io.modelcontextprotocol/tasks": {} }
+        }
+    });
+
+    // 1. server/discover advertises official `io.modelcontextprotocol/tasks` extension
+    let disc: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "disc-tasks",
+            "method": "server/discover",
+            "params": { "_meta": meta_tasks }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        disc["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"]["version"],
+        "2026-07-28"
+    );
+
+    // 2. Async server-directed `compile_pdf` task -> CreateTaskResult -> poll `tasks/get` to completed
+    let create_task: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "compile-async",
+            "method": "tools/call",
+            "params": {
+                "name": "compile_pdf",
+                "arguments": { "async_task": true },
+                "_meta": meta_tasks
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(create_task["result"]["resultType"], "task");
+    let task_id = create_task["result"]["task"]["taskId"].as_str().unwrap().to_string();
+
+    let mut final_task = Value::Null;
+    for _ in 0..30 {
+        let poll: Value = http
+            .post(&mcp_url)
+            .bearer_auth(&secret)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": "poll-compile",
+                "method": "tasks/get",
+                "params": { "taskId": task_id, "_meta": meta_tasks }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if poll["result"]["status"] == "completed" {
+            final_task = poll["result"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(final_task["status"], "completed");
+    assert_eq!(final_task["result"]["structuredContent"]["status"], "succeeded");
+
+    // 3. Human-in-the-Loop MRTR `input_required` via `propose_edit(await_approval: true)` -> resume via `tasks/update`
+    let mrtr_create: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "prop-mrtr",
+            "method": "tools/call",
+            "params": {
+                "name": "propose_edit",
+                "arguments": {
+                    "path": "sections/method.tex",
+                    "title": "MRTR Approved Edit",
+                    "proposed_content": "\\section{Method}\nApproved via MCP 2026-07-28 tasks/update!\n",
+                    "await_approval": true
+                },
+                "_meta": meta_tasks
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mrtr_create["result"]["resultType"], "task");
+    assert_eq!(mrtr_create["result"]["task"]["status"], "input_required");
+    let mrtr_tid = mrtr_create["result"]["task"]["taskId"].as_str().unwrap().to_string();
+
+    let mrtr_get: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "get-mrtr",
+            "method": "tasks/get",
+            "params": { "taskId": mrtr_tid, "_meta": meta_tasks }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mrtr_get["result"]["status"], "input_required");
+    let req_key = mrtr_get["result"]["inputRequests"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+
+    let mrtr_upd: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "upd-mrtr",
+            "method": "tasks/update",
+            "params": {
+                "taskId": mrtr_tid,
+                "inputResponses": {
+                    req_key: { "action": "accept", "content": { "decision": "accept" } }
+                },
+                "_meta": meta_tasks
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mrtr_upd["result"]["status"], "completed");
+    assert_eq!(mrtr_upd["result"]["result"]["structuredContent"]["status"], "accepted");
+
+    // 4. Verify `tasks/cancel` works cleanly
+    let cancel_create: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "prop-cancel",
+            "method": "tools/call",
+            "params": {
+                "name": "propose_edit",
+                "arguments": {
+                    "path": "sections/method.tex",
+                    "title": "Cancel Me",
+                    "proposed_content": "cancelled",
+                    "await_approval": true
+                },
+                "_meta": meta_tasks
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cancel_tid = cancel_create["result"]["task"]["taskId"].as_str().unwrap().to_string();
+    let cancel_res: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "do-cancel",
+            "method": "tasks/cancel",
+            "params": { "taskId": cancel_tid, "_meta": meta_tasks }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cancel_res.get("error").is_none());
+
+    // 5. Verify new v0.6.0 MCP tools: `audit_manuscript_readiness` + `export_arxiv_package` + resource `readiness`
+    let audit_tool: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "call-audit",
+            "method": "tools/call",
+            "params": {
+                "name": "audit_manuscript_readiness",
+                "arguments": { "venue": "neurips" },
+                "_meta": meta_tasks
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audit_tool["result"]["structuredContent"]["venue"], "NeurIPS");
+    assert!(audit_tool["result"]["structuredContent"]["score"].as_u64().unwrap() > 0);
+
+    let arxiv_tool: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "call-arxiv",
+            "method": "tools/call",
+            "params": {
+                "name": "export_arxiv_package",
+                "arguments": { "flatten": true, "strip_comments": true, "format": "tar.gz" },
+                "_meta": meta_tasks
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(arxiv_tool["result"]["structuredContent"]["format"], "tar.gz");
+    assert!(arxiv_tool["result"]["structuredContent"]["archive_bytes"].as_u64().unwrap() > 100);
 }

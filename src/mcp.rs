@@ -15,9 +15,10 @@ use similar::{ChangeTag, TextDiff};
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
+use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::{
@@ -26,8 +27,11 @@ use crate::{
         ApiError, extract_bearer, require_project_editor, require_project_member,
         require_project_owner,
     },
-    bibtex::{parse_arxiv_atom, parse_crossref_json},
-    db::Member,
+    bibtex::{
+        append_bibtex_entry_to_project, parse_arxiv_atom, parse_crossref_json, query_openalex,
+    },
+    db::{Member, now_iso},
+    export::{analyze_manuscript_readiness, build_arxiv_package, readiness_summary_json},
     files::{detect_file_type, normalize_project_path},
     latex_pdf::compile_latex_builtin,
 };
@@ -138,6 +142,24 @@ pub struct ProjectAnalysis {
     pub total_words: usize,
 }
 
+fn strip_tex_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'%' {
+            let mut bs = 0usize;
+            let mut j = idx;
+            while j > 0 && bytes[j - 1] == b'\\' {
+                bs += 1;
+                j -= 1;
+            }
+            if bs.is_multiple_of(2) {
+                return &line[..idx];
+            }
+        }
+    }
+    line
+}
+
 pub fn analyze_project_structure(state: &AppState, project_id: &str) -> Result<ProjectAnalysis, ApiError> {
     let files = state.db.list_files_with_content(project_id)?;
     let mut outline = Vec::new();
@@ -163,7 +185,7 @@ pub fn analyze_project_structure(state: &AppState, project_id: &str) -> Result<P
             continue;
         }
         for (idx, raw) in text.lines().enumerate() {
-            let active = raw.split('%').next().unwrap_or("");
+            let active = strip_tex_comment(raw);
             if let Some(cap) = RE_OUTLINE_SEC.captures(active) {
                 outline.push(OutlineItem {
                     file: f.meta.path.clone(),
@@ -507,6 +529,154 @@ pub const SUPPORTED_MCP_VERSIONS: &[&str] = &[
     "2024-11-05",
 ];
 
+// ---------------- MCP 2026-07-28 Official Tasks Extension (io.modelcontextprotocol/tasks) ----------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct McpTaskRecord {
+    pub task_id: String,
+    pub project_id: String,
+    pub tool_name: String,
+    /// Standard MCP 2026-07-28 lifecycle: working | input_required | completed | failed | cancelled
+    pub status: String,
+    pub status_message: Option<String>,
+    pub created_at: String,
+    pub last_updated_at: String,
+    pub ttl_ms: u64,
+    pub poll_interval_ms: u64,
+    pub result: Option<Value>,
+    pub error: Option<Value>,
+    pub input_requests: Option<Value>,
+    pub linked_proposal_id: Option<String>,
+}
+
+impl McpTaskRecord {
+    pub fn to_wire_summary(&self) -> Value {
+        let mut obj = json!({
+            "taskId": self.task_id,
+            "status": self.status,
+            "createdAt": self.created_at,
+            "lastUpdatedAt": self.last_updated_at,
+            "ttlMs": self.ttl_ms,
+            "pollIntervalMs": self.poll_interval_ms,
+        });
+        if let Some(ref msg) = self.status_message {
+            obj["statusMessage"] = Value::String(msg.clone());
+        }
+        obj
+    }
+
+    pub fn to_get_response(&self) -> Value {
+        let mut obj = self.to_wire_summary();
+        if self.status == "input_required"
+            && let Some(ref reqs) = self.input_requests
+        {
+            obj["inputRequests"] = reqs.clone();
+        }
+        if self.status == "completed"
+            && let Some(ref res) = self.result
+        {
+            obj["result"] = res.clone();
+        }
+        if self.status == "failed"
+            && let Some(ref err) = self.error
+        {
+            obj["error"] = err.clone();
+        }
+        obj
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct McpTaskStore {
+    inner: Arc<AsyncMutex<HashMap<String, McpTaskRecord>>>,
+}
+
+impl McpTaskStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn create(&self, record: McpTaskRecord) -> McpTaskRecord {
+        let mut map = self.inner.lock().await;
+        // Evict oldest finished tasks if map grows large
+        if map.len() > 256 {
+            let remove_keys: Vec<String> = map
+                .iter()
+                .filter(|(_, v)| matches!(v.status.as_str(), "completed" | "failed" | "cancelled"))
+                .take(64)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in remove_keys {
+                map.remove(&k);
+            }
+        }
+        map.insert(record.task_id.clone(), record.clone());
+        record
+    }
+
+    pub async fn get(&self, project_id: &str, task_id: &str) -> Option<McpTaskRecord> {
+        let map = self.inner.lock().await;
+        map.get(task_id)
+            .filter(|r| r.project_id == project_id)
+            .cloned()
+    }
+
+    pub async fn complete(&self, task_id: &str, result: Value, message: impl Into<String>) {
+        let mut map = self.inner.lock().await;
+        if let Some(rec) = map.get_mut(task_id) {
+            if rec.status == "cancelled" {
+                return;
+            }
+            rec.status = "completed".to_string();
+            rec.status_message = Some(message.into());
+            rec.result = Some(result);
+            rec.input_requests = None;
+            rec.last_updated_at = now_iso();
+        }
+    }
+
+    pub async fn fail(&self, task_id: &str, message: impl Into<String>) {
+        let mut map = self.inner.lock().await;
+        if let Some(rec) = map.get_mut(task_id) {
+            if rec.status == "cancelled" {
+                return;
+            }
+            let msg = message.into();
+            rec.status = "failed".to_string();
+            rec.status_message = Some(msg.clone());
+            rec.error = Some(json!({ "code": -32000, "message": msg }));
+            rec.input_requests = None;
+            rec.last_updated_at = now_iso();
+        }
+    }
+
+    pub async fn cancel(&self, project_id: &str, task_id: &str) -> Option<McpTaskRecord> {
+        let mut map = self.inner.lock().await;
+        let rec = map.get_mut(task_id)?;
+        if rec.project_id != project_id {
+            return None;
+        }
+        if !matches!(rec.status.as_str(), "completed" | "failed" | "cancelled") {
+            rec.status = "cancelled".to_string();
+            rec.status_message = Some("Cancelled by MCP client".to_string());
+            rec.input_requests = None;
+            rec.last_updated_at = now_iso();
+        }
+        Some(rec.clone())
+    }
+}
+
+fn client_supports_tasks(req: &JsonRpcRequest) -> bool {
+    let check = |meta: &Value| {
+        meta.get("io.modelcontextprotocol/clientCapabilities")
+            .and_then(|c| c.get("extensions"))
+            .and_then(|e| e.get("io.modelcontextprotocol/tasks"))
+            .is_some()
+    };
+    req.params.get("_meta").map(check).unwrap_or(false)
+        || req.meta.as_ref().map(check).unwrap_or(false)
+}
+
 struct McpActor {
     name: String,
     can_write: bool,
@@ -801,16 +971,229 @@ pub async fn mcp_endpoint(
                         "resourceSubscriptions": true,
                         "toolsListChanged": false,
                         "promptsListChanged": false,
+                    },
+                    "extensions": {
+                        "io.modelcontextprotocol/tasks": {
+                            "version": "2026-07-28",
+                            "methods": ["tasks/get", "tasks/update", "tasks/cancel"],
+                            "mrtrInputRequired": true,
+                        }
                     }
                 },
                 "instructions": format!(
-                    "RustLaTex MCP 2026-07-28 server for project '{}'. Prefer `propose_edit` for substantive prose or translation changes so human co-authors review visual diffs; use `patch_file` for surgical syntax fixes and always verify with `compile_pdf`. Use `fetch_citation` for verified DOI/arXiv BibTeX.",
+                    "RustLaTex MCP 2026-07-28 server (v{}) for project '{}'. Supports 18 annotated tools, OpenAlex literature search (`search_literature`), publication readiness audit (`audit_manuscript_readiness`), arXiv packager (`export_arxiv_package`), live `subscriptions/listen` SSE, and `io.modelcontextprotocol/tasks` (including `input_required` human diff approval). Prefer `propose_edit` for substantive prose changes and verify fixes with `compile_pdf`.",
+                    env!("CARGO_PKG_VERSION"),
                     project.title
                 ),
                 "ttlMs": 300000,
                 "cacheScope": "private",
             });
             Ok(rpc_ok_response(req.id, &negotiated_ver, result, tp_ref))
+        }
+
+        // ---------------- MCP 2026-07-28 Official Tasks Extension (SEP-2663) ----------------
+        "tasks/get" => {
+            let task_id = req.params["taskId"].as_str().unwrap_or("").trim();
+            if task_id.is_empty() {
+                return Ok(rpc_err_response(req.id, &negotiated_ver, -32602, "Missing 'taskId'"));
+            }
+            let Some(mut task) = state.tasks.get(&project_id, task_id).await else {
+                return Ok(rpc_err_response(
+                    req.id,
+                    &negotiated_ver,
+                    -32004,
+                    format!("Task '{}' not found", task_id),
+                ));
+            };
+            // Sync live human approval status if this task is waiting on an AI Diff Proposal!
+            if task.status == "input_required"
+                && let Some(ref pid) = task.linked_proposal_id
+                && let Ok(Some(prop)) = state.db.get_ai_proposal(&project_id, pid)
+                && prop.status != "pending"
+            {
+                let structured = json!({
+                    "proposal_id": prop.id,
+                    "status": prop.status,
+                    "path": prop.file_path,
+                    "resolved_by": prop.resolved_by,
+                    "message": format!("Human reviewer {} the AI proposal.", prop.status),
+                });
+                let tool_res = tool_structured_result(
+                    serde_json::to_string_pretty(&structured).unwrap_or_default(),
+                    structured,
+                    Some((&format!("rustlatex://project/files/{}", prop.file_path), &prop.file_path)),
+                    false,
+                );
+                state
+                    .tasks
+                    .complete(task_id, tool_res.clone(), format!("Proposal {}", prop.status))
+                    .await;
+                task.status = "completed".to_string();
+                task.status_message = Some(format!("Proposal {}", prop.status));
+                task.result = Some(tool_res);
+                task.input_requests = None;
+            }
+            Ok(rpc_ok_response(
+                req.id,
+                &negotiated_ver,
+                task.to_get_response(),
+                tp_ref,
+            ))
+        }
+        "tasks/update" => {
+            let task_id = req.params["taskId"].as_str().unwrap_or("").trim();
+            if task_id.is_empty() {
+                return Ok(rpc_err_response(req.id, &negotiated_ver, -32602, "Missing 'taskId'"));
+            }
+            let Some(task) = state.tasks.get(&project_id, task_id).await else {
+                return Ok(rpc_err_response(
+                    req.id,
+                    &negotiated_ver,
+                    -32004,
+                    format!("Task '{}' not found", task_id),
+                ));
+            };
+            if task.status != "input_required" {
+                return Ok(rpc_err_response(
+                    req.id,
+                    &negotiated_ver,
+                    -32602,
+                    format!("Task '{}' is in state '{}', not 'input_required'", task_id, task.status),
+                ));
+            }
+            // Extract MRTR decision from inputResponses.<key>.action or .content.decision
+            let responses = &req.params["inputResponses"];
+            let mut decision = "reject".to_string();
+            if let Some(obj) = responses.as_object() {
+                for (_, val) in obj {
+                    if let Some(act) = val["action"].as_str() {
+                        if act == "accept" {
+                            decision = val["content"]["decision"]
+                                .as_str()
+                                .unwrap_or("accept")
+                                .to_ascii_lowercase();
+                        } else {
+                            decision = "reject".to_string();
+                        }
+                        break;
+                    }
+                }
+            }
+            if let Some(ref pid) = task.linked_proposal_id {
+                if decision == "accept" {
+                    if !actor.can_write {
+                        return Ok(rpc_err_response(
+                            req.id,
+                            &negotiated_ver,
+                            -32003,
+                            "Read-only token cannot accept a proposal via tasks/update",
+                        ));
+                    }
+                    if let Some(prop) = state.db.get_ai_proposal(&project_id, pid)?
+                        && prop.status == "pending"
+                    {
+                        let _ = state.db.create_snapshot(
+                            &project_id,
+                            &format!("Before accepting AI edit (MCP task): {}", prop.title),
+                            &actor.name,
+                        );
+                        let (_, mime) =
+                            detect_file_type(&prop.file_path, prop.proposed_content.as_bytes());
+                        let (file, rev) = state.db.upsert_file(
+                            &project_id,
+                            &prop.file_path,
+                            prop.proposed_content.into_bytes(),
+                            false,
+                            &mime,
+                            actor.member.as_ref().map(|m| m.id.as_str()),
+                        )?;
+                        state.sync.invalidate_file(&project_id, &file.id).await;
+                        let _ = state.db.resolve_ai_proposal(
+                            &project_id,
+                            pid,
+                            "accepted",
+                            &actor.name,
+                        )?;
+                        state
+                            .sync
+                            .broadcast_project_event(
+                                &project_id,
+                                json!({
+                                    "type": "file_changed",
+                                    "action": "upsert",
+                                    "file": file,
+                                    "revision": rev,
+                                }),
+                            )
+                            .await;
+                    }
+                } else {
+                    let _ = state
+                        .db
+                        .resolve_ai_proposal(&project_id, pid, "rejected", &actor.name)?;
+                }
+                let final_status = if decision == "accept" { "accepted" } else { "rejected" };
+                let structured = json!({
+                    "proposal_id": pid,
+                    "status": final_status,
+                    "resolved_by": actor.name,
+                    "message": format!("Proposal {} via MCP tasks/update (MRTR).", final_status),
+                });
+                let tool_res = tool_structured_result(
+                    serde_json::to_string_pretty(&structured).unwrap_or_default(),
+                    structured,
+                    None,
+                    false,
+                );
+                state
+                    .tasks
+                    .complete(task_id, tool_res, format!("Proposal {}", final_status))
+                    .await;
+            }
+            let updated = state.tasks.get(&project_id, task_id).await.unwrap();
+            log_and_broadcast_audit(
+                &state,
+                &project_id,
+                &actor.name,
+                "tasks/update",
+                task_id,
+                "ok",
+                &format!("Resumed input_required task ({})", decision),
+                started,
+            )
+            .await;
+            Ok(rpc_ok_response(
+                req.id,
+                &negotiated_ver,
+                updated.to_get_response(),
+                tp_ref,
+            ))
+        }
+        "tasks/cancel" => {
+            let task_id = req.params["taskId"].as_str().unwrap_or("").trim();
+            if task_id.is_empty() {
+                return Ok(rpc_err_response(req.id, &negotiated_ver, -32602, "Missing 'taskId'"));
+            }
+            if state.tasks.cancel(&project_id, task_id).await.is_none() {
+                return Ok(rpc_err_response(
+                    req.id,
+                    &negotiated_ver,
+                    -32004,
+                    format!("Task '{}' not found", task_id),
+                ));
+            }
+            log_and_broadcast_audit(
+                &state,
+                &project_id,
+                &actor.name,
+                "tasks/cancel",
+                task_id,
+                "ok",
+                "Cancelled MCP task",
+                started,
+            )
+            .await;
+            Ok(rpc_ok_response(req.id, &negotiated_ver, json!({}), tp_ref))
         }
 
         // ---------------- Legacy 2025-xx Handshake (Dual-Era Backward Compatibility) ----------------
@@ -1092,6 +1475,13 @@ pub async fn mcp_endpoint(
                     "mimeType": "application/json",
                     "annotations": { "audience": ["assistant", "user"], "priority": 0.8 }
                 }),
+                json!({
+                    "uri": "rustlatex://project/readiness",
+                    "name": "Publication & arXiv Readiness Report",
+                    "description": "Live 0-100 submission readiness score, venue page limits, broken refs/cites, unused BibTeX, missing figures, and TODO leak audit.",
+                    "mimeType": "application/json",
+                    "annotations": { "audience": ["assistant", "user"], "priority": 0.85 }
+                }),
             ];
             for f in files {
                 if !f.is_binary {
@@ -1208,6 +1598,14 @@ pub async fn mcp_endpoint(
                             { "name": "file_path", "description": "Target .tex file", "required": false },
                             { "name": "target_language", "description": "Target language (e.g. English, Vietnamese)", "required": true }
                         ]
+                    },
+                    {
+                        "name": "prepare_arxiv_submission",
+                        "title": "Prepare arXiv / Camera-Ready Submission",
+                        "description": "Audit manuscript readiness, fix broken refs/citations/TODOs, verify compilation, and package a clean flattened arXiv bundle.",
+                        "arguments": [
+                            { "name": "venue", "description": "Target venue (NeurIPS, ICML, ICLR, IEEE, ACM, Thesis)", "required": false }
+                        ]
                     }
                 ],
                 "ttlMs": 300000,
@@ -1246,6 +1644,248 @@ pub async fn mcp_endpoint(
         "tools/call" => {
             let tool_name = req.params["name"].as_str().unwrap_or("");
             let args = &req.params["arguments"];
+            let supports_tasks = client_supports_tasks(&req) || req.params.get("task").is_some();
+
+            // MCP 2026-07-28 Server-Directed Async Tasks (`io.modelcontextprotocol/tasks`):
+            // 1) Async background PDF compilation (`compile_pdf` with `async_task: true` or task request)
+            if tool_name == "compile_pdf"
+                && (args["async_task"].as_bool().unwrap_or(false)
+                    || (supports_tasks && args["async_task"].as_bool() != Some(false)))
+            {
+                let task_id = format!("task_{}", Uuid::new_v4().simple());
+                let now = now_iso();
+                let record = state
+                    .tasks
+                    .create(McpTaskRecord {
+                        task_id: task_id.clone(),
+                        project_id: project_id.clone(),
+                        tool_name: "compile_pdf".to_string(),
+                        status: "working".to_string(),
+                        status_message: Some("Compiling LaTeX project in background...".to_string()),
+                        created_at: now.clone(),
+                        last_updated_at: now,
+                        ttl_ms: 300_000,
+                        poll_interval_ms: 200,
+                        result: None,
+                        error: None,
+                        input_requests: None,
+                        linked_proposal_id: None,
+                    })
+                    .await;
+
+                let state_bg = state.clone();
+                let pid_bg = project_id.clone();
+                let actor_name = actor.name.clone();
+                let tid_bg = task_id.clone();
+                tokio::spawn(async move {
+                    let Ok(Some(proj)) = state_bg.db.get_project(&pid_bg) else {
+                        state_bg.tasks.fail(&tid_bg, "Project not found").await;
+                        return;
+                    };
+                    let Ok(files) = state_bg.db.list_files_with_content(&pid_bg) else {
+                        state_bg.tasks.fail(&tid_bg, "Failed reading project files").await;
+                        return;
+                    };
+                    let map: HashMap<String, Vec<u8>> =
+                        files.into_iter().map(|f| (f.meta.path, f.content)).collect();
+                    let Ok(build_row) = state_bg.db.create_build(
+                        &pid_bg,
+                        proj.revision,
+                        "builtin",
+                        Some(&actor_name),
+                    ) else {
+                        state_bg.tasks.fail(&tid_bg, "Failed creating build record").await;
+                        return;
+                    };
+                    let t0 = Instant::now();
+                    let main_owned = proj.main_file.clone();
+                    let out = match tokio::task::spawn_blocking(move || {
+                        compile_latex_builtin(&map, &main_owned)
+                    })
+                    .await
+                    {
+                        Ok(o) => o,
+                        Err(e) => {
+                            state_bg.tasks.fail(&tid_bg, format!("Build worker panic: {e}")).await;
+                            return;
+                        }
+                    };
+                    let ms = t0.elapsed().as_millis() as i64;
+                    let Ok(finished) = state_bg.db.finish_build_with_synctex(
+                        &build_row.id,
+                        &pid_bg,
+                        proj.revision,
+                        "builtin",
+                        out.succeeded,
+                        out.pdf.as_deref(),
+                        &out.log,
+                        &out.diagnostics,
+                        &out.synctex,
+                        out.page_count,
+                        ms,
+                    ) else {
+                        state_bg.tasks.fail(&tid_bg, "Failed saving build record").await;
+                        return;
+                    };
+                    let updated_proj = state_bg.db.get_project(&pid_bg).ok().flatten();
+                    state_bg
+                        .sync
+                        .broadcast_project_event(
+                            &pid_bg,
+                            json!({
+                                "type": "build_finished",
+                                "build": finished,
+                                "project": updated_proj,
+                            }),
+                        )
+                        .await;
+                    let structured = serde_json::to_value(&finished).unwrap_or_else(|_| json!({}));
+                    let tool_res = tool_structured_result(
+                        serde_json::to_string_pretty(&finished).unwrap_or_default(),
+                        structured,
+                        Some(("rustlatex://project/diagnostics", "Latest Build Diagnostics")),
+                        !out.succeeded,
+                    );
+                    state_bg
+                        .tasks
+                        .complete(
+                            &tid_bg,
+                            tool_res,
+                            format!(
+                                "Compiled {} ({} pages, {}ms)",
+                                if out.succeeded { "successfully" } else { "with errors" },
+                                out.page_count,
+                                ms
+                            ),
+                        )
+                        .await;
+                });
+
+                log_and_broadcast_audit(
+                    &state,
+                    &project_id,
+                    &actor.name,
+                    "tools/call",
+                    "compile_pdf (task)",
+                    "ok",
+                    &format!("Spawned MCP 2026-07-28 async task {}", task_id),
+                    started,
+                )
+                .await;
+                return Ok(rpc_ok_response(
+                    req.id,
+                    &negotiated_ver,
+                    json!({
+                        "resultType": "task",
+                        "task": record.to_wire_summary(),
+                    }),
+                    tp_ref,
+                ));
+            }
+
+            // 2) Human-in-the-Loop MRTR `input_required` task (`propose_edit` with `await_approval: true`)
+            if tool_name == "propose_edit" && args["await_approval"].as_bool().unwrap_or(false) {
+                let Some(raw_path) = args["path"].as_str() else {
+                    return Ok(rpc_ok_response(
+                        req.id,
+                        &negotiated_ver,
+                        tool_text_result("Missing 'path'".to_string(), true),
+                        tp_ref,
+                    ));
+                };
+                let Some(proposed) = args["proposed_content"].as_str() else {
+                    return Ok(rpc_ok_response(
+                        req.id,
+                        &negotiated_ver,
+                        tool_text_result("Missing 'proposed_content'".to_string(), true),
+                        tp_ref,
+                    ));
+                };
+                let norm = normalize_project_path(raw_path)?;
+                let title = args["title"].as_str().unwrap_or("AI Proposed Edit");
+                let rationale = args["rationale"].as_str().unwrap_or("");
+                let prop = state.db.create_ai_proposal(
+                    &project_id,
+                    &norm,
+                    title,
+                    rationale,
+                    &actor.name,
+                    project.revision,
+                    proposed,
+                )?;
+                state
+                    .sync
+                    .broadcast_project_event(
+                        &project_id,
+                        json!({ "type": "proposal_created", "proposal": prop }),
+                    )
+                    .await;
+
+                let task_id = format!("task_{}", Uuid::new_v4().simple());
+                let input_req_id = format!("approve_{}", prop.id);
+                let now = now_iso();
+                let record = state
+                    .tasks
+                    .create(McpTaskRecord {
+                        task_id: task_id.clone(),
+                        project_id: project_id.clone(),
+                        tool_name: "propose_edit".to_string(),
+                        status: "input_required".to_string(),
+                        status_message: Some(format!(
+                            "Awaiting human diff approval for '{}' on {}",
+                            title, norm
+                        )),
+                        created_at: now.clone(),
+                        last_updated_at: now,
+                        ttl_ms: 600_000,
+                        poll_interval_ms: 500,
+                        result: None,
+                        error: None,
+                        input_requests: Some(json!({
+                            input_req_id: {
+                                "method": "elicitation/create",
+                                "params": {
+                                    "message": format!("Approve AI edit '{}' on {}? (Accept/Reject in RustLaTex UI or submit via tasks/update)", title, norm),
+                                    "requestedSchema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "decision": {
+                                                "type": "string",
+                                                "enum": ["accept", "reject"]
+                                            }
+                                        },
+                                        "required": ["decision"]
+                                    }
+                                }
+                            }
+                        })),
+                        linked_proposal_id: Some(prop.id.clone()),
+                    })
+                    .await;
+
+                log_and_broadcast_audit(
+                    &state,
+                    &project_id,
+                    &actor.name,
+                    "tools/call",
+                    "propose_edit (mrtr)",
+                    "ok",
+                    &format!("Created input_required approval task {} for {}", task_id, norm),
+                    started,
+                )
+                .await;
+                return Ok(rpc_ok_response(
+                    req.id,
+                    &negotiated_ver,
+                    json!({
+                        "resultType": "task",
+                        "task": record.to_wire_summary(),
+                        "proposal_id": prop.id,
+                    }),
+                    tp_ref,
+                ));
+            }
+
             let (result_val, audit_summary) =
                 execute_mcp_tool(&state, &project_id, &actor, tool_name, args).await?;
             let status = if result_val["isError"].as_bool().unwrap_or(false) {
@@ -1318,6 +1958,14 @@ fn read_mcp_resource(state: &AppState, project_id: &str, uri: &str) -> Result<Va
             "uri": uri,
             "mimeType": "application/json",
             "text": serde_json::to_string_pretty(&comments).unwrap_or_default(),
+        }));
+    }
+    if uri == "rustlatex://project/readiness" {
+        let report = analyze_manuscript_readiness(state, project_id, None)?;
+        return Ok(json!({
+            "uri": uri,
+            "mimeType": "application/json",
+            "text": serde_json::to_string_pretty(&report).unwrap_or_default(),
         }));
     }
     if let Some(rel_path) = uri.strip_prefix("rustlatex://project/files/") {
@@ -1406,6 +2054,23 @@ fn build_mcp_prompt(
             format!(
                 "Translate `{}` into natural, formal academic {} while keeping EVERY LaTeX command, math environment, \\label, \\ref, and \\cite key intact. Read the file with `read_file` and submit the full translation via `propose_edit` for human review.",
                 target_file, lang
+            )
+        }
+        "prepare_arxiv_submission" => {
+            let venue = args["venue"].as_str().unwrap_or("NeurIPS");
+            let report = analyze_manuscript_readiness(state, project_id, Some(venue))?;
+            format!(
+                "Prepare '{}' for arXiv / {} camera-ready submission.\nCurrent Readiness Score: {}/100 ({} words, ~{}/{} pages).\nBroken refs: {:?}\nUndefined citations: {:?}\nMissing figures: {:?}\nTODO comment leaks: {}\n\n1. Call `audit_manuscript_readiness` for full details.\n2. Fix broken refs, fetch verified citations via `search_literature` or `fetch_citation`, and clean TODO markers.\n3. Verify with `compile_pdf`.\n4. Run `export_arxiv_package` with `flatten: true, strip_comments: true` to build the submission bundle.",
+                project.title,
+                venue,
+                report.score,
+                report.total_words,
+                report.estimated_pages,
+                report.max_pages,
+                report.broken_refs,
+                report.undefined_citations,
+                report.missing_figures,
+                report.todo_leaks.len()
             )
         }
         _ => return Err(ApiError::not_found(format!("Unknown MCP prompt '{}'", name))),
@@ -1543,14 +2208,15 @@ fn mcp_tool_definitions() -> Value {
         {
             "name": "propose_edit",
             "title": "Submit Human-in-the-Loop AI Diff Proposal",
-            "description": "Submit a Human-in-the-Loop AI Diff Proposal for a file. Teammates see a visual green/red diff in RustLaTex and can Accept or Reject with one click.",
+            "description": "Submit a Human-in-the-Loop AI Diff Proposal for a file. Teammates see a visual green/red diff in RustLaTex and can Accept or Reject with one click. Set await_approval=true for MCP 2026-07-28 input_required task tracking.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "title": { "type": "string" },
                     "rationale": { "type": "string" },
-                    "proposed_content": { "type": "string" }
+                    "proposed_content": { "type": "string" },
+                    "await_approval": { "type": "boolean" }
                 },
                 "required": ["path", "title", "proposed_content"]
             },
@@ -1595,8 +2261,13 @@ fn mcp_tool_definitions() -> Value {
         {
             "name": "compile_pdf",
             "title": "Compile LaTeX to PDF",
-            "description": "Compile the project and return build status, duration, and clickable diagnostics with hints and quick fixes.",
-            "inputSchema": { "type": "object", "properties": {} },
+            "description": "Compile the project and return build status, duration, page count, SyncTeX availability, and clickable diagnostics with hints and quick fixes. Supports MCP 2026-07-28 async_task mode.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "async_task": { "type": "boolean", "description": "If true, returns a CreateTaskResult handle immediately for polling via tasks/get." }
+                }
+            },
             "outputSchema": {
                 "type": "object",
                 "properties": {
@@ -1818,6 +2489,100 @@ fn mcp_tool_definitions() -> Value {
                 "title": "Restore Version Snapshot",
                 "readOnlyHint": false,
                 "destructiveHint": true,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "search_literature",
+            "title": "Search Academic Literature (OpenAlex)",
+            "description": "Search 250M+ real academic papers on OpenAlex by topic, title, or author (free, zero API key) and return verified DOIs, citation counts, and ready-to-insert BibTeX.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Paper title, research topic, or author query" },
+                    "limit": { "type": "integer", "description": "Number of papers to return (1-10, default 5)" },
+                    "append_first_to_bib": { "type": "boolean", "description": "Optionally append the top match to references.bib" }
+                },
+                "required": ["query"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "source": { "type": "string" },
+                    "count": { "type": "integer" },
+                    "results": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["query", "count", "results"]
+            },
+            "annotations": {
+                "title": "Search Academic Literature",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            }
+        },
+        {
+            "name": "audit_manuscript_readiness",
+            "title": "Audit Publication & arXiv Readiness",
+            "description": "Run a comprehensive pre-flight publication check: 0-100 readiness score, venue page/abstract budget (NeurIPS/ICML/ICLR/IEEE/ACM/Thesis), broken refs, undefined/unused citations, missing figures, absolute paths, and TODO comment leaks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "venue": { "type": "string", "description": "Target venue: neurips, icml, iclr, ieee, acm, thesis, or general" }
+                }
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "venue": { "type": "string" },
+                    "score": { "type": "integer" },
+                    "ready_for_submission": { "type": "boolean" },
+                    "total_words": { "type": "integer" },
+                    "estimated_pages": { "type": "integer" },
+                    "checks": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["venue", "score", "ready_for_submission", "checks"]
+            },
+            "annotations": {
+                "title": "Audit Publication Readiness",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "export_arxiv_package",
+            "title": "Build arXiv Submission Package",
+            "description": "Flatten \\input files, strip private TeX comments, remove auxiliary junk, verify archive integrity, and report the submission manifest & download URL (.tar.gz or .zip).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "flatten": { "type": "boolean", "description": "Flatten \\input/\\include into main .tex (default true)" },
+                    "strip_comments": { "type": "boolean", "description": "Strip private % comments while preserving \\% and %!TEX (default true)" },
+                    "format": { "type": "string", "description": "tar.gz (default), zip, or tex" }
+                }
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "filename": { "type": "string" },
+                    "format": { "type": "string" },
+                    "archive_bytes": { "type": "integer" },
+                    "included_files": { "type": "array", "items": { "type": "string" } },
+                    "flattened_inputs": { "type": "array", "items": { "type": "string" } },
+                    "excluded_files": { "type": "array", "items": { "type": "string" } },
+                    "download_url": { "type": "string" }
+                },
+                "required": ["filename", "format", "archive_bytes", "included_files", "download_url"]
+            },
+            "annotations": {
+                "title": "Build arXiv Package",
+                "readOnlyHint": true,
+                "destructiveHint": false,
                 "idempotentHint": true,
                 "openWorldHint": false
             }
@@ -2085,7 +2850,7 @@ async fn execute_mcp_tool(
             let t0 = Instant::now();
             let out = compile_latex_builtin(&map, &project.main_file);
             let ms = t0.elapsed().as_millis() as i64;
-            let finished = state.db.finish_build(
+            let finished = state.db.finish_build_with_synctex(
                 &build_row.id,
                 project_id,
                 project.revision,
@@ -2094,6 +2859,8 @@ async fn execute_mcp_tool(
                 out.pdf.as_deref(),
                 &out.log,
                 &out.diagnostics,
+                &out.synctex,
+                out.page_count,
                 ms,
             )?;
             let updated_proj = state.db.get_project(project_id)?;
@@ -2202,40 +2969,26 @@ async fn execute_mcp_tool(
                 let data: Value = resp.json().await.unwrap_or(Value::Null);
                 parse_crossref_json(&doi, &data)
             } else {
-                Err(ApiError::bad_request("Provide a valid DOI or arXiv ID"))
+                // Fallback to OpenAlex natural-language lookup
+                match query_openalex(q, 1).await {
+                    Ok(mut list) => list
+                        .drain(..)
+                        .next()
+                        .ok_or_else(|| ApiError::not_found("No matching paper found on OpenAlex")),
+                    Err(e) => Err(e),
+                }
             };
 
             match res {
                 Ok(cite) => {
                     if append {
-                        let files = state.db.list_files(project_id)?;
-                        let bib_path = files
-                            .iter()
-                            .find(|f| !f.is_binary && f.path.to_ascii_lowercase().ends_with(".bib"))
-                            .map(|f| f.path.clone())
-                            .unwrap_or_else(|| "references.bib".to_string());
-                        let existing = state
-                            .db
-                            .get_file_by_path(project_id, &bib_path)?
-                            .map(|r| String::from_utf8_lossy(&r.content).to_string())
-                            .unwrap_or_default();
-                        let updated = format!("{}\n\n{}\n", existing.trim_end(), cite.bibtex);
-                        let (entry, rev) = state.db.upsert_file(
+                        let _ = append_bibtex_entry_to_project(
+                            state,
                             project_id,
-                            &bib_path,
-                            updated.into_bytes(),
-                            false,
-                            "application/x-bibtex",
-                            None,
-                        )?;
-                        state.sync.invalidate_file(project_id, &entry.id).await;
-                        state
-                            .sync
-                            .broadcast_project_event(
-                                project_id,
-                                json!({ "type": "file_changed", "action": "upsert", "file": entry, "revision": rev }),
-                            )
-                            .await;
+                            actor.member.as_ref().map(|m| m.id.as_str()),
+                            &cite.bibtex,
+                        )
+                        .await?;
                     }
                     let key = cite.key.clone();
                     let structured = serde_json::to_value(&cite).unwrap_or_else(|_| json!({}));
@@ -2381,6 +3134,102 @@ async fn execute_mcp_tool(
             Ok((
                 tool_structured_result(structured.to_string(), structured, None, false),
                 format!("Restored snapshot {}", sid),
+            ))
+        }
+        "search_literature" => {
+            let q = args["query"].as_str().unwrap_or("").trim();
+            if q.is_empty() {
+                return Ok((
+                    tool_text_result("Missing 'query'".to_string(), true),
+                    "Missing query".to_string(),
+                ));
+            }
+            let limit = args["limit"].as_u64().unwrap_or(5).clamp(1, 10) as usize;
+            let append_first = args["append_first_to_bib"].as_bool().unwrap_or(false);
+            if append_first && !actor.can_write {
+                return Ok((
+                    tool_text_result("Forbidden: read-only token cannot modify .bib".to_string(), true),
+                    "Denied (read-only)".to_string(),
+                ));
+            }
+            match query_openalex(q, limit).await {
+                Ok(results) => {
+                    if append_first
+                        && let Some(first) = results.first()
+                    {
+                        let _ = append_bibtex_entry_to_project(
+                            state,
+                            project_id,
+                            actor.member.as_ref().map(|m| m.id.as_str()),
+                            &first.bibtex,
+                        )
+                        .await?;
+                    }
+                    let count = results.len();
+                    let structured = json!({
+                        "query": q,
+                        "source": "openalex",
+                        "count": count,
+                        "results": results,
+                    });
+                    Ok((
+                        tool_structured_result(
+                            serde_json::to_string_pretty(&structured).unwrap_or_default(),
+                            structured,
+                            Some(("rustlatex://project/bibliography", "Project Bibliography")),
+                            false,
+                        ),
+                        format!("OpenAlex search '{}' ({} papers)", q, count),
+                    ))
+                }
+                Err(e) => Ok((
+                    tool_text_result(e.message, true),
+                    "OpenAlex search failed".to_string(),
+                )),
+            }
+        }
+        "audit_manuscript_readiness" => {
+            let venue = args["venue"].as_str();
+            let report = analyze_manuscript_readiness(state, project_id, venue)?;
+            let score = report.score;
+            let structured = readiness_summary_json(&report);
+            Ok((
+                tool_structured_result(
+                    serde_json::to_string_pretty(&report).unwrap_or_default(),
+                    structured,
+                    Some(("rustlatex://project/readiness", "Publication Readiness Report")),
+                    false,
+                ),
+                format!("Readiness audit: {}/100 ({})", score, report.venue),
+            ))
+        }
+        "export_arxiv_package" => {
+            let flatten = args["flatten"].as_bool().unwrap_or(true);
+            let strip_comments = args["strip_comments"].as_bool().unwrap_or(true);
+            let format = args["format"].as_str().unwrap_or("tar.gz");
+            let pkg = build_arxiv_package(state, project_id, flatten, strip_comments, format)?;
+            let included_files: Vec<String> = pkg.files.iter().map(|(p, _)| p.clone()).collect();
+            let download_url = format!(
+                "/api/projects/{}/export/arxiv?format={}&flatten={}&strip_comments={}",
+                project_id, pkg.format, flatten, strip_comments
+            );
+            let structured = json!({
+                "filename": pkg.filename,
+                "format": pkg.format,
+                "archive_bytes": pkg.archive_bytes.len(),
+                "included_files": included_files,
+                "flattened_inputs": pkg.flattened_inputs,
+                "excluded_files": pkg.excluded_files,
+                "download_url": download_url,
+            });
+            Ok((
+                tool_structured_result(
+                    serde_json::to_string_pretty(&structured).unwrap_or_default(),
+                    structured,
+                    Some(("rustlatex://project/readiness", "Publication Readiness Report")),
+                    false,
+                ),
+                format!("Packaged {} ({} bytes)", pkg.filename, pkg.archive_bytes.len()),
             ))
         }
         other => Ok((
