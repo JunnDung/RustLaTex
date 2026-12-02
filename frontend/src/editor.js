@@ -721,7 +721,6 @@ export class CollabEditorController {
 
   pushUpdateToServer(update) {
     const clientMsgId = `${this.doc.clientID}-${++this.msgCounter}-${Date.now()}`;
-    this.pendingAcks.set(clientMsgId, update);
     const sent = this.sendWs({
       type: 'doc_update',
       file_id: this.fileId,
@@ -729,6 +728,7 @@ export class CollabEditorController {
       client_msg_id: clientMsgId,
     });
     if (sent) {
+      this.pendingAcks.set(clientMsgId, update);
       this.onSyncStateChange('syncing');
     } else {
       this.onSyncStateChange('offline');
@@ -747,6 +747,9 @@ export class CollabEditorController {
 
   handleDisconnected() {
     this.wsSynced = false;
+    // Clear in-flight IDs from the closed socket; local edits remain in Y.Doc + IndexedDB
+    // and will reconcile cleanly via state vector upon reconnect.
+    this.pendingAcks.clear();
   }
 
   hasPendingEdits() {

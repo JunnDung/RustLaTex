@@ -820,6 +820,15 @@ async function renderWorkspace(projectId) {
         case 'revoked':
           handleRevoked();
           break;
+        case 'error':
+          if (msg.client_msg_id && editorCtrl) {
+            editorCtrl.handleAck(msg.client_msg_id);
+            updateSyncBadge();
+          }
+          if (msg.message) {
+            showToast(msg.message, 'error');
+          }
+          break;
       }
     };
 
