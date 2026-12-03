@@ -148,6 +148,7 @@ pub async fn get_project(
     let files = state.db.list_files(&project_id)?;
     let members = state.db.list_members(&project_id)?;
     let latest_build = state.db.get_latest_build(&project_id)?;
+    let last_good_page_count = state.db.get_last_good_page_count(&project_id)?;
     let invites = if member.role == "owner" {
         state.db.list_invites(&project_id)?
     } else {
@@ -167,6 +168,7 @@ pub async fn get_project(
         "members": members,
         "invites": invites,
         "latest_build": latest_build,
+        "last_good_page_count": last_good_page_count,
         "comments": comments,
         "snapshots": snapshots,
         "chat_messages": chat_messages,

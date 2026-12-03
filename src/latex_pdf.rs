@@ -1,6 +1,7 @@
 use chrono::Utc;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use crate::db::{Diagnostic, QuickFix, SyncTexEntry};
@@ -96,6 +97,7 @@ enum Block {
         path: String,
         jpeg_bytes: Option<(Vec<u8>, u32, u32)>,
     },
+    PageBreak,
 }
 
 /// Compiles a multi-file LaTeX project in pure Rust without external TeX binaries.
@@ -246,7 +248,11 @@ fn expand_file_lines(
         let line_num = idx + 1;
         let active = strip_comment(raw_line);
         if let Some(cap) = re_input.captures(active) {
-            let target_raw = cap[1].trim().replace('\\', "/");
+            let target_raw = cap[1]
+                .trim()
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string();
             let candidate = if files.contains_key(&target_raw) {
                 Some(target_raw.clone())
             } else {
@@ -431,7 +437,35 @@ fn validate_latex_structure(
                 match env_stack.pop() {
                     Some((open_env, _, _)) if open_env == env => {}
                     Some((open_env, open_file, open_line)) => {
-                        let fixed = sl.text.replace(&format!("\\end{{{}}}", env), &format!("\\end{{{}}}", open_env));
+                        let closes_outer = env == "document"
+                            || env_stack.iter().any(|(stacked, _, _)| stacked == &env);
+                        let (qf_label, qf_action, qf_text) = if closes_outer {
+                            (
+                                format!("Insert \\end{{{}}} before line {}", open_env, sl.line_num),
+                                "insert_line".to_string(),
+                                format!("\\end{{{}}}", open_env),
+                            )
+                        } else {
+                            let fixed = sl.text.replace(
+                                &format!("\\end{{{}}}", env),
+                                &format!("\\end{{{}}}", open_env),
+                            );
+                            (
+                                format!("Replace with \\end{{{}}}", open_env),
+                                "replace_line".to_string(),
+                                fixed,
+                            )
+                        };
+                        if closes_outer && env != "document" {
+                            // If closing an outer environment that is immediately beneath open_env,
+                            // pop it too so we do not emit a cascading false error for it.
+                            if env_stack
+                                .last()
+                                .is_some_and(|(stacked, _, _)| stacked == &env)
+                            {
+                                env_stack.pop();
+                            }
+                        }
                         diagnostics.push(Diagnostic {
                             file: sl.file.clone(),
                             line: Some(sl.line_num),
@@ -443,15 +477,11 @@ fn validate_latex_structure(
                             context: Some(sl.text.trim().to_string()),
                             hint: Some(format!("Close '{}' before closing '{}', or rename \\end{{{}}} to \\end{{{}}}.", open_env, env, env, open_env)),
                             quick_fix: Some(QuickFix {
-                                label: format!("Insert \\end{{{}}} before line {}", open_env, sl.line_num),
-                                action: "insert_line".to_string(),
+                                label: qf_label,
+                                action: qf_action,
                                 file: sl.file.clone(),
                                 line: Some(sl.line_num),
-                                text: if env == "document" {
-                                    format!("\\end{{{}}}", open_env)
-                                } else {
-                                    fixed
-                                },
+                                text: qf_text,
                             }),
                         });
                     }
@@ -942,34 +972,59 @@ fn parse_document_blocks(
         {
             flush_para(&mut para_buf, &mut para_origin, &mut blocks);
             let numbered = trimmed.contains("\\begin{equation}") || trimmed.contains("\\begin{align}");
-            let end_tag = if trimmed.contains("\\begin{equation*}") {
-                "\\end{equation*}"
+            let (start_tag, end_tag) = if trimmed.contains("\\begin{equation*}") {
+                ("\\begin{equation*}", "\\end{equation*}")
             } else if trimmed.contains("\\begin{equation}") {
-                "\\end{equation}"
+                ("\\begin{equation}", "\\end{equation}")
             } else if trimmed.contains("\\begin{align*}") {
-                "\\end{align*}"
+                ("\\begin{align*}", "\\end{align*}")
             } else if trimmed.contains("\\begin{align}") {
-                "\\end{align}"
+                ("\\begin{align}", "\\end{align}")
             } else if trimmed.starts_with("\\[") {
-                "\\]"
+                ("\\[", "\\]")
             } else {
-                "$$"
+                ("$$", "$$")
             };
             let mut math_buf = Vec::new();
-            let same_line_single = (end_tag == "$$" && trimmed.len() > 2 && trimmed[2..].contains("$$"))
-                || (end_tag == "\\]" && trimmed.contains("\\]"));
-            if same_line_single {
-                let inner = trimmed
-                    .trim_start_matches("$$")
-                    .trim_end_matches("$$")
-                    .trim_start_matches("\\[")
-                    .trim_end_matches("\\]");
-                math_buf.push(inner.trim().to_string());
+            let same_line_single = if end_tag == "$$" {
+                trimmed.len() > 2 && trimmed[2..].contains("$$")
+            } else if let Some(s_pos) = trimmed.find(start_tag) {
+                trimmed[s_pos + start_tag.len()..].contains(end_tag)
             } else {
+                false
+            };
+            if same_line_single {
+                let inner = if end_tag == "$$" {
+                    trimmed.trim_start_matches("$$").trim_end_matches("$$")
+                } else if let Some(s_pos) = trimmed.find(start_tag) {
+                    let after = &trimmed[s_pos + start_tag.len()..];
+                    after
+                        .find(end_tag)
+                        .map(|e_pos| &after[..e_pos])
+                        .unwrap_or(after)
+                } else {
+                    trimmed
+                };
+                let cleaned_inner = RE_LABEL.replace_all(inner, "");
+                if !cleaned_inner.trim().is_empty() {
+                    math_buf.push(cleaned_inner.trim().to_string());
+                }
+            } else {
+                // Capture any inline content on the opening line after \begin{...}
+                if let Some(s_pos) = trimmed.find(start_tag) {
+                    let tail = RE_LABEL.replace_all(&trimmed[s_pos + start_tag.len()..], "");
+                    if !tail.trim().is_empty() {
+                        math_buf.push(tail.trim().to_string());
+                    }
+                }
                 i += 1;
                 while i < lines.len() {
                     let l = strip_comment(&lines[i].text).trim();
-                    if l.contains(end_tag) {
+                    if let Some(e_pos) = l.find(end_tag) {
+                        let before = RE_LABEL.replace_all(&l[..e_pos], "");
+                        if !before.trim().is_empty() {
+                            math_buf.push(before.trim().to_string());
+                        }
                         break;
                     }
                     if !l.starts_with("\\label{") && !l.is_empty() {
@@ -1348,13 +1403,22 @@ fn parse_document_blocks(
             continue;
         }
 
+        // Explicit page breaks
+        if trimmed.starts_with("\\newpage")
+            || trimmed.starts_with("\\clearpage")
+            || trimmed.starts_with("\\pagebreak")
+        {
+            flush_para(&mut para_buf, &mut para_origin, &mut blocks);
+            push_blk(&mut blocks, &origin_file, origin_line, Block::PageBreak);
+            i += 1;
+            continue;
+        }
+
         // Skip standalone structural directives
         if trimmed.starts_with("\\label{")
             || trimmed.starts_with("\\bibliographystyle{")
             || trimmed.starts_with("\\bibliography{")
             || trimmed.starts_with("\\tableofcontents")
-            || trimmed.starts_with("\\newpage")
-            || trimmed.starts_with("\\clearpage")
             || trimmed.starts_with("\\centering")
         {
             i += 1;
@@ -1681,15 +1745,23 @@ struct PdfBuilder {
     current: String,
     y: f32,
     images: Vec<PdfImageObj>,
+    first_draw_page: Option<usize>,
 }
 
 impl PdfBuilder {
     fn new() -> Self {
         Self {
             pages: Vec::new(),
-            current: String::new(),
+            current: String::with_capacity(4096),
             y: PAGE_H - MARGIN_TOP,
             images: Vec::new(),
+            first_draw_page: None,
+        }
+    }
+
+    fn note_draw(&mut self) {
+        if self.first_draw_page.is_none() {
+            self.first_draw_page = Some(self.pages.len() + 1);
         }
     }
 
@@ -1701,18 +1773,20 @@ impl PdfBuilder {
 
     fn new_page(&mut self) {
         if !self.current.is_empty() {
-            let finished = std::mem::take(&mut self.current);
+            let finished = std::mem::replace(&mut self.current, String::with_capacity(4096));
             self.pages.push(finished);
         }
         self.y = PAGE_H - MARGIN_TOP;
     }
 
     fn draw_text_line(&mut self, font: &str, size: f32, x: f32, y: f32, text: &str) {
+        self.note_draw();
         let escaped = pdf_escape_string(&to_pdf_safe_ascii(text));
-        self.current.push_str(&format!(
-            "BT /{} {:.1} Tf 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET\n",
+        let _ = writeln!(
+            self.current,
+            "BT /{} {:.1} Tf 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET",
             font, size, x, y, escaped
-        ));
+        );
     }
 
     fn draw_centered_text(&mut self, font: &str, size: f32, text: &str, leading: f32) {
@@ -1738,10 +1812,12 @@ impl PdfBuilder {
     }
 
     fn draw_hrule(&mut self, y: f32, x1: f32, x2: f32, width: f32) {
-        self.current.push_str(&format!(
-            "q 0.45 0.48 0.52 RG {:.2} w {:.2} {:.2} m {:.2} {:.2} l S Q\n",
+        self.note_draw();
+        let _ = writeln!(
+            self.current,
+            "q 0.45 0.48 0.52 RG {:.2} w {:.2} {:.2} m {:.2} {:.2} l S Q",
             width, x1, y, x2, y
-        ));
+        );
     }
 
     fn finalize(mut self) -> (Vec<u8>, usize) {
@@ -1861,15 +1937,13 @@ fn render_blocks_to_pdf(blocks: &[LocatedBlock]) -> (Vec<u8>, usize, Vec<SyncTex
 
     for lb in blocks {
         let block = &lb.block;
-        // Record 1-based page before laying out the block (and again if block crosses a page)
-        let start_page = b.pages.len() + 1;
-        if seen_sync.insert((lb.file.clone(), lb.line, start_page)) {
-            synctex.push(SyncTexEntry {
-                file: lb.file.clone(),
-                line: lb.line,
-                page: start_page,
-            });
+        if matches!(block, Block::PageBreak) {
+            b.new_page();
+            continue;
         }
+        // Track the actual 1-based page where this block first emits PDF graphics/text
+        // (after any initial ensure_space() page break) so page-boundary SyncTeX is exact.
+        b.first_draw_page = None;
         match block {
             Block::Title {
                 title,
@@ -2018,16 +2092,20 @@ fn render_blocks_to_pdf(blocks: &[LocatedBlock]) -> (Vec<u8>, usize, Vec<SyncTex
                     });
                     let x = (PAGE_W - dw) / 2.0;
                     let y_bottom = b.y - dh;
-                    b.current.push_str(&format!(
-                        "q {:.2} 0 0 {:.2} {:.2} {:.2} cm /{} Do Q\n",
+                    b.note_draw();
+                    let _ = writeln!(
+                        b.current,
+                        "q {:.2} 0 0 {:.2} {:.2} {:.2} cm /{} Do Q",
                         dw, dh, x, y_bottom, img_name
-                    ));
+                    );
                     b.y = y_bottom - 14.0;
                 } else {
                     b.ensure_space(54.0);
                     let box_h = 34.0;
-                    b.current.push_str(&format!(
-                        "q 0.94 0.96 0.98 rg {:.2} {:.2} {:.2} {:.2} re f 0.7 0.75 0.8 RG 0.6 w {:.2} {:.2} {:.2} {:.2} re S Q\n",
+                    b.note_draw();
+                    let _ = writeln!(
+                        b.current,
+                        "q 0.94 0.96 0.98 rg {:.2} {:.2} {:.2} {:.2} re f 0.7 0.75 0.8 RG 0.6 w {:.2} {:.2} {:.2} {:.2} re S Q",
                         MARGIN_X + 40.0,
                         b.y - box_h + 10.0,
                         CONTENT_W - 80.0,
@@ -2036,7 +2114,7 @@ fn render_blocks_to_pdf(blocks: &[LocatedBlock]) -> (Vec<u8>, usize, Vec<SyncTex
                         b.y - box_h + 10.0,
                         CONTENT_W - 80.0,
                         box_h
-                    ));
+                    );
                     b.draw_centered_text(
                         "F3",
                         9.5,
@@ -2050,8 +2128,17 @@ fn render_blocks_to_pdf(blocks: &[LocatedBlock]) -> (Vec<u8>, usize, Vec<SyncTex
                 }
                 b.y -= 8.0;
             }
+            Block::PageBreak => {}
         }
+        let start_page = b.first_draw_page.unwrap_or(b.pages.len() + 1);
         let end_page = b.pages.len() + 1;
+        if seen_sync.insert((lb.file.clone(), lb.line, start_page)) {
+            synctex.push(SyncTexEntry {
+                file: lb.file.clone(),
+                line: lb.line,
+                page: start_page,
+            });
+        }
         if end_page != start_page && seen_sync.insert((lb.file.clone(), lb.line, end_page)) {
             synctex.push(SyncTexEntry {
                 file: lb.file.clone(),
@@ -2143,4 +2230,156 @@ fn to_pdf_safe_ascii(input: &str) -> String {
         out.push_str(mapped);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clearpage_newpage_dot_slash_input_and_single_line_equation() {
+        let mut files = HashMap::new();
+        files.insert(
+            "sections/part2.tex".to_string(),
+            b"\\section{Included Part Two}\nContent from included file.\n".to_vec(),
+        );
+        files.insert(
+            "main.tex".to_string(),
+            concat!(
+                "\\documentclass{article}\n",
+                "\\begin{document}\n",
+                "\\section{Page One}\n",
+                "\\begin{equation} E = mc^2 \\end{equation}\n",
+                "\\section{Still Page One}\n",
+                "Text after single-line equation.\n",
+                "\\clearpage\n",
+                "\\input{./sections/part2}\n",
+                "\\newpage\n",
+                "\\section{Page Three}\n",
+                "Final page content.\n",
+                "\\end{document}\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        );
+
+        let out = compile_latex_builtin(&files, "main.tex");
+        assert!(out.succeeded, "expected success, got: {:?}", out.diagnostics);
+        assert_eq!(out.page_count, 3, "expected 3 pages via \\clearpage and \\newpage");
+        let pdf_text = String::from_utf8_lossy(out.pdf.as_deref().unwrap());
+        assert!(pdf_text.contains("E = mc^2"), "single-line equation must render");
+        assert!(pdf_text.contains("Still Page One"), "heading after single-line eq must not be swallowed");
+        assert!(pdf_text.contains("Included Part Two"), "./sections/part2 must resolve");
+        assert!(pdf_text.contains("Page Three"));
+
+        // Verify exact SyncTeX pages across all 3 pages and across included file
+        assert!(
+            out.synctex.iter().any(|e| e.file == "main.tex" && e.line == 3 && e.page == 1),
+            "Page One heading should be on page 1: {:?}",
+            out.synctex
+        );
+        assert!(
+            out.synctex
+                .iter()
+                .any(|e| e.file == "sections/part2.tex" && e.line == 1 && e.page == 2),
+            "Included Part Two should be on page 2: {:?}",
+            out.synctex
+        );
+        assert!(
+            !out.synctex
+                .iter()
+                .any(|e| e.file == "sections/part2.tex" && e.page == 1),
+            "Included Part Two must not be falsely attributed to page 1: {:?}",
+            out.synctex
+        );
+        assert!(
+            out.synctex.iter().any(|e| e.file == "main.tex" && e.line == 10 && e.page == 3),
+            "Page Three heading should be on page 3: {:?}",
+            out.synctex
+        );
+    }
+
+    #[test]
+    fn test_synctex_page_boundary_has_no_off_by_one_for_headings() {
+        let mut src = String::from(
+            "\\documentclass{article}\n\\title{Boundary Test}\n\\begin{document}\n\\maketitle\n",
+        );
+        for s in 1..=20 {
+            src.push_str(&format!("\\section{{Section {s}}}\n"));
+            src.push_str(&format!(
+                "Paragraph for section {s} with deterministic content to trigger realistic page breaks.\n"
+            ));
+            src.push_str(&format!("\\begin{{equation}}\nx_{s} = {s} + 1\n\\end{{equation}}\n"));
+            if s <= 10 {
+                src.push_str("\\begin{table}[h]\n\\begin{tabular}{lr}\nA & 1 \\\\\nB & 2 \\\\\n\\end{tabular}\n\\end{table}\n");
+            }
+            src.push('\n');
+        }
+        src.push_str("\\end{document}\n");
+
+        let mut files = HashMap::new();
+        files.insert("main.tex".to_string(), src.as_bytes().to_vec());
+        let out = compile_latex_builtin(&files, "main.tex");
+        assert!(out.succeeded);
+        assert!(out.page_count >= 3);
+
+        // No single-line section heading should ever be attributed to two different pages
+        for (idx, line) in src.lines().enumerate() {
+            if line.starts_with("\\section{") {
+                let ln = idx + 1;
+                let pages: Vec<usize> = out
+                    .synctex
+                    .iter()
+                    .filter(|e| e.file == "main.tex" && e.line == ln)
+                    .map(|e| e.page)
+                    .collect();
+                assert_eq!(
+                    pages.len(),
+                    1,
+                    "Section heading at line {ln} ({line}) must belong to exactly 1 page, got {pages:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_mismatched_env_quick_fix_replaces_typo_and_inserts_before_outer() {
+        // Case 1: Typo \begin{itemize} ... \end{enumerate} -> replace_line fixes in 1 click
+        let mut files = HashMap::new();
+        files.insert(
+            "main.tex".to_string(),
+            "\\documentclass{article}\n\\begin{document}\n\\begin{itemize}\n\\item One\n\\end{enumerate}\n\\end{document}\n"
+                .as_bytes()
+                .to_vec(),
+        );
+        let out = compile_latex_builtin(&files, "main.tex");
+        assert!(!out.succeeded);
+        let qf = out.diagnostics[0].quick_fix.as_ref().expect("quick_fix");
+        assert_eq!(qf.action, "replace_line");
+        assert_eq!(qf.line, Some(5));
+        assert_eq!(qf.text, "\\end{itemize}");
+
+        // Applying the quick_fix must make the document compile cleanly
+        let fixed_lines: Vec<String> = String::from_utf8_lossy(&files["main.tex"])
+            .lines()
+            .enumerate()
+            .map(|(i, l)| if i + 1 == 5 { qf.text.clone() } else { l.to_string() })
+            .collect();
+        files.insert("main.tex".to_string(), fixed_lines.join("\n").into_bytes());
+        assert!(compile_latex_builtin(&files, "main.tex").succeeded);
+
+        // Case 2: Unclosed \begin{itemize} before \end{document} -> insert_line
+        files.insert(
+            "main.tex".to_string(),
+            "\\documentclass{article}\n\\begin{document}\n\\begin{itemize}\n\\item One\n\\end{document}\n"
+                .as_bytes()
+                .to_vec(),
+        );
+        let out2 = compile_latex_builtin(&files, "main.tex");
+        assert!(!out2.succeeded);
+        let qf2 = out2.diagnostics[0].quick_fix.as_ref().expect("quick_fix");
+        assert_eq!(qf2.action, "insert_line");
+        assert_eq!(qf2.line, Some(5));
+        assert_eq!(qf2.text, "\\end{itemize}");
+    }
 }

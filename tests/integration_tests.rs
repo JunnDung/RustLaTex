@@ -5386,3 +5386,159 @@ async fn test_git_snapshots_diff_restore_bundle_and_server_restart_persistence()
         .unwrap();
     assert_eq!(diff_final["files"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn test_fast_pdf_last_good_page_count_preservation_and_20sec_synctex_consistency() {
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({ "title": "Fast-PDF 20-Sec Verify", "owner_name": "Alice", "template": "blank" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+    // Build a 20-section / 20-equation / 10-table document
+    let mut lines = vec![
+        "\\documentclass[11pt]{article}".to_string(),
+        "\\title{20-Section Benchmark Document}".to_string(),
+        "\\author{Test Suite}".to_string(),
+        "\\begin{document}".to_string(),
+        "\\maketitle".to_string(),
+    ];
+    let mut section_lines = Vec::new();
+    for s in 1..=20 {
+        section_lines.push(lines.len() + 1);
+        lines.push(format!("\\section{{Section {s}: Verification}}\\label{{sec:s{s}}}"));
+        lines.push(format!(
+            "Section~\\ref{{sec:s{s}}} checks multi-page Fast-PDF rendering and SyncTeX consistency via Eq.~\\eqref{{eq:e{s}}}."
+        ));
+        lines.push(format!("\\begin{{equation}}\\label{{eq:e{s}}}"));
+        lines.push(format!("f_{s}(x) = \\sum_{{i=1}}^{{n}} \\frac{{x_i^{s}}}{{{s} + 1}}"));
+        lines.push("\\end{equation}".to_string());
+        if s <= 10 {
+            lines.push("\\begin{table}[h]".to_string());
+            lines.push(format!("\\caption{{Stage {s} Results}}"));
+            lines.push("\\begin{tabular}{lrr}".to_string());
+            lines.push("\\toprule".to_string());
+            lines.push("Metric & Mean & P95 \\\\".to_string());
+            lines.push("\\midrule".to_string());
+            lines.push(format!("Build {s} & 1.5 & 2.0 \\\\"));
+            lines.push("\\bottomrule".to_string());
+            lines.push("\\end{tabular}".to_string());
+            lines.push("\\end{table}".to_string());
+        }
+        lines.push(String::new());
+    }
+    lines.push("\\end{document}".to_string());
+    let doc = lines.join("\n");
+
+    let put_resp = owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "main.tex", "content": doc }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::CREATED);
+
+    let build1: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/builds", project_id)))
+        .json(&json!({ "engine": "builtin" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(build1["build"]["status"], "succeeded");
+    assert_eq!(build1["build"]["engine"], "builtin");
+    assert_eq!(build1["build"]["has_synctex"], true);
+    let good_pages = build1["build"]["page_count"].as_u64().unwrap();
+    assert!(good_pages >= 4, "20-sec/20-eq/10-table doc should span >=4 pages, got {good_pages}");
+
+    // Verify reverse SyncTeX on every page matches forward SyncTeX for that page's primary line
+    for page in 1..=good_pages {
+        let rev: Value = owner
+            .get(srv.url(&format!("/api/projects/{}/synctex?page={}", project_id, page)))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rev_line = rev["line"].as_u64().unwrap();
+        let fwd: Value = owner
+            .get(srv.url(&format!(
+                "/api/projects/{}/synctex?file=main.tex&line={}",
+                project_id, rev_line
+            )))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        // Forward SyncTeX for a line starting a page should land on that page (unless a multi-line table straddled from page-1)
+        let fwd_page = fwd["page"].as_u64().unwrap();
+        assert!(
+            fwd_page == page || fwd_page + 1 == page,
+            "Page {page} reverse line {rev_line} forward-mapped to unexpected page {fwd_page}"
+        );
+    }
+
+    // Verify Section 20 forward-maps to the last page
+    let last_sec_line = *section_lines.last().unwrap();
+    let fwd_last: Value = owner
+        .get(srv.url(&format!(
+            "/api/projects/{}/synctex?file=main.tex&line={}",
+            project_id, last_sec_line
+        )))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fwd_last["page"].as_u64().unwrap(), good_pages);
+
+    // Introduce a syntax error and compile -> failed build must preserve last_good_page_count on GET /api/projects/{id}
+    let broken = "\\documentclass{article}\n\\begin{document}\n\\begin{itemize}\n\\item broken\n\\end{enumerate}\n\\end{document}\n";
+    owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "main.tex", "content": broken }))
+        .send()
+        .await
+        .unwrap();
+
+    let build2: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/builds", project_id)))
+        .json(&json!({ "engine": "builtin" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(build2["build"]["status"], "failed");
+    assert_eq!(build2["build"]["page_count"], 0);
+    assert_eq!(build2["build"]["diagnostics"][0]["quick_fix"]["action"], "replace_line");
+
+    let proj_after_fail: Value = owner
+        .get(srv.url(&format!("/api/projects/{}", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        proj_after_fail["last_good_page_count"].as_u64().unwrap(),
+        good_pages,
+        "GET /api/projects/{{id}} must preserve last_good_page_count after a failed build"
+    );
+}

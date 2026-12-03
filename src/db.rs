@@ -1679,6 +1679,19 @@ impl Database {
         .optional()
     }
 
+    pub fn get_last_good_page_count(&self, project_id: &str) -> Result<Option<usize>, rusqlite::Error> {
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT b.page_count
+             FROM projects p
+             JOIN builds b ON b.id = p.last_good_build_id
+             WHERE p.id = ?1",
+            params![project_id],
+            |row| Ok(row.get::<_, i64>(0).unwrap_or(0).max(0) as usize),
+        )
+        .optional()
+    }
+
     // ---- Snapshots (Version History) ----
 
     pub fn create_snapshot(

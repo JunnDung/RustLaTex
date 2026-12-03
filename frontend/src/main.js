@@ -433,6 +433,13 @@ async function renderWorkspace(projectId) {
     openAlexBusy: false,
     pdfPage: 1,
     pdfZoom: 'page-width',
+    lastGoodPageCount: Math.max(
+      1,
+      Number(boot.last_good_page_count) ||
+        (boot.latest_build?.status === 'succeeded' ? Number(boot.latest_build.page_count) : 0) ||
+        1
+    ),
+    lastRenderedBuildId: boot.latest_build?.id || null,
     wordGoal: Number(localStorage.getItem(`rustlatex.goal.${projectId}`)) || 2500,
     readinessVenue: 'neurips',
     unreadChat: 0,
@@ -787,13 +794,21 @@ async function renderWorkspace(projectId) {
         case 'build_finished':
           state.isCompiling = false;
           state.latestBuild = msg.build;
+          if (msg.build?.status === 'succeeded' && msg.build.page_count > 0) {
+            state.lastGoodPageCount = msg.build.page_count;
+          }
           if (msg.project) state.project = msg.project;
-          state.pdfCacheBust = Date.now();
           updateCompileButton();
           renderDiagnosticsDrawer(msg.build.status === 'failed');
           renderPreviewBannerAndMeta();
-          if (state.previewMode === 'pdf') {
-            renderPreviewBody();
+          if (msg.build?.id && msg.build.id !== state.lastRenderedBuildId) {
+            state.lastRenderedBuildId = msg.build.id;
+            if (msg.build.status === 'succeeded') {
+              state.pdfCacheBust = Date.now();
+            }
+            if (state.previewMode === 'pdf') {
+              renderPreviewBody();
+            }
           }
           break;
         case 'comment_added':
@@ -1353,7 +1368,12 @@ async function renderWorkspace(projectId) {
       return;
     }
 
-    const totalPages = Math.max(1, state.latestBuild?.page_count || 1);
+    const totalPages = Math.max(
+      1,
+      state.lastGoodPageCount ||
+        (state.latestBuild?.status === 'succeeded' ? state.latestBuild.page_count : 0) ||
+        1
+    );
     state.pdfPage = Math.max(1, Math.min(state.pdfPage, totalPages));
     const zoomParam = state.pdfZoom === 'page-width' ? 'page-width' : state.pdfZoom;
     const pdfUrl = `/api/projects/${encodeURIComponent(projectId)}/pdf?b=${encodeURIComponent(state.project.last_good_build_id)}&t=${state.pdfCacheBust}#page=${state.pdfPage}&zoom=${encodeURIComponent(zoomParam)}`;
@@ -1365,11 +1385,13 @@ async function renderWorkspace(projectId) {
             <button id="btn-synctex-reverse" class="sm" title="Jump editor to start of this PDF page (SyncTeX)">↩ ${esc(t('synctexReverse'))}</button>
           </div>
           <div class="pdf-toolbar-group">
+            <button id="btn-pdf-prev" class="sm" title="Previous page" ${state.pdfPage <= 1 ? 'disabled' : ''}>‹</button>
             <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--text-muted)">
               Pg
               <input type="number" id="pdf-page-input" min="1" max="${totalPages}" value="${state.pdfPage}" style="width:48px;padding:2px 5px;font-size:11.5px" />
               / ${totalPages}
             </label>
+            <button id="btn-pdf-next" class="sm" title="Next page" ${state.pdfPage >= totalPages ? 'disabled' : ''}>›</button>
             <select id="pdf-zoom-select" style="padding:2px 5px;font-size:11.5px">
               <option value="page-width" ${state.pdfZoom === 'page-width' ? 'selected' : ''}>Fit Width</option>
               <option value="page-fit" ${state.pdfZoom === 'page-fit' ? 'selected' : ''}>Fit Page</option>
@@ -1385,6 +1407,18 @@ async function renderWorkspace(projectId) {
 
     document.getElementById('btn-synctex-forward').onclick = () => syncCursorToPdf();
     document.getElementById('btn-synctex-reverse').onclick = () => syncPdfPageToSource(state.pdfPage);
+    document.getElementById('btn-pdf-prev').onclick = () => {
+      if (state.pdfPage > 1) {
+        state.pdfPage -= 1;
+        renderPreviewBody();
+      }
+    };
+    document.getElementById('btn-pdf-next').onclick = () => {
+      if (state.pdfPage < totalPages) {
+        state.pdfPage += 1;
+        renderPreviewBody();
+      }
+    };
     document.getElementById('pdf-page-input').onchange = (e) => {
       state.pdfPage = Math.max(1, Math.min(totalPages, Number(e.target.value) || 1));
       renderPreviewBody();
@@ -1419,6 +1453,7 @@ async function renderWorkspace(projectId) {
       const res = await api(
         `/api/projects/${encodeURIComponent(projectId)}/synctex?file=${encodeURIComponent(curFile)}&line=${curLine}`
       );
+      if (res.total_pages > 0) state.lastGoodPageCount = res.total_pages;
       state.pdfPage = res.page || 1;
       if (state.previewMode !== 'pdf') {
         state.previewMode = 'pdf';
@@ -1475,9 +1510,11 @@ async function renderWorkspace(projectId) {
         return;
       }
       state.latestBuild = res.build;
+      state.lastRenderedBuildId = res.build?.id || null;
       if (res.project) state.project = res.project;
-      state.pdfCacheBust = Date.now();
       if (res.build.status === 'succeeded') {
+        if (res.build.page_count > 0) state.lastGoodPageCount = res.build.page_count;
+        state.pdfCacheBust = Date.now();
         if (!silent) {
           state.previewMode = 'pdf';
           document.getElementById('mode-instant')?.classList.remove('active');
@@ -1632,15 +1669,16 @@ async function renderWorkspace(projectId) {
         return;
       }
       openFileByPath(qf.file, qf.line || 1);
-      setTimeout(() => {
-        if (!editorCtrl) return;
-        if (qf.action === 'replace_line' && qf.line) {
-          editorCtrl.replaceLine(qf.line, qf.text);
-        } else if (qf.action === 'insert_line' && qf.line) {
-          editorCtrl.insertLineBefore(qf.line, qf.text);
-        }
-        showToast(`Applied quick fix: ${qf.label}`);
-      }, 90);
+      if (editorCtrl && !editorCtrl.wsSynced) {
+        await editorCtrl.waitForPersisted(5000);
+      }
+      if (!editorCtrl) return;
+      if (qf.action === 'replace_line' && qf.line) {
+        editorCtrl.replaceLine(qf.line, qf.text);
+      } else if (qf.action === 'insert_line' && qf.line) {
+        editorCtrl.insertLineBefore(qf.line, qf.text);
+      }
+      showToast(`Applied quick fix: ${qf.label}`);
     } catch (err) {
       showToast(err.message);
     }
@@ -1730,6 +1768,10 @@ async function renderWorkspace(projectId) {
   }
 
   function renderSidebar() {
+    clearTimeout(sidebarRefreshTimer);
+    const prevSearchInput = document.getElementById('proj-search-input');
+    const prevSearchFocused = prevSearchInput && document.activeElement === prevSearchInput;
+    if (prevSearchInput) state.searchQuery = prevSearchInput.value;
     const head = document.getElementById('sidebar-header');
     const content = document.getElementById('sidebar-content');
     if (!head || !content) return;
@@ -1924,6 +1966,7 @@ async function renderWorkspace(projectId) {
       };
 
       document.getElementById('proj-search-input').oninput = runSearch;
+      if (prevSearchFocused) document.getElementById('proj-search-input')?.focus();
       const repInp = document.getElementById('proj-replace-input');
       if (repInp) {
         repInp.oninput = () => {

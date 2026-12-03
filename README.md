@@ -36,7 +36,7 @@ Self-host it on your own laptop, lab server, or Docker container as a single **1
 | Keystroke → Instant KaTeX live preview (p50 / p95) | **61.6 ms / 70.8 ms** |
 | Keystroke → Remote browser peer CRDT sync (p50 / p95) | **78.4 ms / 101.8 ms** |
 | 25-user concurrent CRDT stress test (300 persisted SQLite WAL writes) | **588–630 writes/s** (`p50=23 ms`, `p99=40–49 ms`, 100% convergence) |
-| 20-section / 20-equation / 10-table PDF build + SyncTeX index (Built-in Rust Fast-PDF) | **3 ms server / 7.7 ms E2E HTTP** |
+| 20-section / 20-equation / 10-table PDF build + SyncTeX index (Built-in Rust Fast-PDF) | **2 ms p50 server / 3.2 ms p50 E2E HTTP** (`p95=3.6 ms`, cold `11.6 ms`, 6-page PDF + 74 SyncTeX anchors) |
 
 ---
 
@@ -257,7 +257,7 @@ curl -fsS http://127.0.0.1:3000/api/capabilities
   # Verify health, Tectonic capabilities, PDF + SyncTeX, graceful SIGTERM (ExitCode=0), and persistence across down+up:
   node scripts/docker-smoke.mjs --project rustlatex-smoke --port 3080
 
-  # Run the full 10-spec Playwright E2E suite against the running container:
+  # Run the full 12-spec Playwright E2E suite against the running container:
   RUSTLATEX_E2E_BASE_URL=http://127.0.0.1:3080 \
   RUSTLATEX_E2E_MOCK_HOST=host.docker.internal \
   npm --prefix frontend run test:e2e
@@ -331,7 +331,7 @@ npm run test:e2e
 
 ### Playwright E2E Suite (`frontend/playwright.config.ts`, `frontend/e2e/`)
 
-The Chromium E2E suite automatically builds stale frontend assets (via `npm run build`), launches the release binary (`cargo run --release --locked`) on `127.0.0.1:3133` with an isolated SQLite database under `target/playwright-e2e/`, and verifies all eleven user flows end-to-end:
+The Chromium E2E suite automatically builds stale frontend assets (via `npm run build`), launches the release binary (`cargo run --release --locked`) on `127.0.0.1:3133` with an isolated SQLite database under `target/playwright-e2e/`, and verifies all twelve user flows end-to-end:
 
 - `frontend/e2e/editor-katex.spec.ts` — Opening the app, editing LaTeX in CodeMirror 6, live KaTeX 0.19 preview, word counter, and floating math preview card.
 - `frontend/e2e/fast-pdf.spec.ts` — Compiling to a valid PDF via the built-in Rust Fast-PDF fallback path (`auto` → `builtin` when TeX is absent, or explicit `builtin`), diagnostics drawer, and last-good PDF preservation on syntax error.
@@ -344,6 +344,7 @@ The Chromium E2E suite automatically builds stale frontend assets (via `npm run 
 - `frontend/e2e/authoring-toolkit.spec.ts` — Complete authoring toolkit end-to-end: smart project-wide autocomplete (`\cite`, `\ref`, `\input`) + live linter, document-order Outline navigation across `\input` files, global `Ctrl+Shift+F` Project-Wide Search & Replace (current file & project-wide Replace All), Math Symbol Palette insertion, Visual `booktabs` Table Builder (cell preservation on resize + automatic `\usepackage{booktabs}` injection + PDF compile), Live Word Goal Progress Bar, keyboard-driven Command Palette (`Ctrl+K`, arrows, `Escape`, `Enter`), Zen Mode (with auto-exit on Search), state-preserving Dark/Light/Sepia themes, and English / Tiếng Việt UI toggle.
 - `frontend/e2e/templates.spec.ts` — Creates projects from all 8 built-in academic templates via the Dashboard UI and verifies live opening, KaTeX preview (zero KaTeX errors / zero `??` refs), document-order Outline (including Thesis chapter/section hierarchy), and PDF compilation via both `auto` (Tectonic/external TeX) and `builtin` (Rust Fast-PDF).
 - `frontend/e2e/git-history.spec.ts` — End-to-end Git snapshots & version history: automatic initial snapshot, manual multi-file snapshots, AI proposal accept auto-snapshot (`snapshot_created` live broadcast), snapshot-vs-workspace and snapshot-to-snapshot (`?compare_to=`) diffs, multi-file snapshot restore with active file path preservation, read-only Viewer role guard, `git clone`-verified `.bundle` export with full chronological commit log, and persistence across reload.
+- `frontend/e2e/fast-pdf-synctex-full.spec.ts` — Full Built-in Fast-PDF & SyncTeX workflow: explicit `builtin` compilation across `\clearpage`/`\newpage`, `\input{./...}` relative paths, and single-line equations; Prev/Next page steppers, page input, and zoom controls (`#page=N&zoom=Z`); multi-file forward & reverse SyncTeX; Raw Log drawer; last-good multi-page preservation across reload; and 1-click Error Auto-Fixes (mismatched environment replacement, cross-file Yjs-synced fix, and missing `\input` file creation).
 
 Optional environment variables: `RUSTLATEX_E2E_PORT` (default `3133`), `RUSTLATEX_E2E_BASE_URL` (attach to an already-running native or Docker server), `RUSTLATEX_E2E_MOCK_HOST` (e.g. `host.docker.internal` when running Flow 7 against Docker), `RUSTLATEX_E2E_FORCE_FRONTEND_BUILD=1` (force a fresh Vite build before launch).
 
