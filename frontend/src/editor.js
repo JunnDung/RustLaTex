@@ -478,7 +478,8 @@ export class CollabEditorController {
 
     this.awareness.setLocalStateField('user', {
       name: member.display_name,
-      color: member.color,
+      // y-codemirror reuses caret widgets by color, so include member identity in the CSS value.
+      color: `var(--rustlatex-caret-${member.id}, ${member.color})`,
       colorLight: member.color + '33',
     });
 

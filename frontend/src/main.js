@@ -646,13 +646,14 @@ async function renderWorkspace(projectId) {
   let reconnectTimer = null;
   let autoCompileTimer = null;
   let reconnectAttempts = 0;
+  let wsReady = false;
   let editorCtrl = null;
   let disposed = false;
 
   window.__rustlatexGetFullDoc = () => (editorCtrl ? editorCtrl.getText() : null);
 
   function sendWs(payload) {
-    if (state.accessRevoked || !ws || ws.readyState !== WebSocket.OPEN) {
+    if (state.accessRevoked || !wsReady || !ws || ws.readyState !== WebSocket.OPEN) {
       return false;
     }
     ws.send(JSON.stringify(payload));
@@ -688,9 +689,20 @@ async function renderWorkspace(projectId) {
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${window.location.host}/ws/projects/${encodeURIComponent(projectId)}`;
-    ws = new WebSocket(url);
+    const reconnecting = ws !== null;
+    const socket = new WebSocket(url);
+    ws = socket;
+    wsReady = false;
 
-    ws.onopen = () => {
+    ws.onopen = async () => {
+      // File replacements can advance doc_epoch while this client is offline.
+      const filesReady = !reconnecting || await reloadProjectFiles();
+      if (disposed || ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+      if (!filesReady) {
+        socket.close();
+        return;
+      }
+      wsReady = true;
       reconnectAttempts = 0;
       state.syncStatus = editorCtrl?.hasPendingEdits() ? 'syncing' : 'synced';
       updateSyncBadge();
@@ -1219,8 +1231,9 @@ async function renderWorkspace(projectId) {
       }
       scheduleInstantPreview();
       updateSyncBadge();
+      return true;
     } catch {
-      // ignore if revoked
+      return false;
     }
   }
 
@@ -1228,21 +1241,20 @@ async function renderWorkspace(projectId) {
     if (reloadFilesDrainPromise) {
       reloadFilesQueued = true;
       reloadFilesQueuedForce = reloadFilesQueuedForce || forceReopen;
-      await reloadFilesDrainPromise;
-      return;
+      return reloadFilesDrainPromise;
     }
     reloadFilesDrainPromise = (async () => {
       let nextForce = forceReopen;
       while (true) {
-        await runReloadProjectFiles(nextForce);
-        if (!reloadFilesQueued) break;
+        const loaded = await runReloadProjectFiles(nextForce);
+        if (!reloadFilesQueued) return loaded;
         nextForce = reloadFilesQueuedForce;
         reloadFilesQueued = false;
         reloadFilesQueuedForce = false;
       }
     })();
     try {
-      await reloadFilesDrainPromise;
+      return await reloadFilesDrainPromise;
     } finally {
       reloadFilesDrainPromise = null;
     }
