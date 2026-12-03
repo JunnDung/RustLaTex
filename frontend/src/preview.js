@@ -613,25 +613,35 @@ export function renderInstantLatexHtml({
           !l.startsWith('\\begin{algorithmic}') &&
           !l.startsWith('\\end{algorithmic}')
         ) {
-          if (l.startsWith('\\Require')) {
-            steps.push(`<div class="alg-io"><strong>Require:</strong> ${formatInline(l.replace(/^\\Require\s*/, ''))}</div>`);
-          } else if (l.startsWith('\\Ensure')) {
-            steps.push(`<div class="alg-io"><strong>Ensure:</strong> ${formatInline(l.replace(/^\\Ensure\s*/, ''))}</div>`);
+          if (/^\\Require\b/i.test(l)) {
+            steps.push(`<div class="alg-io"><strong>Require:</strong> ${formatInline(l.replace(/^\\Require\s*/i, ''))}</div>`);
+          } else if (/^\\Ensure\b/i.test(l)) {
+            steps.push(`<div class="alg-io"><strong>Ensure:</strong> ${formatInline(l.replace(/^\\Ensure\s*/i, ''))}</div>`);
           } else {
             lineNum++;
-            const rendered = l
-              .replace(/^\\State\s*/, '')
-              .replace(/^\\For\{([^}]*)\}/, '<strong>for</strong> $1 <strong>do</strong>')
-              .replace(/^\\EndFor\b/, '<strong>end for</strong>')
-              .replace(/^\\While\{([^}]*)\}/, '<strong>while</strong> $1 <strong>do</strong>')
-              .replace(/^\\EndWhile\b/, '<strong>end while</strong>')
-              .replace(/^\\If\{([^}]*)\}/, '<strong>if</strong> $1 <strong>then</strong>')
-              .replace(/^\\ElsIf\{([^}]*)\}/, '<strong>else if</strong> $1 <strong>then</strong>')
-              .replace(/^\\Else\b/, '<strong>else</strong>')
-              .replace(/^\\EndIf\b/, '<strong>end if</strong>')
-              .replace(/^\\Return\s*/, '<strong>return</strong> ');
+            const command = l.match(/^\\(State|For|EndFor|While|EndWhile|If|ElsIf|Else|EndIf|Return)\b/i)?.[0];
+            let rendered;
+            if (command) {
+              const keyword = command.slice(1).toLowerCase()
+                .replace(/^end/, 'end ').replace(/^elsif$/, 'else if');
+              const tail = l.slice(command.length).trimStart();
+              const condition = /^(for|while|if|else if)$/.test(keyword) && tail.startsWith('{')
+                ? extractBraced(l, command)
+                : null;
+              if (keyword === 'state') {
+                rendered = formatInline(tail);
+              } else if (condition !== null) {
+                const joiner = keyword === 'for' || keyword === 'while' ? 'do' : 'then';
+                const remainder = tail.slice(condition.length + 2);
+                rendered = `<strong>${keyword}</strong> ${formatInline(condition)} <strong>${joiner}</strong>${formatInline(remainder)}`;
+              } else {
+                rendered = `<strong>${keyword}</strong> ${formatInline(tail)}`;
+              }
+            } else {
+              rendered = formatInline(l);
+            }
             steps.push(
-              `<div class="alg-line"><span class="alg-ln">${lineNum}:</span><span>${formatInline(rendered)}</span></div>`
+              `<div class="alg-line"><span class="alg-ln">${lineNum}:</span><span>${rendered}</span></div>`
             );
           }
         }
