@@ -1767,6 +1767,22 @@ async function renderWorkspace(projectId) {
     return s;
   }
 
+  function restoreComposer(previous) {
+    if (!previous) return;
+    const { id, value, selectionStart, selectionEnd, selectionDirection } = previous;
+    const replacement = document.getElementById(id);
+    replacement.value = value;
+    replacement.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+    if (previous.hadFocus) replacement.focus({ preventScroll: true });
+  }
+
+  function captureComposer(id) {
+    const input = document.getElementById(id);
+    if (!input) return null;
+    const { value, selectionStart, selectionEnd, selectionDirection } = input;
+    return { id, value, selectionStart, selectionEnd, selectionDirection, hadFocus: input === document.activeElement };
+  }
+
   function renderSidebar() {
     clearTimeout(sidebarRefreshTimer);
     const prevSearchInput = document.getElementById('proj-search-input');
@@ -2338,6 +2354,7 @@ async function renderWorkspace(projectId) {
     }
 
     if (state.sidebarTab === 'comments') {
+      const draft = captureComposer('comment-input');
       head.innerHTML = `<span>${esc(t('tabComments'))}</span><span class="badge">${state.comments.length}</span>`;
       const curFile = state.files.find((f) => f.id === state.activeFileId)?.path || state.project.main_file;
       content.innerHTML = `
@@ -2371,9 +2388,11 @@ async function renderWorkspace(projectId) {
         </div>
       `;
 
+      restoreComposer(draft);
       document.getElementById('comment-form').onsubmit = async (e) => {
         e.preventDefault();
-        const body = document.getElementById('comment-input').value.trim();
+        const raw = document.getElementById('comment-input').value;
+        const body = raw.trim();
         if (!body) return;
         try {
           const res = await api(`/api/projects/${encodeURIComponent(projectId)}/comments`, {
@@ -2387,6 +2406,8 @@ async function renderWorkspace(projectId) {
           if (!state.comments.some((c) => c.id === res.comment.id)) {
             state.comments.unshift(res.comment);
           }
+          const input = document.getElementById('comment-input');
+          if (input?.value === raw) input.value = '';
           updateCommentsBadge();
           renderSidebar();
         } catch (err) {
@@ -2431,6 +2452,7 @@ async function renderWorkspace(projectId) {
     }
 
     if (state.sidebarTab === 'chat') {
+      const draft = captureComposer('chat-input');
       state.unreadChat = 0;
       updateChatBadge();
       head.innerHTML = `<span>${esc(t('tabChat'))}</span><span class="badge">${state.chatMessages.length}</span>`;
@@ -2461,6 +2483,7 @@ async function renderWorkspace(projectId) {
           </form>
         </div>
       `;
+      restoreComposer(draft);
       const feed = document.getElementById('chat-feed');
       if (feed) feed.scrollTop = feed.scrollHeight;
       document.getElementById('chat-form').onsubmit = async (e) => {

@@ -15,6 +15,18 @@ test.describe('Flow 4: Two-session CRDT collaboration with live cursors', () => 
     page: alicePage,
     browser,
   }) => {
+    let holdUpdates = false;
+    const pending: (() => void)[] = [];
+    await alicePage.routeWebSocket('**/ws/projects/*', (socket) => {
+      const server = socket.connectToServer();
+      socket.onMessage((message) => {
+        if (holdUpdates && typeof message === 'string' && JSON.parse(message).type === 'doc_update') {
+          pending.push(() => server.send(message));
+        } else {
+          server.send(message);
+        }
+      });
+    });
     const { projectId } = await createProjectFromDashboard(alicePage, {
       title: 'CRDT Two-Session E2E',
       ownerName: 'Alice',
@@ -116,6 +128,23 @@ test.describe('Flow 4: Two-session CRDT collaboration with live cursors', () => 
         .toBe(true);
 
       bobGuard.assertClean();
+
+      await Promise.all([moveCursorToLine(alicePage, 6), moveCursorToLine(bobPage, 6)]);
+      await Promise.all([alicePage.keyboard.press('End'), bobPage.keyboard.press('End')]);
+      holdUpdates = true;
+      await alicePage.keyboard.insertText(' [Alice same line]');
+      await expect.poll(() => pending.length).toBeGreaterThan(0);
+      expect(await getEditorDoc(bobPage)).not.toContain('[Alice same line]');
+      await bobPage.keyboard.insertText(' [Bob same line]');
+      const started = performance.now();
+      holdUpdates = false;
+      for (const send of pending.splice(0)) send();
+      await expect.poll(async () => {
+        const [alice, bob] = await Promise.all([getEditorDoc(alicePage), getEditorDoc(bobPage)]);
+        const line = alice.split('\n')[5];
+        return alice === bob && line.includes('[Alice same line]') && line.includes('[Bob same line]');
+      }, { intervals: [5, 10, 20] }).toBe(true);
+      console.log(`Same-line browser convergence: ${(performance.now() - started).toFixed(1)} ms`);
     } finally {
       await bobContext.close();
     }
