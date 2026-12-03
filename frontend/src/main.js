@@ -456,6 +456,8 @@ async function renderWorkspace(projectId) {
     sidebarTab: 'files',
     previewMode: 'instant', // 'instant' | 'pdf'
     syncStatus: 'connecting', // 'connecting' | 'synced' | 'syncing' | 'offline' | 'revoked'
+    draftState: 'saved', // 'saving' | 'saved'
+    draftConflict: null, // { oldEpoch, newEpoch, filePath, draftText } | null
     accessRevoked: false,
     isCompiling: false,
     onlinePeers: [],
@@ -592,6 +594,7 @@ async function renderWorkspace(projectId) {
                 <button class="ghost sm" id="btn-zen" title="${esc(t('zenMode'))}">⛶</button>
               </div>
             </div>
+            <div id="draft-conflict-banner" class="preview-banner amber" style="display:none"></div>
             <div style="flex:1;position:relative;min-height:0;display:flex;flex-direction:column">
               <div id="editor-mount" class="editor-mount"></div>
               <div id="math-float" class="math-float-preview" style="display:none"></div>
@@ -661,23 +664,66 @@ async function renderWorkspace(projectId) {
     return true;
   }
 
+  function renderDraftConflictBanner() {
+    const el = document.getElementById('draft-conflict-banner');
+    if (!el) return;
+    const conflict = state.draftConflict;
+    if (!conflict) {
+      el.style.display = 'none';
+      el.innerHTML = '';
+      delete el.dataset.oldEpoch;
+      delete el.dataset.newEpoch;
+      return;
+    }
+    el.style.display = 'flex';
+    el.dataset.oldEpoch = String(conflict.oldEpoch);
+    el.dataset.newEpoch = String(conflict.newEpoch);
+    el.innerHTML = `
+      <span>⚠ ${esc(t('draftConflictPrefix'))} v${esc(conflict.oldEpoch)} (${esc(conflict.filePath)}) ${esc(t('draftConflictMiddle'))} v${esc(conflict.newEpoch)}.</span>
+      <span style="display:flex;gap:6px;flex-shrink:0">
+        ${conflict.draftText ? `<button id="btn-copy-conflict-draft" class="sm">${esc(t('copyOfflineDraft'))}</button>` : ''}
+        <button id="btn-dismiss-conflict-draft" class="ghost sm">${esc(t('dismiss'))}</button>
+      </span>
+    `;
+    const copyBtn = document.getElementById('btn-copy-conflict-draft');
+    if (copyBtn) {
+      copyBtn.onclick = () => {
+        navigator.clipboard?.writeText(conflict.draftText).catch(() => {});
+        showToast(t('copiedOfflineDraft'));
+      };
+    }
+    const dismissBtn = document.getElementById('btn-dismiss-conflict-draft');
+    if (dismissBtn) {
+      dismissBtn.onclick = () => {
+        state.draftConflict = null;
+        renderDraftConflictBanner();
+      };
+    }
+  }
+
   function updateSyncBadge() {
     const el = document.getElementById('sync-badge');
     if (!el) return;
     if (state.syncStatus === 'revoked') {
       el.className = 'badge red';
+      el.dataset.draftState = state.draftState;
       el.innerHTML = `<span class="dot"></span> ${esc(t('revoked'))}`;
     } else if (state.syncStatus === 'offline') {
       el.className = 'badge amber';
-      el.innerHTML = `<span class="dot"></span> ${esc(t('offline'))}`;
+      el.dataset.draftState = state.draftState;
+      const label = state.draftState === 'saving' ? t('offlineSaving') : t('offline');
+      el.innerHTML = `<span class="dot"></span> ${esc(label)}`;
     } else if (state.syncStatus === 'syncing') {
       el.className = 'badge amber';
+      el.dataset.draftState = state.draftState;
       el.innerHTML = `<span class="dot"></span> ${esc(t('syncing'))}`;
     } else if (state.syncStatus === 'synced') {
       el.className = 'badge accent';
+      el.dataset.draftState = state.draftState === 'saving' ? 'saving' : 'synced';
       el.innerHTML = `<span class="dot"></span> ${esc(t('synced'))} · #${state.project.revision}`;
     } else {
       el.className = 'badge';
+      el.dataset.draftState = state.draftState;
       el.innerHTML = `<span class="dot"></span> ${esc(t('connecting'))}`;
     }
     const revEl = document.getElementById('sb-rev');
@@ -705,7 +751,8 @@ async function renderWorkspace(projectId) {
       }
       wsReady = true;
       reconnectAttempts = 0;
-      state.syncStatus = editorCtrl?.hasPendingEdits() ? 'syncing' : 'synced';
+      state.syncStatus =
+        editorCtrl && (editorCtrl.hasUnsyncedDraft() || !editorCtrl.wsSynced) ? 'syncing' : 'synced';
       updateSyncBadge();
       if (editorCtrl) {
         editorCtrl.requestServerSync();
@@ -1160,10 +1207,24 @@ async function renderWorkspace(projectId) {
           updateSyncBadge();
         }
       },
+      onDraftStateChange: (draftState) => {
+        state.draftState = draftState;
+        updateSyncBadge();
+      },
+      onEpochConflict: (info) => {
+        state.draftConflict = info;
+        renderDraftConflictBanner();
+      },
       onCompileShortcut: () => triggerCompile(false),
       onCommandPaletteShortcut: () => openCommandPalette(),
       onProjectSearchShortcut: () => openProjectSearch(),
     });
+    if (state.draftConflict && state.draftConflict.filePath !== file.path) {
+      state.draftConflict = null;
+      renderDraftConflictBanner();
+    }
+    state.draftState = editorCtrl.getDraftState();
+    updateSyncBadge();
   }
 
   function openFileByPath(path, jumpLine = null) {

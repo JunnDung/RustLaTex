@@ -24,7 +24,6 @@ import { tags } from '@lezer/highlight';
 import { autocompletion, snippetCompletion } from '@codemirror/autocomplete';
 import { linter, lintGutter } from '@codemirror/lint';
 import * as Y from 'yjs';
-import { IndexeddbPersistence } from 'y-indexeddb';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import { yCollab, yUndoManagerKeymap } from 'y-codemirror.next';
 
@@ -417,7 +416,567 @@ export function countLatexWords(text) {
   return words ? words.length : 0;
 }
 
-// ---------------- Collaborative File Session (Yjs + IndexedDB + CodeMirror 6) ----------------
+// ---------------- Durable Local Draft Persistence (Synchronous WAL + Verified IndexedDB) ----------------
+
+const IDB_UPDATES_STORE = 'updates';
+const IDB_CUSTOM_STORE = 'custom';
+const IDB_TRIM_THRESHOLD = 500;
+const WAL_KEY_PREFIX = 'rustlatex.draftwal.v1:';
+const UNSYNCED_KEY_PREFIX = 'rustlatex.unsynced.v1:';
+const MAX_WAL_UNMERGED_ENTRIES = 32;
+const MAX_UNSYNCED_TEXT_CHARS = 256 * 1024;
+const LOCAL_PERSISTENCE_ORIGIN = 'local-persistence';
+
+function safeStorageGet(key) {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key, value) {
+  try {
+    if (typeof localStorage === 'undefined') return false;
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeStorageRemove(key) {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(key);
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+function safeParseJson(raw) {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function openDraftDb(name) {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB unavailable'));
+      return;
+    }
+    let req;
+    try {
+      req = indexedDB.open(name);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_UPDATES_STORE)) {
+        db.createObjectStore(IDB_UPDATES_STORE, { autoIncrement: true });
+      }
+      if (!db.objectStoreNames.contains(IDB_CUSTOM_STORE)) {
+        db.createObjectStore(IDB_CUSTOM_STORE);
+      }
+    };
+    req.onerror = () => reject(req.error || new Error('Failed to open IndexedDB'));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors
+        }
+      };
+      resolve(db);
+    };
+  });
+}
+
+function readAllIdbUpdates(db) {
+  return new Promise((resolve) => {
+    let tx;
+    try {
+      tx = db.transaction([IDB_UPDATES_STORE], 'readonly');
+    } catch {
+      resolve({ updates: [], count: 0 });
+      return;
+    }
+    const store = tx.objectStore(IDB_UPDATES_STORE);
+    const getAllReq = store.getAll();
+    const countReq = store.count();
+    getAllReq.onerror = () => {};
+    countReq.onerror = () => {};
+    tx.oncomplete = () => {
+      const updates = Array.isArray(getAllReq.result) ? getAllReq.result : [];
+      const count = typeof countReq.result === 'number' ? countReq.result : updates.length;
+      resolve({ updates, count });
+    };
+    tx.onabort = () => resolve({ updates: [], count: 0 });
+    tx.onerror = () => resolve({ updates: [], count: 0 });
+  });
+}
+
+/**
+ * Writes updates to IndexedDB and resolves `true` ONLY when `tx.oncomplete` fires.
+ * Aborted/failed transactions resolve `false` without throwing unhandled rejections.
+ */
+function commitIdbUpdates(db, updates, compactState = null) {
+  return new Promise((resolve) => {
+    let tx;
+    try {
+      tx = db.transaction([IDB_UPDATES_STORE], 'readwrite');
+    } catch {
+      resolve(false);
+      return;
+    }
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    tx.oncomplete = () => finish(true);
+    tx.onabort = () => finish(false);
+    tx.onerror = () => finish(false);
+
+    try {
+      const store = tx.objectStore(IDB_UPDATES_STORE);
+      if (compactState) {
+        const clearReq = store.clear();
+        clearReq.onerror = () => {};
+        const addReq = store.add(compactState);
+        addReq.onerror = () => {};
+      } else {
+        for (const u of updates) {
+          const addReq = store.add(u);
+          addReq.onerror = () => {};
+        }
+      }
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+class DurableDraftPersistence {
+  constructor({
+    projectId,
+    memberId,
+    fileId,
+    filePath,
+    docEpoch,
+    doc,
+    onDraftStateChange,
+    onEpochConflict,
+  }) {
+    this.projectId = projectId;
+    this.memberId = memberId;
+    this.fileId = fileId;
+    this.filePath = filePath;
+    this.docEpoch = docEpoch;
+    this.doc = doc;
+    this.onDraftStateChange = onDraftStateChange;
+    this.onEpochConflict = onEpochConflict;
+
+    this.dbName = `rustlatex:${projectId}:${memberId}:${fileId}:e${docEpoch}`;
+    this.walKey = `${WAL_KEY_PREFIX}${projectId}:${memberId}:${fileId}`;
+    this.unsyncedKey = `${UNSYNCED_KEY_PREFIX}${projectId}:${memberId}:${fileId}`;
+
+    this.db = null;
+    this.dbSize = 0;
+    this.ready = false;
+    this.destroyed = false;
+    this.writeSeq = 0;
+    this.committedSeq = 0;
+    this.pendingWal = []; // Array<{ seq: number, bytes: Uint8Array, b64: string }>
+    this.pendingRemote = []; // Array<Uint8Array>
+    this.flushing = false;
+    this.retryTimer = null;
+    this.retryDelayMs = 400;
+    this.draftState = 'saved'; // 'saving' | 'saved'
+    this.hasUnsynced = false;
+    this.localDurableWaiters = [];
+
+    this.whenReady = this._init();
+  }
+
+  _setDraftState(next) {
+    if (this.draftState === next) return;
+    this.draftState = next;
+    if (!this.destroyed) {
+      this.onDraftStateChange?.(next);
+    }
+  }
+
+  _boundedDocText() {
+    try {
+      return this.doc.getText('content').toString().slice(0, MAX_UNSYNCED_TEXT_CHARS);
+    } catch {
+      return '';
+    }
+  }
+
+  _compactPendingWal() {
+    if (this.pendingWal.length <= 1) return;
+    const merged = Y.mergeUpdates(this.pendingWal.map((e) => e.bytes));
+    const lastSeq = this.pendingWal[this.pendingWal.length - 1].seq;
+    this.pendingWal = [{ seq: lastSeq, bytes: merged, b64: uint8ToBase64(merged) }];
+  }
+
+  _writeWalSync() {
+    if (this.pendingWal.length === 0) {
+      safeStorageRemove(this.walKey);
+      return true;
+    }
+    if (this.pendingWal.length > MAX_WAL_UNMERGED_ENTRIES) {
+      this._compactPendingWal();
+    }
+    const buildPayload = () =>
+      JSON.stringify({
+        v: 1,
+        docEpoch: this.docEpoch,
+        filePath: this.filePath,
+        updatedAt: Date.now(),
+        updates: this.pendingWal.map((e) => e.b64),
+      });
+    if (safeStorageSet(this.walKey, buildPayload())) {
+      return true;
+    }
+    if (this.pendingWal.length > 1) {
+      this._compactPendingWal();
+      return safeStorageSet(this.walKey, buildPayload());
+    }
+    return false;
+  }
+
+  markUnsyncedLocalEdit(includeText = false) {
+    this.hasUnsynced = true;
+    const payload = {
+      v: 1,
+      docEpoch: this.docEpoch,
+      filePath: this.filePath,
+      updatedAt: Date.now(),
+    };
+    if (includeText) {
+      payload.text = this._boundedDocText();
+    }
+    if (!safeStorageSet(this.unsyncedKey, JSON.stringify(payload)) && includeText) {
+      delete payload.text;
+      safeStorageSet(this.unsyncedKey, JSON.stringify(payload));
+    }
+  }
+
+  clearUnsyncedMarker() {
+    this.hasUnsynced = false;
+    safeStorageRemove(this.unsyncedKey);
+  }
+
+  hasPendingLocalWrite() {
+    return this.pendingWal.length > 0;
+  }
+
+  hasUnsyncedDraft() {
+    return this.hasUnsynced || this.pendingWal.length > 0;
+  }
+
+  recordUpdate(update, origin) {
+    if (this.destroyed || origin === LOCAL_PERSISTENCE_ORIGIN) return;
+    if (origin === 'remote') {
+      this.pendingRemote.push(update);
+      if (this.ready) this._scheduleFlush();
+      return;
+    }
+    const seq = ++this.writeSeq;
+    const b64 = uint8ToBase64(update);
+    this.pendingWal.push({ seq, bytes: update, b64 });
+    // Synchronous write-ahead journal guarantees survival even if a hard reload aborts IDB mid-write.
+    this._writeWalSync();
+    if (!this.hasUnsynced) {
+      this.markUnsyncedLocalEdit(false);
+    }
+    // Never acknowledge as locally saved until IndexedDB `tx.oncomplete` actually commits.
+    this._setDraftState('saving');
+    if (this.ready) this._scheduleFlush();
+  }
+
+  flushBeforeUnload() {
+    if (this.pendingWal.length > 0) {
+      this._writeWalSync();
+    }
+    if (this.hasUnsynced) {
+      this.markUnsyncedLocalEdit(true);
+    }
+  }
+
+  async _reconstructSupersededDraft(oldEpoch, staleWal, staleUnsynced) {
+    const oldDbName = `rustlatex:${this.projectId}:${this.memberId}:${this.fileId}:e${oldEpoch}`;
+    let reconstructed = '';
+    try {
+      const oldDoc = new Y.Doc();
+      let oldDb = null;
+      try {
+        oldDb = await openDraftDb(oldDbName);
+        const { updates } = await readAllIdbUpdates(oldDb);
+        for (const u of updates) {
+          if (u instanceof Uint8Array && u.length > 0) {
+            Y.applyUpdate(oldDoc, u);
+          }
+        }
+      } catch {
+        // Ignore if old IndexedDB does not exist or cannot be opened
+      } finally {
+        try {
+          oldDb?.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
+      if (staleWal && Array.isArray(staleWal.updates)) {
+        for (const b64 of staleWal.updates) {
+          try {
+            const bytes = base64ToUint8(b64);
+            if (bytes.length > 0) Y.applyUpdate(oldDoc, bytes);
+          } catch {
+            // Skip malformed entry
+          }
+        }
+      }
+      reconstructed = oldDoc.getText('content').toString();
+      oldDoc.destroy();
+    } catch {
+      reconstructed = '';
+    }
+    if (!reconstructed && typeof staleUnsynced?.text === 'string') {
+      reconstructed = staleUnsynced.text;
+    }
+    return reconstructed;
+  }
+
+  async _init() {
+    const wal = safeParseJson(safeStorageGet(this.walKey));
+    const unsynced = safeParseJson(safeStorageGet(this.unsyncedKey));
+
+    const recoveredWalEntries = [];
+    if (wal && wal.docEpoch === this.docEpoch && Array.isArray(wal.updates)) {
+      for (const b64 of wal.updates) {
+        if (typeof b64 !== 'string' || !b64) continue;
+        try {
+          const bytes = base64ToUint8(b64);
+          if (bytes.length > 0) {
+            recoveredWalEntries.push({ seq: 0, bytes, b64 });
+          }
+        } catch {
+          // Ignore corrupt WAL entry
+        }
+      }
+      if (recoveredWalEntries.length > 0) {
+        this.hasUnsynced = true;
+        this._setDraftState('saving');
+      }
+    }
+    if (unsynced && unsynced.docEpoch === this.docEpoch) {
+      this.hasUnsynced = true;
+    }
+
+    const staleWal = wal && Number(wal.docEpoch) !== this.docEpoch ? wal : null;
+    const staleUnsynced = unsynced && Number(unsynced.docEpoch) !== this.docEpoch ? unsynced : null;
+    if (staleWal || staleUnsynced) {
+      const oldEpoch = Number(staleWal?.docEpoch ?? staleUnsynced?.docEpoch ?? 0);
+      if (staleWal) safeStorageRemove(this.walKey);
+      if (staleUnsynced) safeStorageRemove(this.unsyncedKey);
+      this._reconstructSupersededDraft(oldEpoch, staleWal, staleUnsynced).then((draftText) => {
+        if (!this.destroyed) {
+          this.onEpochConflict?.({
+            oldEpoch,
+            newEpoch: this.docEpoch,
+            filePath: this.filePath,
+            draftText,
+          });
+        }
+      });
+    }
+
+    try {
+      const db = await openDraftDb(this.dbName);
+      if (this.destroyed) {
+        try {
+          db.close();
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+      this.db = db;
+      const { updates: idbUpdates, count } = await readAllIdbUpdates(db);
+      if (this.destroyed) return;
+      this.dbSize = count;
+
+      if (idbUpdates.length > 0 || recoveredWalEntries.length > 0) {
+        Y.transact(
+          this.doc,
+          () => {
+            for (const u of idbUpdates) {
+              if (u instanceof Uint8Array && u.length > 0) {
+                try {
+                  Y.applyUpdate(this.doc, u);
+                } catch {
+                  // Skip corrupt stored update
+                }
+              }
+            }
+            for (const entry of recoveredWalEntries) {
+              try {
+                Y.applyUpdate(this.doc, entry.bytes);
+              } catch {
+                // Skip corrupt WAL update
+              }
+            }
+          },
+          LOCAL_PERSISTENCE_ORIGIN,
+          false
+        );
+      }
+    } catch {
+      // IndexedDB unavailable — still replay synchronous WAL updates into Y.Doc so nothing is lost.
+      if (!this.destroyed && recoveredWalEntries.length > 0) {
+        Y.transact(
+          this.doc,
+          () => {
+            for (const entry of recoveredWalEntries) {
+              try {
+                Y.applyUpdate(this.doc, entry.bytes);
+              } catch {
+                // Skip corrupt WAL update
+              }
+            }
+          },
+          LOCAL_PERSISTENCE_ORIGIN,
+          false
+        );
+      }
+    }
+
+    if (this.destroyed) return;
+
+    if (recoveredWalEntries.length > 0) {
+      this.pendingWal = recoveredWalEntries.concat(this.pendingWal);
+      this._writeWalSync();
+    }
+
+    this.ready = true;
+
+    if (this.pendingWal.length > 0 || this.pendingRemote.length > 0) {
+      await this._flushToIdb();
+    } else {
+      this._setDraftState('saved');
+    }
+  }
+
+  _scheduleFlush() {
+    if (this.flushing || this.destroyed || !this.db) return;
+    this._flushToIdb();
+  }
+
+  async _flushToIdb() {
+    if (this.flushing || this.destroyed || !this.db) return;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    this.flushing = true;
+    try {
+      while (!this.destroyed && this.db && (this.pendingWal.length > 0 || this.pendingRemote.length > 0)) {
+        const walBatch = this.pendingWal.slice();
+        const remoteBatch = this.pendingRemote.slice();
+        const batchMaxSeq = walBatch.length > 0 ? walBatch[walBatch.length - 1].seq : -1;
+        const updatesToWrite = walBatch.map((e) => e.bytes).concat(remoteBatch);
+        const shouldCompact = this.dbSize + updatesToWrite.length >= IDB_TRIM_THRESHOLD;
+        const compactState = shouldCompact ? Y.encodeStateAsUpdate(this.doc) : null;
+
+        const committed = await commitIdbUpdates(this.db, updatesToWrite, compactState);
+        if (!committed) {
+          // Transaction aborted/errored: keep WAL intact and never acknowledge as saved.
+          if (this.pendingWal.length > 0) {
+            this._writeWalSync();
+            this._setDraftState('saving');
+          }
+          if (!this.destroyed && !this.retryTimer) {
+            const delay = this.retryDelayMs;
+            this.retryDelayMs = Math.min(this.retryDelayMs * 2, 4000);
+            this.retryTimer = setTimeout(() => {
+              this.retryTimer = null;
+              this._flushToIdb();
+            }, delay);
+          }
+          return;
+        }
+
+        this.retryDelayMs = 400;
+        this.dbSize = shouldCompact ? 1 : this.dbSize + updatesToWrite.length;
+        if (walBatch.length > 0) {
+          this.committedSeq = Math.max(this.committedSeq, batchMaxSeq);
+          this.pendingWal = this.pendingWal.filter((e) => e.seq > batchMaxSeq);
+          this._writeWalSync();
+        }
+        if (remoteBatch.length > 0) {
+          this.pendingRemote.splice(0, remoteBatch.length);
+        }
+        if (this.pendingWal.length === 0) {
+          this._setDraftState('saved');
+          this._resolveLocalWaiters();
+        }
+      }
+    } finally {
+      this.flushing = false;
+    }
+  }
+
+  waitForLocalDurable(timeoutMs = 5000) {
+    if (this.ready && this.pendingWal.length === 0) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), timeoutMs);
+      this.localDurableWaiters.push(() => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+      if (this.ready) this._scheduleFlush();
+    });
+  }
+
+  _resolveLocalWaiters() {
+    const waiters = this.localDurableWaiters.splice(0, this.localDurableWaiters.length);
+    for (const fn of waiters) fn();
+  }
+
+  destroy() {
+    this.flushBeforeUnload();
+    this.destroyed = true;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    this._resolveLocalWaiters();
+    if (this.db) {
+      try {
+        this.db.close();
+      } catch {
+        // Ignore close errors
+      }
+      this.db = null;
+    }
+  }
+}
+
+// ---------------- Collaborative File Session (Yjs + Durable WAL/IndexedDB + CodeMirror 6) ----------------
 
 export class CollabEditorController {
   constructor({
@@ -437,6 +996,8 @@ export class CollabEditorController {
     onCursorChange,
     onMathAtCursor,
     onSyncStateChange,
+    onDraftStateChange,
+    onEpochConflict,
     onCompileShortcut,
     onCommandPaletteShortcut,
     onProjectSearchShortcut,
@@ -457,6 +1018,8 @@ export class CollabEditorController {
     this.onCursorChange = onCursorChange;
     this.onMathAtCursor = onMathAtCursor;
     this.onSyncStateChange = onSyncStateChange;
+    this.onDraftStateChange = onDraftStateChange;
+    this.onEpochConflict = onEpochConflict;
     this.onCompileShortcut = onCompileShortcut;
     this.onCommandPaletteShortcut = onCommandPaletteShortcut;
     this.onProjectSearchShortcut = onProjectSearchShortcut;
@@ -483,10 +1046,26 @@ export class CollabEditorController {
       colorLight: member.color + '33',
     });
 
-    const dbName = `rustlatex:${projectId}:${member.id}:${fileId}:e${docEpoch}`;
-    this.idb = new IndexeddbPersistence(dbName, this.doc);
+    this.persistence = new DurableDraftPersistence({
+      projectId,
+      memberId: member.id,
+      fileId,
+      filePath,
+      docEpoch,
+      doc: this.doc,
+      onDraftStateChange: (draftState) => {
+        if (!this.destroyed) {
+          this.onDraftStateChange?.(draftState);
+        }
+      },
+      onEpochConflict: (info) => {
+        if (!this.destroyed) {
+          this.onEpochConflict?.(info);
+        }
+      },
+    });
 
-    this.idb.whenSynced.then(() => {
+    this.persistence.whenReady.then(() => {
       if (this.destroyed) return;
       this.idbReady = true;
       this.onTextChange(this.ytext.toString());
@@ -500,7 +1079,8 @@ export class CollabEditorController {
 
     this._onDocUpdate = (update, origin) => {
       if (this.destroyed) return;
-      if (origin === 'remote' || origin === this.idb) {
+      this.persistence.recordUpdate(update, origin);
+      if (origin === 'remote' || origin === LOCAL_PERSISTENCE_ORIGIN) {
         this.onTextChange(this.ytext.toString());
         return;
       }
@@ -508,6 +1088,16 @@ export class CollabEditorController {
       this.enqueueLocalUpdate(update);
     };
     this.doc.on('update', this._onDocUpdate);
+
+    this._onPageHide = () => {
+      if (this.destroyed) return;
+      this.persistence.flushBeforeUnload();
+      if (this.wsSynced && this.queuedUpdates.length > 0) {
+        this.flushQueuedUpdates();
+      }
+    };
+    window.addEventListener('pagehide', this._onPageHide);
+    window.addEventListener('beforeunload', this._onPageHide);
 
     this._onAwarenessUpdate = ({ added, updated, removed }, origin) => {
       if (this.destroyed || origin === 'remote') return;
@@ -660,18 +1250,20 @@ export class CollabEditorController {
       this.jumpToLine(ln);
     }
 
-    // Push any local offline IndexedDB edits that the server does not yet have!
+    // Push any local offline IndexedDB/WAL edits that the server does not yet have!
     if (serverSvB64) {
       const serverSv = base64ToUint8(serverSvB64);
       const localMissing = Y.encodeStateAsUpdate(this.doc, serverSv);
       // Empty Yjs v1 update is 2 bytes ([0, 0])
       if (localMissing.length > 2) {
         this.pushUpdateToServer(localMissing);
-      } else if (this.pendingAcks.size === 0) {
+      } else if (this.pendingAcks.size === 0 && this.queuedUpdates.length === 0) {
+        this.persistence.clearUnsyncedMarker();
         this.onSyncStateChange('synced');
         this._resolveWaiters();
       }
-    } else if (this.pendingAcks.size === 0) {
+    } else if (this.pendingAcks.size === 0 && this.queuedUpdates.length === 0) {
+      this.persistence.clearUnsyncedMarker();
       this.onSyncStateChange('synced');
       this._resolveWaiters();
     }
@@ -715,7 +1307,7 @@ export class CollabEditorController {
 
   enqueueLocalUpdate(update) {
     this.queuedUpdates.push(update);
-    this.onSyncStateChange('syncing');
+    this.onSyncStateChange(this.wsSynced ? 'syncing' : 'offline');
     if (!this.batchTimer) {
       this.batchTimer = setTimeout(() => this.flushQueuedUpdates(), 18);
     }
@@ -753,6 +1345,7 @@ export class CollabEditorController {
       this.pendingAcks.delete(clientMsgId);
     }
     if (this.pendingAcks.size === 0 && this.queuedUpdates.length === 0) {
+      this.persistence.clearUnsyncedMarker();
       this.onSyncStateChange('synced');
       this._resolveWaiters();
     }
@@ -760,13 +1353,28 @@ export class CollabEditorController {
 
   handleDisconnected() {
     this.wsSynced = false;
-    // Clear in-flight IDs from the closed socket; local edits remain in Y.Doc + IndexedDB
+    // Clear in-flight IDs from the closed socket; local edits remain in Y.Doc + WAL/IndexedDB
     // and will reconcile cleanly via state vector upon reconnect.
+    if (this.pendingAcks.size > 0 || this.queuedUpdates.length > 0) {
+      this.persistence.markUnsyncedLocalEdit(false);
+    }
     this.pendingAcks.clear();
   }
 
   hasPendingEdits() {
     return this.pendingAcks.size > 0 || this.queuedUpdates.length > 0;
+  }
+
+  hasUnsyncedDraft() {
+    return this.hasPendingEdits() || this.persistence.hasUnsyncedDraft();
+  }
+
+  getDraftState() {
+    return this.persistence.draftState;
+  }
+
+  waitForLocalDurable(timeoutMs = 5000) {
+    return this.persistence.waitForLocalDurable(timeoutMs);
   }
 
   waitForPersisted(timeoutMs = 6000) {
@@ -939,12 +1547,14 @@ export class CollabEditorController {
   destroy() {
     this.flushQueuedUpdates();
     this.destroyed = true;
+    window.removeEventListener('pagehide', this._onPageHide);
+    window.removeEventListener('beforeunload', this._onPageHide);
     this.doc.off('update', this._onDocUpdate);
     this.awareness.off('update', this._onAwarenessUpdate);
     this._resolveWaiters();
     this.awareness.destroy();
     this.view.destroy();
-    this.idb.destroy();
+    this.persistence.destroy();
     this.doc.destroy();
   }
 }
