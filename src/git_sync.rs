@@ -55,17 +55,18 @@ pub async fn get_git_status(
 }
 
 fn slugify(s: &str) -> String {
-    let raw: String = s
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = raw.trim_matches('-');
+    let mut out = String::with_capacity(s.len());
+    let mut prev_dash = false;
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
     if trimmed.is_empty() {
         "rustlatex-repo".to_string()
     } else {
@@ -73,18 +74,32 @@ fn slugify(s: &str) -> String {
     }
 }
 
-async fn run_git(repo_dir: &std::path::Path, args: &[&str], author_name: Option<&str>, date: Option<&str>) -> Result<(), ApiError> {
+async fn run_git(
+    repo_dir: &std::path::Path,
+    no_hooks_dir: &std::path::Path,
+    args: &[&str],
+    author_name: Option<&str>,
+    date: Option<&str>,
+) -> Result<(), ApiError> {
+    let clean_author = author_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("RustLaTex");
     let mut cmd = Command::new("git");
     cmd.arg("-c")
         .arg("commit.gpgsign=false")
         .arg("-c")
         .arg("core.autocrlf=false")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg(format!("core.hooksPath={}", no_hooks_dir.display()))
         .args(args)
         .current_dir(repo_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_AUTHOR_NAME", author_name.unwrap_or("RustLaTex"))
+        .env("GIT_AUTHOR_NAME", clean_author)
         .env("GIT_AUTHOR_EMAIL", "team@rustlatex.local")
-        .env("GIT_COMMITTER_NAME", author_name.unwrap_or("RustLaTex"))
+        .env("GIT_COMMITTER_NAME", clean_author)
         .env("GIT_COMMITTER_EMAIL", "team@rustlatex.local")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -123,9 +138,13 @@ fn clear_working_tree(repo_dir: &std::path::Path) -> std::io::Result<()> {
 }
 
 fn is_reserved_git_path(path: &str) -> bool {
-    path.replace('\\', "/")
+    let normalized = path.replace('\\', "/");
+    if normalized.is_empty() || normalized.starts_with('/') {
+        return true;
+    }
+    normalized
         .split('/')
-        .any(|seg| seg.eq_ignore_ascii_case(".git"))
+        .any(|seg| seg.eq_ignore_ascii_case(".git") || seg == "..")
 }
 
 /// Materializes all project snapshots chronologically plus the current working tree into
@@ -162,11 +181,14 @@ pub async fn export_git_bundle(
 
     let tmp = tempfile::tempdir().map_err(|e| ApiError::internal(format!("Tempdir error: {e}")))?;
     let repo_dir = tmp.path().join("repo");
+    let no_hooks_dir = tmp.path().join("no-hooks");
     let bundle_path = tmp.path().join("project.bundle");
     std::fs::create_dir_all(&repo_dir)
         .map_err(|e| ApiError::internal(format!("Failed creating repo dir: {e}")))?;
+    std::fs::create_dir_all(&no_hooks_dir)
+        .map_err(|e| ApiError::internal(format!("Failed creating hooks dir: {e}")))?;
 
-    run_git(&repo_dir, &["init", "-b", "main"], None, None).await?;
+    run_git(&repo_dir, &no_hooks_dir, &["init", "-b", "main"], None, None).await?;
 
     for (meta, files) in snapshot_payloads {
         clear_working_tree(&repo_dir)
@@ -182,10 +204,18 @@ pub async fn export_git_bundle(
             std::fs::write(&dest, &f.content)
                 .map_err(|e| ApiError::internal(format!("Write error: {e}")))?;
         }
-        run_git(&repo_dir, &["add", "-A"], Some(&meta.author_name), Some(&meta.created_at)).await?;
+        run_git(
+            &repo_dir,
+            &no_hooks_dir,
+            &["add", "-A"],
+            Some(&meta.author_name),
+            Some(&meta.created_at),
+        )
+        .await?;
         let msg = format!("{} (rev #{})", meta.label, meta.revision);
         run_git(
             &repo_dir,
+            &no_hooks_dir,
             &["commit", "--allow-empty", "-m", &msg],
             Some(&meta.author_name),
             Some(&meta.created_at),
@@ -207,10 +237,11 @@ pub async fn export_git_bundle(
         std::fs::write(&dest, &f.content)
             .map_err(|e| ApiError::internal(format!("Write error: {e}")))?;
     }
-    run_git(&repo_dir, &["add", "-A"], None, None).await?;
+    run_git(&repo_dir, &no_hooks_dir, &["add", "-A"], None, None).await?;
     let head_msg = format!("Workspace state at rev #{}", project.revision);
     run_git(
         &repo_dir,
+        &no_hooks_dir,
         &["commit", "--allow-empty", "-m", &head_msg],
         Some("RustLaTex"),
         Some(&project.updated_at),
@@ -218,7 +249,14 @@ pub async fn export_git_bundle(
     .await?;
 
     let bundle_str = bundle_path.to_string_lossy().to_string();
-    run_git(&repo_dir, &["bundle", "create", &bundle_str, "--all"], None, None).await?;
+    run_git(
+        &repo_dir,
+        &no_hooks_dir,
+        &["bundle", "create", &bundle_str, "--all"],
+        None,
+        None,
+    )
+    .await?;
 
     let bundle_bytes = std::fs::read(&bundle_path)
         .map_err(|e| ApiError::internal(format!("Failed reading git bundle: {e}")))?;
@@ -233,4 +271,29 @@ pub async fn export_git_bundle(
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_reserved_git_path, slugify};
+
+    #[test]
+    fn test_slugify_collapses_dashes_and_handles_empty() {
+        assert_eq!(slugify("My  -- Paper!"), "my-paper");
+        assert_eq!(slugify("NeurIPS_2026 Draft"), "neurips_2026-draft");
+        assert_eq!(slugify("!!!"), "rustlatex-repo");
+        assert_eq!(slugify("   "), "rustlatex-repo");
+    }
+
+    #[test]
+    fn test_reserved_git_path_detection() {
+        assert!(is_reserved_git_path(".git/config"));
+        assert!(is_reserved_git_path("sub/.GIT/hooks"));
+        assert!(is_reserved_git_path(".git\\HEAD"));
+        assert!(is_reserved_git_path("../outside.tex"));
+        assert!(is_reserved_git_path("/etc/passwd"));
+        assert!(is_reserved_git_path(""));
+        assert!(!is_reserved_git_path(".gitignore"));
+        assert!(!is_reserved_git_path("sections/git_notes.tex"));
+    }
 }

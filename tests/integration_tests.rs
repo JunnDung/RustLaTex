@@ -5058,3 +5058,331 @@ async fn test_publication_readiness_venues_bibtex_and_all_export_formats() {
     assert!(clone_dir.join("sections/method.tex").is_file());
     assert!(clone_dir.join("references.bib").is_file());
 }
+
+#[tokio::test]
+async fn test_git_snapshots_diff_restore_bundle_and_server_restart_persistence() {
+    let tmp_db = NamedTempFile::new().unwrap();
+    let db_path = tmp_db.path().to_path_buf();
+
+    // Start Server Instance 1 backed by a real SQLite file on disk
+    let db1 = Database::open(&db_path).unwrap();
+    let srv1 = TestServer::start_with_db(db1).await;
+    let owner = client_with_cookies();
+    let viewer = client_with_cookies();
+
+    let created: Value = owner
+        .post(srv1.url("/api/projects"))
+        .json(&json!({
+            "title": "Git  -- History & Snapshots!",
+            "owner_name": "Alice",
+            "template": "blank"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+    let owner_token = created["member_token"].as_str().unwrap().to_string();
+
+    // Connect a live WebSocket client to verify snapshot_created broadcasts for AI auto-snapshots
+    let ws_url = srv1.ws_url(&format!("/ws/projects/{}?token={}", project_id, owner_token));
+    let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+
+    // Set initial multi-file state + Snapshot V1
+    let main_v1 = "\\documentclass{article}\n\\begin{document}\nV1 Baseline Paragraph.\n\\end{document}\n";
+    let sec_v1 = "\\section{Notes}\nInitial notes v1.\n";
+    owner
+        .post(srv1.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "main.tex", "content": main_v1 }))
+        .send()
+        .await
+        .unwrap();
+    owner
+        .post(srv1.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "sections/notes.tex", "content": sec_v1 }))
+        .send()
+        .await
+        .unwrap();
+
+    let snap1: Value = owner
+        .post(srv1.url(&format!("/api/projects/{}/snapshots", project_id)))
+        .json(&json!({ "label": "Milestone V1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let snap1_id = snap1["snapshot"]["id"].as_str().unwrap().to_string();
+    assert_eq!(snap1["snapshot"]["file_count"].as_i64().unwrap(), 2);
+
+    // Modify main.tex, add extra.tex, and create Snapshot V2 (with empty label -> default label)
+    let main_v2 = "\\documentclass{article}\n\\begin{document}\nV2 Expanded Paragraph.\n\\end{document}\n";
+    owner
+        .post(srv1.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "main.tex", "content": main_v2 }))
+        .send()
+        .await
+        .unwrap();
+    owner
+        .post(srv1.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "extra.tex", "content": "Extra appendix v2.\n" }))
+        .send()
+        .await
+        .unwrap();
+    let snap2: Value = owner
+        .post(srv1.url(&format!("/api/projects/{}/snapshots", project_id)))
+        .json(&json!({ "label": "" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let snap2_id = snap2["snapshot"]["id"].as_str().unwrap().to_string();
+    assert!(snap2["snapshot"]["label"].as_str().unwrap().starts_with("Snapshot at rev #"));
+
+    // Create & accept an AI proposal -> must auto-create snapshot AND broadcast `snapshot_created` over WS
+    let prop: Value = owner
+        .post(srv1.url(&format!("/api/projects/{}/proposals", project_id)))
+        .json(&json!({
+            "file_path": "main.tex",
+            "title": "Polish abstract wording",
+            "proposed_content": "\\documentclass{article}\n\\begin{document}\nV3 AI Polished Paragraph.\n\\end{document}\n"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prop_id = prop["proposal"]["id"].as_str().unwrap();
+
+    let acc = owner
+        .post(srv1.url(&format!("/api/projects/{}/proposals/{}/accept", project_id, prop_id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(acc.status(), StatusCode::OK);
+
+    // Confirm WebSocket received `snapshot_created` for the AI auto-snapshot
+    let mut saw_ai_snap_ws = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(400), ws.next()).await {
+            Ok(Some(Ok(WsMsg::Text(txt)))) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt)
+                    && v["type"] == "snapshot_created"
+                    && v["snapshot"]["label"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("Before accepting AI edit: Polish abstract wording")
+                {
+                    saw_ai_snap_ws = true;
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(saw_ai_snap_ws, "Expected WS broadcast `snapshot_created` on AI proposal accept");
+    let _ = ws.close(None).await;
+
+    // Verify Snapshot-to-Snapshot diff (`?compare_to=`) between V1 and V2
+    let diff_v1_v2: Value = owner
+        .get(srv1.url(&format!(
+            "/api/projects/{}/snapshots/{}/diff?compare_to={}",
+            project_id, snap1_id, snap2_id
+        )))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        diff_v1_v2["target_label"].as_str().unwrap(),
+        snap2["snapshot"]["label"].as_str().unwrap()
+    );
+    let files_v1_v2 = diff_v1_v2["files"].as_array().unwrap();
+    let paths_v1_v2: HashSet<&str> = files_v1_v2
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert!(paths_v1_v2.contains("main.tex"));
+    assert!(paths_v1_v2.contains("extra.tex"));
+    assert!(!paths_v1_v2.contains("sections/notes.tex"));
+
+    // Verify Viewer role can list/diff snapshots and export .bundle, but gets 403 on create/restore
+    let inv: Value = owner
+        .post(srv1.url(&format!("/api/projects/{}/invites", project_id)))
+        .json(&json!({ "role": "viewer", "label": "Reviewer" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let inv_tok = inv["token"].as_str().unwrap();
+    let redeem = viewer
+        .post(srv1.url(&format!("/api/invites/{}/redeem", inv_tok)))
+        .json(&json!({ "display_name": "Bob Viewer" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redeem.status(), StatusCode::OK);
+    assert_eq!(
+        viewer
+            .get(srv1.url(&format!("/api/projects/{}/snapshots", project_id)))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        viewer
+            .post(srv1.url(&format!("/api/projects/{}/snapshots", project_id)))
+            .json(&json!({ "label": "Should fail" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        viewer
+            .post(srv1.url(&format!("/api/projects/{}/snapshots/{}/restore", project_id, snap1_id)))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Drop Server Instance 1 completely and start Server Instance 2 on the SAME SQLite file
+    drop(srv1);
+    let db2 = Database::open(&db_path).unwrap();
+    let srv2 = TestServer::start_with_db(db2).await;
+
+    // Confirm all 4 snapshots (Initial project state + V1 + V2 + AI auto-snapshot) survived server restart
+    let snaps_after_restart: Value = Client::new()
+        .get(srv2.url(&format!("/api/projects/{}/snapshots", project_id)))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let snap_list = snaps_after_restart["snapshots"].as_array().unwrap();
+    assert_eq!(snap_list.len(), 4, "Expected all 4 snapshots to persist across server restart");
+
+    // Verify git/status reports slugified clone_hint and commit_count = snapshots + 1 = 5
+    let gs: Value = Client::new()
+        .get(srv2.url(&format!("/api/projects/{}/git/status", project_id)))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gs["git_available"], true);
+    assert_eq!(gs["commit_count"].as_u64().unwrap(), 5);
+    assert!(
+        gs["clone_hint"]
+            .as_str()
+            .unwrap()
+            .contains("git-history-snapshots.bundle"),
+        "Expected collapsed slug in clone_hint, got {:?}",
+        gs["clone_hint"]
+    );
+
+    // Export .bundle after restart and clone it with real `git clone`
+    let bundle_resp = Client::new()
+        .get(srv2.url(&format!("/api/projects/{}/git/bundle", project_id)))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bundle_resp.status(), StatusCode::OK);
+    let cd = bundle_resp
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(cd.contains("git-history-snapshots.bundle"), "Unexpected header: {cd}");
+    let bundle_bytes = bundle_resp.bytes().await.unwrap();
+    assert!(bundle_bytes.starts_with(b"# v2 git bundle"));
+
+    let tmp_clone = tempfile::tempdir().unwrap();
+    let bundle_file = tmp_clone.path().join("exported.bundle");
+    let clone_dir = tmp_clone.path().join("repo");
+    std::fs::write(&bundle_file, &bundle_bytes).unwrap();
+    let clone_out = std::process::Command::new("git")
+        .args(["clone", bundle_file.to_str().unwrap(), clone_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        clone_out.status.success(),
+        "git clone failed: {}",
+        String::from_utf8_lossy(&clone_out.stderr)
+    );
+    let log_out = std::process::Command::new("git")
+        .args(["-C", clone_dir.to_str().unwrap(), "log", "--reverse", "--format=%s"])
+        .output()
+        .unwrap();
+    assert!(log_out.status.success());
+    let log_lines: Vec<String> = String::from_utf8_lossy(&log_out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(log_lines.len(), 5, "Expected 5 commits in cloned bundle: {log_lines:?}");
+    assert!(log_lines[0].contains("Initial project state"));
+    assert!(log_lines[1].contains("Milestone V1"));
+    assert!(log_lines[2].contains("Snapshot at rev #"));
+    assert!(log_lines[3].contains("Before accepting AI edit: Polish abstract wording"));
+    assert!(log_lines[4].contains("Workspace state at rev #"));
+
+    // Verify HEAD content matches V3 AI polished text
+    let head_main = std::fs::read_to_string(clone_dir.join("main.tex")).unwrap();
+    assert!(head_main.contains("V3 AI Polished Paragraph."));
+    assert!(clone_dir.join("extra.tex").is_file());
+
+    // Restore Snapshot V1 after server restart and verify multi-file revert (extra.tex deleted, main.tex reverted)
+    let restored: Value = Client::new()
+        .post(srv2.url(&format!("/api/projects/{}/snapshots/{}/restore", project_id, snap1_id)))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restored["restored"], true);
+    let restored_files = restored["files"].as_array().unwrap();
+    let restored_paths: HashSet<&str> = restored_files
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert!(restored_paths.contains("main.tex"));
+    assert!(restored_paths.contains("sections/notes.tex"));
+    assert!(!restored_paths.contains("extra.tex"), "extra.tex should be removed after restoring V1");
+
+    // Confirm diff of V1 vs Current Workspace is now empty
+    let diff_final: Value = Client::new()
+        .get(srv2.url(&format!("/api/projects/{}/snapshots/{}/diff", project_id, snap1_id)))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diff_final["files"].as_array().unwrap().len(), 0);
+}

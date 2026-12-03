@@ -435,11 +435,22 @@ pub async fn accept_proposal(
     }
 
     // Safety invariant: always snapshot before accepting an AI edit!
-    let _ = state.db.create_snapshot(
+    if let Ok(snap) = state.db.create_snapshot(
         &project_id,
         &format!("Before accepting AI edit: {}", prop.title),
         &member.display_name,
-    );
+    ) {
+        state
+            .sync
+            .broadcast_project_event(
+                &project_id,
+                json!({
+                    "type": "snapshot_created",
+                    "snapshot": snap,
+                }),
+            )
+            .await;
+    }
 
     let (_, mime) = detect_file_type(&prop.file_path, prop.proposed_content.as_bytes());
     let (file, rev) = state.db.upsert_file(
@@ -1116,11 +1127,22 @@ pub async fn mcp_endpoint(
                                     "Read-only token cannot accept a proposal via tasks/update",
                                 ));
                             }
-                            let _ = state.db.create_snapshot(
+                            if let Ok(snap) = state.db.create_snapshot(
                                 &project_id,
                                 &format!("Before accepting AI edit (MCP task): {}", prop.title),
                                 &actor.name,
-                            );
+                            ) {
+                                state
+                                    .sync
+                                    .broadcast_project_event(
+                                        &project_id,
+                                        json!({
+                                            "type": "snapshot_created",
+                                            "snapshot": snap,
+                                        }),
+                                    )
+                                    .await;
+                            }
                             let (_, mime) =
                                 detect_file_type(&prop.file_path, prop.proposed_content.as_bytes());
                             let (file, rev) = state.db.upsert_file(
@@ -2864,7 +2886,15 @@ async fn execute_mcp_tool(
                 ));
             }
             let summary = args["summary"].as_str().unwrap_or("Before MCP patch_file");
-            let _ = state.db.create_snapshot(project_id, summary, &actor.name);
+            if let Ok(snap) = state.db.create_snapshot(project_id, summary, &actor.name) {
+                state
+                    .sync
+                    .broadcast_project_event(
+                        project_id,
+                        json!({ "type": "snapshot_created", "snapshot": snap }),
+                    )
+                    .await;
+            }
             let (_, mime) = detect_file_type(&norm, updated.as_bytes());
             let (entry, rev) = state.db.upsert_file(
                 project_id,
@@ -2928,7 +2958,15 @@ async fn execute_mcp_tool(
                 ));
             }
             let summary = args["summary"].as_str().unwrap_or("Before MCP write_file");
-            let _ = state.db.create_snapshot(project_id, summary, &actor.name);
+            if let Ok(snap) = state.db.create_snapshot(project_id, summary, &actor.name) {
+                state
+                    .sync
+                    .broadcast_project_event(
+                        project_id,
+                        json!({ "type": "snapshot_created", "snapshot": snap }),
+                    )
+                    .await;
+            }
             let (_, mime) = detect_file_type(&norm, content.as_bytes());
             let (entry, rev) = state.db.upsert_file(
                 project_id,

@@ -1288,6 +1288,24 @@ input:focus, select:focus, textarea:focus {
   background: rgba(239, 68, 68, 0.16);
 }
 
+.snap-item.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.diff-summary-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  font-size: 12px;
+}
+
 .toast {
   position: fixed;
   bottom: 36px;

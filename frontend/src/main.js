@@ -761,7 +761,11 @@ async function renderWorkspace(projectId) {
         case 'project_restored':
           await reloadProjectFiles(msg.type === 'project_restored');
           if (msg.type === 'project_restored') {
-            showToast(`Restored snapshot by ${msg.restored_by || 'teammate'}`);
+            const restoredRev = Number(msg.revision || 0);
+            if (!restoredRev || restoredRev !== lastRestoredRevision) {
+              if (restoredRev) lastRestoredRevision = restoredRev;
+              showToast(`Restored snapshot by ${msg.restored_by || 'teammate'}`);
+            }
           }
           break;
         case 'project_updated':
@@ -814,6 +818,14 @@ async function renderWorkspace(projectId) {
         case 'snapshot_created':
           if (msg.snapshot && !state.snapshots.some((s) => s.id === msg.snapshot.id)) {
             state.snapshots.unshift(msg.snapshot);
+            if (
+              document.getElementById('snap-list') &&
+              document.activeElement?.id !== 'snap-label'
+            ) {
+              const curBase = document.querySelector('.snap-item.active')?.dataset.id || null;
+              const curTarget = document.getElementById('snap-compare-target')?.value || '';
+              openHistoryModal(curBase, curTarget);
+            }
           }
           break;
         case 'chat_message':
@@ -1131,9 +1143,30 @@ async function renderWorkspace(projectId) {
     if (found) openFile(found.id, jumpLine);
   }
 
-  async function reloadProjectFiles(forceReopen = false) {
+  let reloadFilesDrainPromise = null;
+  let reloadFilesQueued = false;
+  let reloadFilesQueuedForce = false;
+  let lastLoadedProjectRevision = Number(boot.project?.revision || 0);
+  let lastRestoredRevision = 0;
+
+  async function flushPendingEditorEdits(timeoutMs = 5000) {
+    if (editorCtrl && editorCtrl.hasPendingEdits()) {
+      try {
+        await editorCtrl.waitForPersisted(timeoutMs);
+      } catch {
+        // Proceed with server state if offline/timed out
+      }
+    }
+  }
+
+  async function runReloadProjectFiles(forceReopen = false) {
     try {
+      const prevActivePath =
+        state.files.find((f) => f.id === state.activeFileId)?.path || null;
       const fresh = await api(`/api/projects/${encodeURIComponent(projectId)}`);
+      const freshRev = Number(fresh.project?.revision || 0);
+      const revChanged = freshRev !== lastLoadedProjectRevision;
+      lastLoadedProjectRevision = freshRev;
       state.project = fresh.project;
       state.files = fresh.files || [];
       const newMap = {};
@@ -1143,7 +1176,7 @@ async function renderWorkspace(projectId) {
           .map(async (f) => {
             const fEpochChanged =
               editorCtrl && editorCtrl.fileId === f.id && editorCtrl.docEpoch !== (f.doc_epoch || 1);
-            if (!forceReopen && !fEpochChanged && editorCtrl && editorCtrl.fileId === f.id) {
+            if (!(forceReopen && revChanged) && !fEpochChanged && editorCtrl && editorCtrl.fileId === f.id) {
               newMap[f.path] = editorCtrl.getText();
               return;
             }
@@ -1155,12 +1188,16 @@ async function renderWorkspace(projectId) {
       const activeFresh = state.files.find((f) => f.id === state.activeFileId);
       const epochChanged =
         activeFresh && editorCtrl && editorCtrl.docEpoch !== (activeFresh.doc_epoch || 1);
-      if (forceReopen || epochChanged || !activeFresh) {
+      if ((forceReopen && revChanged) || epochChanged || !activeFresh) {
         if (editorCtrl) {
           editorCtrl.destroy();
           editorCtrl = null;
         }
-        const next = activeFresh || state.files.find((f) => f.path === state.project.main_file) || state.files[0];
+        const next =
+          activeFresh ||
+          (prevActivePath && state.files.find((f) => f.path === prevActivePath)) ||
+          state.files.find((f) => f.path === state.project.main_file) ||
+          state.files[0];
         if (next) openFile(next.id);
       } else {
         renderSidebar();
@@ -1169,6 +1206,30 @@ async function renderWorkspace(projectId) {
       updateSyncBadge();
     } catch {
       // ignore if revoked
+    }
+  }
+
+  async function reloadProjectFiles(forceReopen = false) {
+    if (reloadFilesDrainPromise) {
+      reloadFilesQueued = true;
+      reloadFilesQueuedForce = reloadFilesQueuedForce || forceReopen;
+      await reloadFilesDrainPromise;
+      return;
+    }
+    reloadFilesDrainPromise = (async () => {
+      let nextForce = forceReopen;
+      while (true) {
+        await runReloadProjectFiles(nextForce);
+        if (!reloadFilesQueued) break;
+        nextForce = reloadFilesQueuedForce;
+        reloadFilesQueued = false;
+        reloadFilesQueuedForce = false;
+      }
+    })();
+    try {
+      await reloadFilesDrainPromise;
+    } finally {
+      reloadFilesDrainPromise = null;
     }
   }
 
@@ -3104,7 +3165,7 @@ async function renderWorkspace(projectId) {
     });
   }
 
-  async function openHistoryModal() {
+  async function openHistoryModal(initialBaseId = null, initialCompareTo = '') {
     try {
       const res = await api(`/api/projects/${encodeURIComponent(projectId)}/snapshots`);
       state.snapshots = res.snapshots || [];
@@ -3113,67 +3174,105 @@ async function renderWorkspace(projectId) {
       return;
     }
 
+    let selectedSnapId = initialBaseId || null;
+    let compareToId = initialCompareTo || '';
+
+    const compareOptions = [
+      `<option value="">${esc(t('currentWorkspace'))}</option>`,
+      ...state.snapshots.map(
+        (s) =>
+          `<option value="${esc(s.id)}" ${compareToId === s.id ? 'selected' : ''}>${esc(s.label)} (rev #${s.revision})</option>`
+      ),
+    ].join('');
+
     showModal(
       `${t('history')} & Diff`,
       `
-      <form id="snap-create-form" style="display:flex;gap:8px">
+      ${
+        state.isReadOnly
+          ? `<div class="badge" id="snap-readonly-notice">${esc(t('readOnlyHistory'))}</div>`
+          : `<form id="snap-create-form" style="display:flex;gap:8px">
         <input type="text" id="snap-label" placeholder="${esc(t('snapshotLabelPlaceholder'))}" style="flex:1" />
         <button type="submit" class="primary sm">${esc(t('createSnapshot'))}</button>
-      </form>
-      <div style="display:grid;grid-template-columns:240px 1fr;gap:14px;min-height:320px">
+      </form>`
+      }
+      <div style="display:grid;grid-template-columns:250px 1fr;gap:14px;min-height:340px">
         <div id="snap-list" style="display:flex;flex-direction:column;gap:6px;overflow-y:auto;max-height:56vh">
-          ${state.snapshots
-            .map(
-              (s) => `
+          ${
+            state.snapshots.length === 0
+              ? `<p id="snap-empty-state" style="color:var(--text-muted);font-size:12.5px">${esc(t('noSnapshots'))}</p>`
+              : state.snapshots
+                  .map(
+                    (s) => `
             <div class="bib-card snap-item" data-id="${esc(s.id)}" style="cursor:pointer">
               <div style="font-weight:700;font-size:12.5px">${esc(s.label)}</div>
-              <div style="font-size:11px;color:var(--text-muted)">rev #${s.revision} · ${esc(s.author_name)}</div>
+              <div style="font-size:11px;color:var(--text-muted)">rev #${s.revision} · ${s.file_count} files · ${esc(s.author_name)}</div>
               <div style="font-size:10.5px;color:var(--text-dim)">${new Date(s.created_at).toLocaleString()}</div>
               <div style="display:flex;gap:6px;margin-top:4px">
-                <button class="sm btn-snap-diff" data-id="${esc(s.id)}">Diff</button>
-                <button class="sm danger btn-snap-restore" data-id="${esc(s.id)}">${esc(t('restore'))}</button>
+                <button type="button" class="sm btn-snap-diff" data-id="${esc(s.id)}">Diff</button>
+                ${
+                  state.isReadOnly
+                    ? ''
+                    : `<button type="button" class="sm danger btn-snap-restore" data-id="${esc(s.id)}">${esc(t('restore'))}</button>`
+                }
               </div>
             </div>
           `
-            )
-            .join('')}
+                  )
+                  .join('')
+          }
         </div>
-        <div id="snap-diff-pane" style="overflow-y:auto;max-height:56vh;display:flex;flex-direction:column;gap:10px">
-          <p style="color:var(--text-muted);font-size:12.5px">Select a snapshot to inspect line-by-line differences against your current workspace.</p>
+        <div style="display:flex;flex-direction:column;gap:10px;min-width:0">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <label for="snap-compare-target" style="font-size:12px;color:var(--text-muted);white-space:nowrap">${esc(t('compareAgainst'))}:</label>
+            <select id="snap-compare-target" style="flex:1;min-width:180px">
+              ${compareOptions}
+            </select>
+          </div>
+          <div id="snap-diff-pane" style="overflow-y:auto;max-height:50vh;display:flex;flex-direction:column;gap:10px">
+            <p style="color:var(--text-muted);font-size:12.5px">Select a snapshot to inspect line-by-line differences against your current workspace or another snapshot.</p>
+          </div>
         </div>
       </div>
     `,
       true
     );
 
-    document.getElementById('snap-create-form').onsubmit = async (e) => {
-      e.preventDefault();
-      const label = document.getElementById('snap-label').value.trim();
-      try {
-        await api(`/api/projects/${encodeURIComponent(projectId)}/snapshots`, {
-          method: 'POST',
-          body: { label },
-        });
-        showToast('Snapshot saved!');
-        openHistoryModal();
-      } catch (err) {
-        showToast(err.message);
-      }
-    };
+    const compareSelect = document.getElementById('snap-compare-target');
 
-    document.querySelectorAll('.btn-snap-diff').forEach((btn) => {
-      btn.onclick = async () => {
-        const diffPane = document.getElementById('snap-diff-pane');
-        diffPane.innerHTML = `<p style="color:var(--text-muted)">Computing diff…</p>`;
-        try {
-          const d = await api(
-            `/api/projects/${encodeURIComponent(projectId)}/snapshots/${encodeURIComponent(btn.dataset.id)}/diff`
-          );
-          if (!d.files || d.files.length === 0) {
-            diffPane.innerHTML = `<div class="badge accent">${esc(t('noChanges'))}</div>`;
-            return;
-          }
-          diffPane.innerHTML = d.files
+    async function loadSnapshotDiff(snapId) {
+      if (!snapId) return;
+      selectedSnapId = snapId;
+      document.querySelectorAll('.snap-item').forEach((el) => {
+        el.classList.toggle('active', el.dataset.id === snapId);
+      });
+      const diffPane = document.getElementById('snap-diff-pane');
+      if (!diffPane) return;
+      diffPane.innerHTML = `<p style="color:var(--text-muted)">Computing diff…</p>`;
+      try {
+        const targetId = compareSelect ? compareSelect.value : '';
+        if (!targetId) {
+          await flushPendingEditorEdits();
+        }
+        const qs = targetId ? `?compare_to=${encodeURIComponent(targetId)}` : '';
+        const d = await api(
+          `/api/projects/${encodeURIComponent(projectId)}/snapshots/${encodeURIComponent(snapId)}/diff${qs}`
+        );
+        const totalAdd = (d.files || []).reduce((acc, f) => acc + (f.additions || 0), 0);
+        const totalDel = (d.files || []).reduce((acc, f) => acc + (f.deletions || 0), 0);
+        const summaryBar = `
+          <div class="diff-summary-bar" id="snap-diff-summary">
+            <span><strong>${esc(d.base?.label || 'Snapshot')}</strong> (rev #${d.base?.revision ?? '?'}) → <strong>${esc(d.target_label || t('currentWorkspace'))}</strong></span>
+            <span>${(d.files || []).length} file(s) · <span style="color:var(--accent)">+${totalAdd}</span> <span style="color:var(--red)">-${totalDel}</span></span>
+          </div>
+        `;
+        if (!d.files || d.files.length === 0) {
+          diffPane.innerHTML = `${summaryBar}<div class="badge accent">${esc(t('noChanges'))}</div>`;
+          return;
+        }
+        diffPane.innerHTML =
+          summaryBar +
+          d.files
             .map(
               (f) => `
             <div class="diff-file">
@@ -3182,9 +3281,12 @@ async function renderWorkspace(projectId) {
                 <span><span style="color:var(--accent)">+${f.additions}</span> <span style="color:var(--red)">-${f.deletions}</span></span>
               </div>
               <div class="diff-lines">
-                ${f.lines
-                  .map(
-                    (ln) => `
+                ${
+                  f.status === 'binary_changed' || (f.lines.length === 0 && (f.status === 'added' || f.status === 'deleted') && f.additions === 0 && f.deletions === 0)
+                    ? `<div style="padding:8px 10px;color:var(--text-muted);font-style:italic">${esc(f.status === 'binary_changed' ? t('binaryChanged') : t('emptyFile'))}</div>`
+                    : f.lines
+                        .map(
+                          (ln) => `
                   <div class="diff-line ${esc(ln.tag)}">
                     <span style="color:var(--text-dim)">${ln.old_line ?? ''}</span>
                     <span style="color:var(--text-dim)">${ln.new_line ?? ''}</span>
@@ -3192,27 +3294,69 @@ async function renderWorkspace(projectId) {
                     <span>${esc(ln.text)}</span>
                   </div>
                 `
-                  )
-                  .join('')}
+                        )
+                        .join('')
+                }
               </div>
             </div>
           `
             )
             .join('');
+      } catch (err) {
+        diffPane.innerHTML = `<p style="color:var(--red)">${esc(err.message)}</p>`;
+      }
+    }
+
+    if (compareSelect) {
+      compareSelect.onchange = () => {
+        compareToId = compareSelect.value;
+        if (selectedSnapId) loadSnapshotDiff(selectedSnapId);
+      };
+    }
+
+    const createForm = document.getElementById('snap-create-form');
+    if (createForm) {
+      createForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const label = document.getElementById('snap-label').value.trim();
+        try {
+          await flushPendingEditorEdits();
+          const created = await api(`/api/projects/${encodeURIComponent(projectId)}/snapshots`, {
+            method: 'POST',
+            body: { label },
+          });
+          if (created?.snapshot && !state.snapshots.some((s) => s.id === created.snapshot.id)) {
+            state.snapshots.unshift(created.snapshot);
+          }
+          showToast('Snapshot saved!');
+          openHistoryModal(selectedSnapId, compareToId);
         } catch (err) {
-          diffPane.innerHTML = `<p style="color:var(--red)">${esc(err.message)}</p>`;
+          showToast(err.message);
         }
       };
+    }
+
+    document.querySelectorAll('.snap-item').forEach((card) => {
+      card.onclick = (e) => {
+        if (e.target.closest('button')) return;
+        loadSnapshotDiff(card.dataset.id);
+      };
+    });
+
+    document.querySelectorAll('.btn-snap-diff').forEach((btn) => {
+      btn.onclick = () => loadSnapshotDiff(btn.dataset.id);
     });
 
     document.querySelectorAll('.btn-snap-restore').forEach((btn) => {
       btn.onclick = async () => {
         if (!confirm('Restore all project files to this snapshot?')) return;
         try {
-          await api(
+          const res = await api(
             `/api/projects/${encodeURIComponent(projectId)}/snapshots/${encodeURIComponent(btn.dataset.id)}/restore`,
             { method: 'POST' }
           );
+          const restoredRev = Number(res?.revision || 0);
+          if (restoredRev) lastRestoredRevision = restoredRev;
           closeModal();
           await reloadProjectFiles(true);
           showToast('Project restored to snapshot!');
@@ -3221,6 +3365,10 @@ async function renderWorkspace(projectId) {
         }
       };
     });
+
+    if (selectedSnapId && state.snapshots.some((s) => s.id === selectedSnapId)) {
+      loadSnapshotDiff(selectedSnapId);
+    }
   }
 
   function openAddBibModal() {
@@ -3625,7 +3773,8 @@ async function renderWorkspace(projectId) {
 
     const dlBtn = document.getElementById('btn-dl-git-bundle');
     if (dlBtn) {
-      dlBtn.onclick = () => {
+      dlBtn.onclick = async () => {
+        await flushPendingEditorEdits();
         window.location.href = `/api/projects/${encodeURIComponent(projectId)}/git/bundle`;
       };
     }
@@ -3779,7 +3928,8 @@ async function renderWorkspace(projectId) {
     document.getElementById('btn-exp-html').onclick = () => {
       window.location.href = `/api/projects/${encodeURIComponent(projectId)}/export/html`;
     };
-    document.getElementById('btn-exp-git-bundle').onclick = () => {
+    document.getElementById('btn-exp-git-bundle').onclick = async () => {
+      await flushPendingEditorEdits();
       window.location.href = `/api/projects/${encodeURIComponent(projectId)}/git/bundle`;
     };
   }
