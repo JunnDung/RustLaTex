@@ -5807,3 +5807,230 @@ async fn test_ai_proposal_conflict_blocks_stale_accept_and_preserves_state() {
         "rejected"
     );
 }
+
+#[tokio::test]
+async fn test_ws_stale_epoch_subscribe_and_update_rejected_without_corrupting_sqlite() {
+    let db = Database::open_in_memory().unwrap();
+    let srv = TestServer::start_with_db(db).await;
+    let owner = client_with_cookies();
+    let peer = client_with_cookies();
+
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({ "title": "Epoch Protocol Guard", "owner_name": "Owner", "template": "blank" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+    let inv: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/invites", project_id)))
+        .json(&json!({ "label": "Peer", "role": "editor", "expires_in_seconds": 3600 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let joined: Value = peer
+        .post(srv.url(&format!("/api/invites/{}/redeem", inv["token"].as_str().unwrap())))
+        .json(&json!({ "display_name": "Peer" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let peer_token = joined["member_token"].as_str().unwrap().to_string();
+
+    let files_resp: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let file_id = files_resp["files"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(files_resp["files"][0]["doc_epoch"].as_i64().unwrap(), 1);
+
+    // Peer syncs on epoch 1 and creates a local delta against epoch 1
+    let (mut ws_peer, _) = connect_async(srv.ws_url(&format!(
+        "/ws/projects/{}?token={}",
+        project_id, peer_token
+    )))
+    .await
+    .unwrap();
+
+    let peer_doc = Doc::with_client_id(9101);
+    let peer_text = peer_doc.get_or_insert_text("content");
+    let sv1 = peer_doc.transact().state_vector().encode_v1();
+    ws_peer
+        .send(WsMsg::Text(
+            json!({
+                "type": "subscribe_file",
+                "file_id": file_id,
+                "doc_epoch": 1,
+                "state_vector_b64": B64.encode(&sv1),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws_peer.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let WsMsg::Text(txt) = frame {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "sync_state" {
+                assert_eq!(v["doc_epoch"].as_i64(), Some(1));
+                let diff = B64.decode(v["update_b64"].as_str().unwrap()).unwrap();
+                let mut txn = peer_doc.transact_mut();
+                let _ = txn.apply_update(Update::decode_v1(&diff).unwrap());
+                break;
+            }
+        }
+    }
+
+    // Generate a stale epoch-1 update before server replaces the file
+    let stale_update_bytes = {
+        let mut txn = peer_doc.transact_mut();
+        peer_text.insert(&mut txn, 0, "% STALE EPOCH 1 EDIT\n");
+        txn.encode_update_v1()
+    };
+
+    // Owner replaces main.tex via API -> advances doc_epoch to 2
+    let replacement = "\\documentclass{article}\n\\begin{document}\nEpoch 2 authoritative only.\n\\end{document}\n";
+    let upsert_resp = owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "main.tex", "content": replacement }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upsert_resp.status(), StatusCode::CREATED);
+    let upsert_json: Value = upsert_resp.json().await.unwrap();
+    assert_eq!(upsert_json["file"]["doc_epoch"].as_i64(), Some(2));
+
+    // 1. Stale epoch-1 subscribe_file must return epoch_mismatch (never sync_state)
+    let stale_sv = peer_doc.transact().state_vector().encode_v1();
+    ws_peer
+        .send(WsMsg::Text(
+            json!({
+                "type": "subscribe_file",
+                "file_id": file_id,
+                "doc_epoch": 1,
+                "state_vector_b64": B64.encode(&stale_sv),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws_peer.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let WsMsg::Text(txt) = frame {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            assert_ne!(v["type"], "sync_state", "stale subscribe must not receive sync_state");
+            if v["type"] == "epoch_mismatch" {
+                assert_eq!(v["client_epoch"].as_i64(), Some(1));
+                assert_eq!(v["server_epoch"].as_i64(), Some(2));
+                break;
+            }
+        }
+    }
+
+    // 2. Stale epoch-1 doc_update must return epoch_mismatch without mutating SQLite
+    ws_peer
+        .send(WsMsg::Text(
+            json!({
+                "type": "doc_update",
+                "file_id": file_id,
+                "doc_epoch": 1,
+                "update_b64": B64.encode(&stale_update_bytes),
+                "client_msg_id": "stale-msg-1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws_peer.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let WsMsg::Text(txt) = frame {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            assert_ne!(v["type"], "ack", "stale doc_update must never be acked");
+            if v["type"] == "epoch_mismatch" {
+                assert_eq!(v["client_msg_id"].as_str(), Some("stale-msg-1"));
+                assert_eq!(v["server_epoch"].as_i64(), Some(2));
+                break;
+            }
+        }
+    }
+
+    // SQLite content must remain byte-for-byte equal to the epoch-2 replacement
+    let stored: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/files/{}", project_id, file_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stored["content"].as_str().unwrap(), replacement);
+
+    // 3. Fresh epoch-2 subscribe_file converges cleanly to replacement
+    let fresh_doc = Doc::with_client_id(9102);
+    let fresh_text = fresh_doc.get_or_insert_text("content");
+    let sv2 = fresh_doc.transact().state_vector().encode_v1();
+    ws_peer
+        .send(WsMsg::Text(
+            json!({
+                "type": "subscribe_file",
+                "file_id": file_id,
+                "doc_epoch": 2,
+                "state_vector_b64": B64.encode(&sv2),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws_peer.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let WsMsg::Text(txt) = frame {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "sync_state" {
+                assert_eq!(v["doc_epoch"].as_i64(), Some(2));
+                let diff = B64.decode(v["update_b64"].as_str().unwrap()).unwrap();
+                let mut txn = fresh_doc.transact_mut();
+                let _ = txn.apply_update(Update::decode_v1(&diff).unwrap());
+                break;
+            }
+        }
+    }
+
+    assert_eq!(fresh_text.get_string(&fresh_doc.transact()), replacement);
+}

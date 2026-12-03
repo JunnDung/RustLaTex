@@ -255,7 +255,41 @@ pub fn now_iso() -> String {
 }
 
 pub fn pick_color(index: usize) -> String {
-    MEMBER_COLORS[index % MEMBER_COLORS.len()].to_string()
+    if let Some(base) = MEMBER_COLORS.get(index) {
+        return (*base).to_string();
+    }
+    // Golden-angle hue stepping yields deterministic, well-separated, high-contrast colors
+    // for larger teams without repeating the 8-color base palette, staying stable across reconnects.
+    let step = (index - MEMBER_COLORS.len() + 1) as f64;
+    let hue = (217.0 + step * 137.507_764_050_037_85) % 360.0;
+    let sat = match (index - MEMBER_COLORS.len()) % 3 {
+        0 => 0.74,
+        1 => 0.82,
+        _ => 0.66,
+    };
+    let light = match (index - MEMBER_COLORS.len()) % 3 {
+        0 => 0.45,
+        1 => 0.51,
+        _ => 0.41,
+    };
+    hsl_to_hex(hue, sat, light)
+}
+
+fn hsl_to_hex(h: f64, s: f64, l: f64) -> String {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let h_prime = (h / 60.0) % 6.0;
+    let x = c * (1.0 - ((h_prime % 2.0) - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r1, g1, b1) = match h_prime as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let to_u8 = |v: f64| ((v + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", to_u8(r1), to_u8(g1), to_u8(b1))
 }
 
 impl Database {
@@ -1404,6 +1438,20 @@ impl Database {
         Ok(Some((path, new_rev)))
     }
 
+    pub fn get_file_epoch(
+        &self,
+        project_id: &str,
+        file_id: &str,
+    ) -> Result<Option<i64>, rusqlite::Error> {
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT doc_epoch FROM project_files WHERE id = ?1 AND project_id = ?2",
+            params![file_id, project_id],
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
     pub fn load_yrs_updates(&self, file_id: &str) -> Result<Vec<Vec<u8>>, rusqlite::Error> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
@@ -1414,17 +1462,34 @@ impl Database {
     }
 
     /// Persist a Yrs update and materialized file content inside one atomic SQLite transaction,
-    /// returning the newly committed project revision. Must complete before acknowledging to clients.
+    /// returning `Ok(Ok(new_revision))` on success or `Ok(Err(actual_epoch))` if the file's
+    /// `doc_epoch` advanced (or `0` if deleted) before commit. Must complete before acknowledging to clients.
     pub fn persist_yrs_update(
         &self,
         project_id: &str,
         file_id: &str,
+        expected_doc_epoch: Option<i64>,
         update_blob: &[u8],
         materialized_text: &str,
         member_id: &str,
-    ) -> Result<i64, rusqlite::Error> {
+    ) -> Result<Result<i64, i64>, rusqlite::Error> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
+        let actual_epoch: Option<i64> = tx
+            .query_row(
+                "SELECT doc_epoch FROM project_files WHERE id = ?1 AND project_id = ?2",
+                params![file_id, project_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(actual_epoch) = actual_epoch else {
+            return Ok(Err(0));
+        };
+        if let Some(expected) = expected_doc_epoch
+            && actual_epoch != expected
+        {
+            return Ok(Err(actual_epoch));
+        }
         let now = now_iso();
         let new_rev: i64 = tx.query_row(
             "UPDATE projects SET revision = revision + 1, updated_at = ?1 WHERE id = ?2 RETURNING revision",
@@ -1442,7 +1507,7 @@ impl Database {
             params![project_id, file_id, update_blob, new_rev, member_id, now],
         )?;
         tx.commit()?;
-        Ok(new_rev)
+        Ok(Ok(new_rev))
     }
 
     // ---- Build Records ----
@@ -2385,7 +2450,8 @@ pub fn encode_initial_yrs_text(text: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::encode_initial_yrs_text;
+    use super::{Database, MEMBER_COLORS, encode_initial_yrs_text, pick_color};
+    use std::collections::HashSet;
     use yrs::{Doc, GetString, Transact, Update, updates::decoder::Decode};
 
     #[test]
@@ -2403,5 +2469,69 @@ mod tests {
             ytext.get_string(&txn),
             "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n"
         );
+    }
+
+    #[test]
+    fn test_pick_color_distinct_and_deterministic_past_base_palette() {
+        let mut seen = HashSet::new();
+        for idx in 0..64 {
+            let color = pick_color(idx);
+            assert!(
+                color.len() == 7 && color.starts_with('#') && color[1..].chars().all(|c| c.is_ascii_hexdigit()),
+                "invalid hex color for index {idx}: {color}"
+            );
+            if let Some(&expected) = MEMBER_COLORS.get(idx) {
+                assert_eq!(color, expected);
+            }
+            assert_eq!(color, pick_color(idx), "color must be deterministic for index {idx}");
+            assert!(
+                seen.insert(color.clone()),
+                "duplicate color {color} at member index {idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_persist_yrs_update_rejects_stale_doc_epoch_atomically() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let (session_id, _, _) = db.ensure_session(None, Some("Owner")).expect("session");
+        let (project, owner, _) = db
+            .create_project_from_template(&session_id, "Epoch Guard", "", "blank", "Owner")
+            .expect("project");
+        let files = db.list_files(&project.id).expect("files");
+        let main = files.iter().find(|f| f.path == "main.tex").expect("main.tex");
+        assert_eq!(main.doc_epoch, 1);
+
+        // Replace file -> advances doc_epoch to 2
+        let replacement = "\\documentclass{article}\n\\begin{document}\nEpoch 2 only.\n\\end{document}\n";
+        let (replaced, rev_after_replace) = db
+            .upsert_file(
+                &project.id,
+                "main.tex",
+                replacement.as_bytes().to_vec(),
+                false,
+                "application/x-tex",
+                Some(&owner.id),
+            )
+            .expect("upsert");
+        assert_eq!(replaced.doc_epoch, 2);
+
+        // Stale epoch-1 CRDT update must be rejected without altering SQLite content or revision
+        let stale_blob = encode_initial_yrs_text("STALE EPOCH 1 CONTENT");
+        let res = db
+            .persist_yrs_update(
+                &project.id,
+                &main.id,
+                Some(1),
+                &stale_blob,
+                "STALE EPOCH 1 CONTENT",
+                &owner.id,
+            )
+            .expect("db call succeeds");
+        assert_eq!(res, Err(2));
+
+        let stored = db.get_file_by_id(&project.id, &main.id).expect("read").expect("exists");
+        assert_eq!(String::from_utf8_lossy(&stored.content), replacement);
+        assert_eq!(db.get_project(&project.id).expect("proj").unwrap().revision, rev_after_replace);
     }
 }

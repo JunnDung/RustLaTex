@@ -978,6 +978,21 @@ class DurableDraftPersistence {
 
 // ---------------- Collaborative File Session (Yjs + Durable WAL/IndexedDB + CodeMirror 6) ----------------
 
+function extractRawCaretColor(color) {
+  if (typeof color !== 'string' || !color.trim()) return '#30bced';
+  const m = color.match(/^var\(--rustlatex-caret-[^,]+,\s*(.+)\)$/);
+  return (m ? m[1] : color).trim();
+}
+
+function tinyLabelHash(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
 export class CollabEditorController {
   constructor({
     mountEl,
@@ -998,6 +1013,7 @@ export class CollabEditorController {
     onSyncStateChange,
     onDraftStateChange,
     onEpochConflict,
+    onEpochMismatch,
     onCompileShortcut,
     onCommandPaletteShortcut,
     onProjectSearchShortcut,
@@ -1020,6 +1036,7 @@ export class CollabEditorController {
     this.onSyncStateChange = onSyncStateChange;
     this.onDraftStateChange = onDraftStateChange;
     this.onEpochConflict = onEpochConflict;
+    this.onEpochMismatch = onEpochMismatch;
     this.onCompileShortcut = onCompileShortcut;
     this.onCommandPaletteShortcut = onCommandPaletteShortcut;
     this.onProjectSearchShortcut = onProjectSearchShortcut;
@@ -1037,14 +1054,27 @@ export class CollabEditorController {
     this.destroyed = false;
     this.idbReady = false;
     this.wsSynced = false;
+    this.epochMismatchNotified = false;
     this.msgCounter = 0;
 
+    const baseColor = member.color || '#3b82f6';
     this.awareness.setLocalStateField('user', {
       name: member.display_name,
-      // y-codemirror reuses caret widgets by color, so include member identity in the CSS value.
-      color: `var(--rustlatex-caret-${member.id}, ${member.color})`,
-      colorLight: member.color + '33',
+      baseName: member.display_name,
+      memberId: member.id,
+      baseColor,
+      // y-codemirror reuses caret widgets by color only; include member + client identity in the CSS value.
+      color: `var(--rustlatex-caret-${member.id}-${this.doc.clientID}, ${baseColor})`,
+      colorLight: baseColor + '33',
     });
+
+    // Register BEFORE mounting CodeMirror/yCollab so remote awareness states always have unique
+    // widget color keys (even when peers share a raw palette color) and disambiguated duplicate names.
+    this._onAwarenessNormalize = () => {
+      if (this.destroyed) return;
+      this._normalizeRemoteAwarenessStates();
+    };
+    this.awareness.on('change', this._onAwarenessNormalize);
 
     this.persistence = new DurableDraftPersistence({
       projectId,
@@ -1107,6 +1137,7 @@ export class CollabEditorController {
       this.sendWs({
         type: 'awareness_update',
         file_id: this.fileId,
+        doc_epoch: this.docEpoch,
         update_b64: uint8ToBase64(encoded),
         client_id: this.doc.clientID,
       });
@@ -1114,6 +1145,57 @@ export class CollabEditorController {
     this.awareness.on('update', this._onAwarenessUpdate);
 
     this.view = this._mountCodeMirror();
+  }
+
+  _normalizeRemoteAwarenessStates() {
+    const entries = [];
+    this.awareness.getStates().forEach((st, clientId) => {
+      if (!st || !st.user) return;
+      const baseName = String(st.user.baseName || st.user.name || 'Anonymous').trim() || 'Anonymous';
+      const baseColor = st.user.baseColor || extractRawCaretColor(st.user.color);
+      st.user.baseName = baseName;
+      st.user.baseColor = baseColor;
+      entries.push({
+        clientId,
+        state: st,
+        baseName,
+        baseColor,
+        memberId: st.user.memberId ? String(st.user.memberId) : '',
+      });
+    });
+
+    const groups = new Map();
+    for (const entry of entries) {
+      const key = entry.baseName.toLowerCase();
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(entry);
+    }
+
+    for (const group of groups.values()) {
+      if (group.length > 1) {
+        group.sort((a, b) => {
+          const cmp = a.memberId.localeCompare(b.memberId);
+          return cmp !== 0 ? cmp : a.clientId - b.clientId;
+        });
+      }
+      const sameMemberOnly =
+        group.length > 1 && group.every((e) => e.memberId && e.memberId === group[0].memberId);
+      for (let i = 0; i < group.length; i++) {
+        const entry = group[i];
+        if (entry.clientId === this.doc.clientID) continue;
+        const resolvedName =
+          group.length === 1
+            ? entry.baseName
+            : sameMemberOnly
+              ? `${entry.baseName} (${i + 1})`
+              : `${entry.baseName} · #${i + 1}`;
+        entry.state.user.name = resolvedName;
+        entry.state.user.color = `var(--rustlatex-caret-c${entry.clientId}-${tinyLabelHash(resolvedName)}, ${entry.baseColor})`;
+        if (!entry.state.user.colorLight) {
+          entry.state.user.colorLight = `${entry.baseColor}33`;
+        }
+      }
+    }
   }
 
   _mountCodeMirror() {
@@ -1231,12 +1313,17 @@ export class CollabEditorController {
     this.sendWs({
       type: 'subscribe_file',
       file_id: this.fileId,
+      doc_epoch: this.docEpoch,
       state_vector_b64: uint8ToBase64(sv),
     });
   }
 
-  handleServerSyncState(updateB64, serverSvB64) {
+  handleServerSyncState(updateB64, serverSvB64, serverDocEpoch = null) {
     if (this.destroyed) return;
+    if (typeof serverDocEpoch === 'number' && serverDocEpoch !== this.docEpoch) {
+      this.handleEpochMismatch(serverDocEpoch);
+      return;
+    }
     if (updateB64) {
       const serverDiff = base64ToUint8(updateB64);
       if (serverDiff.length > 0) {
@@ -1273,16 +1360,41 @@ export class CollabEditorController {
     this.sendWs({
       type: 'awareness_update',
       file_id: this.fileId,
+      doc_epoch: this.docEpoch,
       update_b64: uint8ToBase64(encoded),
       client_id: this.doc.clientID,
     });
   }
 
-  handleRemoteUpdate(updateB64) {
+  handleRemoteUpdate(updateB64, serverDocEpoch = null) {
     if (this.destroyed) return;
+    if (typeof serverDocEpoch === 'number' && serverDocEpoch !== this.docEpoch) {
+      this.handleEpochMismatch(serverDocEpoch);
+      return;
+    }
     const bytes = base64ToUint8(updateB64);
     if (bytes.length > 0) {
       Y.applyUpdate(this.doc, bytes, 'remote');
+    }
+  }
+
+  handleEpochMismatch(serverEpoch) {
+    if (this.destroyed) return;
+    if (this.batchTimer) {
+      clearTimeout(this.batchTimer);
+      this.batchTimer = null;
+    }
+    const hadUnsynced = this.hasUnsyncedDraft();
+    this.wsSynced = false;
+    this.queuedUpdates = [];
+    this.pendingAcks.clear();
+    if (hadUnsynced) {
+      this.persistence.flushBeforeUnload();
+    }
+    if (!this.epochMismatchNotified) {
+      this.epochMismatchNotified = true;
+      this.onSyncStateChange('syncing');
+      this.onEpochMismatch?.(serverEpoch);
     }
   }
 
@@ -1329,6 +1441,7 @@ export class CollabEditorController {
     const sent = this.sendWs({
       type: 'doc_update',
       file_id: this.fileId,
+      doc_epoch: this.docEpoch,
       update_b64: uint8ToBase64(update),
       client_msg_id: clientMsgId,
     });
@@ -1544,12 +1657,22 @@ export class CollabEditorController {
     return changes.length;
   }
 
-  destroy() {
-    this.flushQueuedUpdates();
+  destroy(opts = {}) {
+    if (opts.flush !== false) {
+      this.flushQueuedUpdates();
+    } else {
+      if (this.batchTimer) {
+        clearTimeout(this.batchTimer);
+        this.batchTimer = null;
+      }
+      this.queuedUpdates = [];
+      this.pendingAcks.clear();
+    }
     this.destroyed = true;
     window.removeEventListener('pagehide', this._onPageHide);
     window.removeEventListener('beforeunload', this._onPageHide);
     this.doc.off('update', this._onDocUpdate);
+    this.awareness.off('change', this._onAwarenessNormalize);
     this.awareness.off('update', this._onAwarenessUpdate);
     this._resolveWaiters();
     this.awareness.destroy();

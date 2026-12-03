@@ -776,11 +776,19 @@ async function renderWorkspace(projectId) {
         case 'presence':
           state.onlinePeers = msg.peers || [];
           renderAvatars();
+          updateFilePeerDots();
           break;
         case 'sync_state':
           if (typeof msg.revision === 'number') state.project.revision = msg.revision;
           if (editorCtrl && editorCtrl.fileId === msg.file_id) {
-            editorCtrl.handleServerSyncState(msg.update_b64, msg.server_sv_b64);
+            editorCtrl.handleServerSyncState(msg.update_b64, msg.server_sv_b64, msg.doc_epoch);
+          }
+          updateSyncBadge();
+          break;
+        case 'epoch_mismatch':
+          if (typeof msg.revision === 'number') state.project.revision = msg.revision;
+          if (editorCtrl && editorCtrl.fileId === msg.file_id) {
+            editorCtrl.handleEpochMismatch(msg.server_epoch);
           }
           updateSyncBadge();
           break;
@@ -795,7 +803,7 @@ async function renderWorkspace(projectId) {
         case 'doc_update':
           if (typeof msg.revision === 'number') state.project.revision = msg.revision;
           if (editorCtrl && editorCtrl.fileId === msg.file_id) {
-            editorCtrl.handleRemoteUpdate(msg.update_b64);
+            editorCtrl.handleRemoteUpdate(msg.update_b64, msg.doc_epoch);
           } else {
             // Background text file updated by teammate: refresh cache for instant preview
             const f = state.files.find((x) => x.id === msg.file_id);
@@ -814,7 +822,11 @@ async function renderWorkspace(projectId) {
           renderPreviewBannerAndMeta();
           break;
         case 'awareness_update':
-          if (editorCtrl && editorCtrl.fileId === msg.file_id) {
+          if (
+            editorCtrl &&
+            editorCtrl.fileId === msg.file_id &&
+            (typeof msg.doc_epoch !== 'number' || editorCtrl.docEpoch === msg.doc_epoch)
+          ) {
             editorCtrl.handleRemoteAwareness(msg.update_b64);
           }
           break;
@@ -964,6 +976,9 @@ async function renderWorkspace(projectId) {
 
     ws.onclose = (ev) => {
       if (disposed) return;
+      if (ws === socket) {
+        wsReady = false;
+      }
       editorCtrl?.handleDisconnected();
       if (ev.code === 4003 || state.accessRevoked) {
         handleRevoked();
@@ -1215,6 +1230,11 @@ async function renderWorkspace(projectId) {
         state.draftConflict = info;
         renderDraftConflictBanner();
       },
+      onEpochMismatch: () => {
+        if (!disposed) {
+          reloadProjectFiles(true);
+        }
+      },
       onCompileShortcut: () => triggerCompile(false),
       onCommandPaletteShortcut: () => openCommandPalette(),
       onProjectSearchShortcut: () => openProjectSearch(),
@@ -1279,7 +1299,7 @@ async function renderWorkspace(projectId) {
         activeFresh && editorCtrl && editorCtrl.docEpoch !== (activeFresh.doc_epoch || 1);
       if ((forceReopen && revChanged) || epochChanged || !activeFresh) {
         if (editorCtrl) {
-          editorCtrl.destroy();
+          editorCtrl.destroy({ flush: false });
           editorCtrl = null;
         }
         const next =
@@ -1922,6 +1942,7 @@ async function renderWorkspace(projectId) {
                 <span class="file-name" title="${esc(f.path)}">${esc(baseName)}</span>
                 ${isMain ? `<span class="badge accent" style="font-size:9.5px;padding:0 5px">${esc(t('mainBadge'))}</span>` : ''}
               </div>
+              <span class="file-peer-dots" data-file-id="${esc(f.id)}"></span>
               <div class="file-item-actions">
                 ${
                   state.me.role === 'owner' && !f.is_binary && f.path.endsWith('.tex') && !isMain
@@ -1936,6 +1957,7 @@ async function renderWorkspace(projectId) {
         }
       }
       content.innerHTML = html;
+      updateFilePeerDots();
 
       content.querySelectorAll('.file-item').forEach((item) => {
         item.onclick = (e) => {
@@ -3120,6 +3142,39 @@ async function renderWorkspace(projectId) {
     }
   }
 
+  function updateFilePeerDots() {
+    if (state.sidebarTab !== 'files') return;
+    const byFile = new Map();
+    const seenPerFile = new Map();
+    for (const p of state.onlinePeers) {
+      if (!p.active_file_id || p.member_id === state.me.id) continue;
+      if (!seenPerFile.has(p.active_file_id)) seenPerFile.set(p.active_file_id, new Set());
+      const seen = seenPerFile.get(p.active_file_id);
+      if (seen.has(p.member_id)) continue;
+      seen.add(p.member_id);
+      if (!byFile.has(p.active_file_id)) byFile.set(p.active_file_id, []);
+      byFile.get(p.active_file_id).push(p);
+    }
+    document.querySelectorAll('#sidebar-content .file-peer-dots').forEach((slot) => {
+      const fid = slot.dataset.fileId;
+      const peers = byFile.get(fid) || [];
+      if (peers.length === 0) {
+        slot.innerHTML = '';
+        slot.removeAttribute('title');
+        return;
+      }
+      const names = peers.map((p) => p.display_name).join(', ');
+      slot.title = `Editing: ${names}`;
+      slot.innerHTML = peers
+        .slice(0, 4)
+        .map(
+          (p) =>
+            `<span class="file-peer-dot" style="background:${esc(p.color)}" data-member-id="${esc(p.member_id)}"></span>`
+        )
+        .join('') + (peers.length > 4 ? `<span class="file-peer-more">+${peers.length - 4}</span>` : '');
+    });
+  }
+
   function renderAvatars() {
     const stack = document.getElementById('avatar-stack');
     if (!stack) return;
@@ -3137,7 +3192,7 @@ async function renderWorkspace(projectId) {
           .slice(0, 2)
           .toUpperCase();
         const file = state.files.find((f) => f.id === p.active_file_id)?.path || '';
-        return `<div class="avatar-pill" data-file-id="${esc(p.active_file_id || '')}" style="background:${esc(p.color)}" title="${esc(p.display_name)}${file ? ` — editing ${esc(file)}` : ''}">${esc(initials)}</div>`;
+        return `<div class="avatar-pill" data-member-id="${esc(p.member_id)}" data-color="${esc(p.color)}" data-file-id="${esc(p.active_file_id || '')}" data-file-path="${esc(file)}" style="background:${esc(p.color)}" title="${esc(p.display_name)}${file ? ` — editing ${esc(file)}` : ''}">${esc(initials)}</div>`;
       })
       .join('');
     stack.querySelectorAll('.avatar-pill').forEach((el) => {

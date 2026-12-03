@@ -635,6 +635,31 @@ input:focus, select:focus, textarea:focus {
   flex-shrink: 0;
 }
 
+.file-peer-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.file-peer-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  box-shadow: 0 0 0 1px var(--bg-panel);
+}
+
+.file-peer-more {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.file-item:hover .file-peer-dots {
+  display: none;
+}
+
 .file-item:hover .file-item-actions {
   display: flex;
 }
@@ -741,7 +766,7 @@ input:focus, select:focus, textarea:focus {
   margin-right: -1px;
 }
 
-.cm-ySelectionInfo {
+.editor-mount .cm-editor .cm-ySelectionInfo {
   position: absolute;
   top: -1.35em;
   left: -1px;
@@ -753,7 +778,12 @@ input:focus, select:focus, textarea:focus {
   color: #ffffff;
   white-space: nowrap;
   pointer-events: none;
+  opacity: 0.92;
   z-index: 20;
+}
+
+.editor-mount .cm-editor .cm-ySelectionCaret:hover > .cm-ySelectionInfo {
+  opacity: 1;
 }
 
 /* LaTeX syntax token classes */
