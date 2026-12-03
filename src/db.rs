@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -1251,6 +1251,21 @@ impl Database {
     ) -> Result<(FileEntry, i64), rusqlite::Error> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
+        let result =
+            Self::upsert_file_in(&tx, project_id, path, content, is_binary, mime_type, member_id)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn upsert_file_in(
+        tx: &Transaction<'_>,
+        project_id: &str,
+        path: &str,
+        content: Vec<u8>,
+        is_binary: bool,
+        mime_type: &str,
+        member_id: Option<&str>,
+    ) -> Result<(FileEntry, i64), rusqlite::Error> {
         let now = now_iso();
         let size_bytes = content.len() as i64;
 
@@ -1297,7 +1312,6 @@ impl Database {
             )?;
         }
 
-        tx.commit()?;
         Ok((
             FileEntry {
                 id: file_id,
@@ -1702,6 +1716,17 @@ impl Database {
     ) -> Result<SnapshotMeta, rusqlite::Error> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
+        let snapshot = Self::create_snapshot_in(&tx, project_id, label, author_name)?;
+        tx.commit()?;
+        Ok(snapshot)
+    }
+
+    fn create_snapshot_in(
+        tx: &Transaction<'_>,
+        project_id: &str,
+        label: &str,
+        author_name: &str,
+    ) -> Result<SnapshotMeta, rusqlite::Error> {
         let revision: i64 = tx.query_row(
             "SELECT revision FROM projects WHERE id = ?1",
             params![project_id],
@@ -1733,7 +1758,6 @@ impl Database {
             |row| row.get(0),
         )?;
 
-        tx.commit()?;
         Ok(SnapshotMeta {
             id: snap_id,
             project_id: project_id.to_string(),
@@ -2224,6 +2248,45 @@ impl Database {
             },
         )
         .optional()
+    }
+
+    /// Resolve and apply an unchanged proposal atomically with its pre-edit snapshot.
+    pub(crate) fn apply_ai_proposal(
+        &self,
+        proposal: &mut AiProposal,
+        snapshot_label: &str,
+        author: &str,
+        member_id: Option<&str>,
+        mime_type: &str,
+    ) -> Result<Option<(SnapshotMeta, FileEntry, i64)>, rusqlite::Error> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let now = now_iso();
+        let changed = tx.execute(
+            "UPDATE ai_proposals SET status = 'accepted', resolved_by = ?1, resolved_at = ?2
+             WHERE id = ?3 AND project_id = ?4 AND status = 'pending'
+               AND base_revision = (SELECT revision FROM projects WHERE id = ?4)",
+            params![author, now, proposal.id, proposal.project_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+
+        let snapshot = Self::create_snapshot_in(&tx, &proposal.project_id, snapshot_label, author)?;
+        let (file, revision) = Self::upsert_file_in(
+            &tx,
+            &proposal.project_id,
+            &proposal.file_path,
+            proposal.proposed_content.as_bytes().to_vec(),
+            false,
+            mime_type,
+            member_id,
+        )?;
+        tx.commit()?;
+        proposal.status = "accepted".to_string();
+        proposal.resolved_by = Some(author.to_string());
+        proposal.resolved_at = Some(now);
+        Ok(Some((snapshot, file, revision)))
     }
 
     pub fn resolve_ai_proposal(

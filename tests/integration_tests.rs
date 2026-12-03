@@ -5542,3 +5542,268 @@ async fn test_fast_pdf_last_good_page_count_preservation_and_20sec_synctex_consi
         "GET /api/projects/{{id}} must preserve last_good_page_count after a failed build"
     );
 }
+
+#[tokio::test]
+async fn test_ai_proposal_conflict_blocks_stale_accept_and_preserves_state() {
+    let srv = TestServer::start_in_memory().await;
+    let owner = Client::builder().cookie_store(true).build().unwrap();
+    let mcp_http = Client::new();
+
+    // 1. Create project & set initial main.tex
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({
+            "title": "Stale Proposal Conflict Guard",
+            "template": "minimal",
+            "owner_name": "Alice"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+    let original = "\\documentclass{article}\n\\begin{document}\nOriginal claim.\n\\end{document}\n";
+    let proposed = "\\documentclass{article}\n\\begin{document}\nRevised claim.\n\\end{document}\n";
+    let peer_edit = "\\documentclass{article}\n\\begin{document}\nPeer amended the claim.\n\\end{document}\n";
+
+    let put_orig = owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "main.tex", "content": original }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_orig.status(), StatusCode::CREATED);
+
+    // 2. Create scoped write MCP token & submit MRTR propose_edit
+    let tok_res: Value = owner
+        .post(srv.url(&format!("/api/projects/{}/mcp/tokens", project_id)))
+        .json(&json!({ "label": "Conflict Guard Bot", "scope": "write" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret = tok_res["secret"].as_str().unwrap().to_string();
+
+    let propose: Value = mcp_http
+        .post(srv.url(&format!("/api/projects/{}/mcp", project_id)))
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "prop-1",
+            "method": "tools/call",
+            "params": {
+                "name": "propose_edit",
+                "arguments": {
+                    "path": "main.tex",
+                    "title": "Revise claim",
+                    "proposed_content": proposed,
+                    "await_approval": true
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prop_id = propose["result"]["proposal_id"].as_str().unwrap().to_string();
+    let task_id = propose["result"]["task"]["taskId"].as_str().unwrap().to_string();
+    assert_eq!(propose["result"]["task"]["status"], "input_required");
+
+    // 3. Before concurrent edit, /diff reports is_stale = false
+    let diff_fresh: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/proposals/{}/diff", project_id, prop_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diff_fresh["is_stale"], false);
+    assert_eq!(
+        diff_fresh["current_revision"].as_i64(),
+        diff_fresh["proposal"]["base_revision"].as_i64()
+    );
+
+    let initial_snaps: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/snapshots", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let initial_snap_count = initial_snaps["snapshots"].as_array().unwrap().len();
+
+    // 4. Concurrent edit advances project revision
+    let put_peer = owner
+        .post(srv.url(&format!("/api/projects/{}/files", project_id)))
+        .json(&json!({ "path": "main.tex", "content": peer_edit }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_peer.status(), StatusCode::CREATED);
+
+    // 5. /diff now flags is_stale = true with updated current_revision
+    let diff_stale: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/proposals/{}/diff", project_id, prop_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diff_stale["is_stale"], true);
+    assert!(
+        diff_stale["current_revision"].as_i64().unwrap()
+            > diff_stale["proposal"]["base_revision"].as_i64().unwrap()
+    );
+
+    // 6. Browser REST accept must fail with 409 Conflict and leave doc, snapshots, proposal, task untouched
+    let rest_accept = owner
+        .post(srv.url(&format!(
+            "/api/projects/{}/proposals/{}/accept",
+            project_id, prop_id
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rest_accept.status(), StatusCode::CONFLICT);
+    let rest_body: Value = rest_accept.json().await.unwrap();
+    assert_eq!(rest_body["error"], "conflict");
+    assert!(
+        rest_body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Workspace changed")
+    );
+
+    // 7. MCP tasks/update accept must also fail with -32009 and preserve all state
+    let mcp_accept: Value = mcp_http
+        .post(srv.url(&format!("/api/projects/{}/mcp", project_id)))
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "upd-stale",
+            "method": "tasks/update",
+            "params": {
+                "taskId": task_id,
+                "inputResponses": {
+                    format!("approve_{}", prop_id): {
+                        "action": "accept",
+                        "content": { "decision": "accept" }
+                    }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_accept["error"]["code"], -32009);
+    assert!(
+        mcp_accept["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Workspace changed")
+    );
+
+    // Verify file content, snapshot count, and MRTR task state remain intact
+    let proj_state: Value = owner
+        .get(srv.url(&format!("/api/projects/{}", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let main_id = proj_state["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "main.tex")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let file_now: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/files/{}", project_id, main_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(file_now["content"].as_str().unwrap(), peer_edit);
+
+    let snaps_after_conflict: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/snapshots", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snaps_after_conflict["snapshots"].as_array().unwrap().len(),
+        initial_snap_count
+    );
+
+    let task_still_waiting: Value = mcp_http
+        .post(srv.url(&format!("/api/projects/{}/mcp", project_id)))
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "get-stale",
+            "method": "tasks/get",
+            "params": { "taskId": task_id }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(task_still_waiting["result"]["status"], "input_required");
+
+    // 8. Rejecting the stale proposal still succeeds cleanly and resolves the MRTR task
+    let reject_res = owner
+        .post(srv.url(&format!(
+            "/api/projects/{}/proposals/{}/reject",
+            project_id, prop_id
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_res.status(), StatusCode::OK);
+    let reject_body: Value = reject_res.json().await.unwrap();
+    assert_eq!(reject_body["proposal"]["status"], "rejected");
+
+    let task_after_reject: Value = mcp_http
+        .post(srv.url(&format!("/api/projects/{}/mcp", project_id)))
+        .bearer_auth(&secret)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "get-rejected",
+            "method": "tasks/get",
+            "params": { "taskId": task_id }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(task_after_reject["result"]["status"], "completed");
+    assert_eq!(
+        task_after_reject["result"]["result"]["structuredContent"]["status"],
+        "rejected"
+    );
+}

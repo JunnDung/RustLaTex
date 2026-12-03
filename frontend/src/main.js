@@ -411,6 +411,7 @@ async function renderWorkspace(projectId) {
     snapshots: boot.snapshots || [],
     chatMessages: boot.chat_messages || [],
     proposals: boot.proposals || [],
+    proposalFilter: 'all', // 'all' | 'pending' | 'history'
     mcpTokens: boot.mcp_tokens || [],
     mcpAudit: boot.mcp_audit || [],
     aiSubTab: 'proposals', // 'proposals' | 'copilot' | 'ocr' | 'feed'
@@ -2538,14 +2539,32 @@ async function renderWorkspace(projectId) {
       `;
 
       if (state.aiSubTab === 'proposals') {
+        const historyCount = state.proposals.length - pendingCount;
+        const filteredProposals = state.proposals.filter((p) => {
+          if (state.proposalFilter === 'pending') return p.status === 'pending';
+          if (state.proposalFilter === 'history') return p.status !== 'pending';
+          return true;
+        });
+        const filterHtml =
+          state.proposals.length > 0
+            ? `<div class="proposal-filters" role="tablist" aria-label="Filter proposals">
+                 <button type="button" class="proposal-filter-btn ${state.proposalFilter === 'all' ? 'active' : ''}" data-filter="all">All (${state.proposals.length})</button>
+                 <button type="button" class="proposal-filter-btn ${state.proposalFilter === 'pending' ? 'active' : ''}" data-filter="pending">Pending (${pendingCount})</button>
+                 <button type="button" class="proposal-filter-btn ${state.proposalFilter === 'history' ? 'active' : ''}" data-filter="history">History (${historyCount})</button>
+               </div>`
+            : '';
         const listHtml =
           state.proposals.length === 0
             ? `<div style="padding:12px;color:var(--text-muted);font-size:12px;background:var(--bg-elevated);border:1px dashed var(--border);border-radius:8px">
                  No AI proposals yet.<br/><br/>Connect an MCP agent (Claude Code, Cursor, Antigravity) using <strong>propose_edit</strong> or run a streaming Copilot task to review visual diffs safely before applying!
                </div>`
-            : state.proposals
-                .map(
-                  (p) => `
+            : filteredProposals.length === 0
+              ? `<div style="padding:10px;color:var(--text-muted);font-size:12px;background:var(--bg-elevated);border:1px dashed var(--border);border-radius:8px">
+                   No ${state.proposalFilter === 'pending' ? 'pending proposals' : 'resolved proposals yet'}.
+                 </div>`
+              : filteredProposals
+                  .map(
+                    (p) => `
               <div class="proposal-card ${esc(p.status)}">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
                   <strong style="font-size:12.2px">${esc(p.title)}</strong>
@@ -2553,14 +2572,21 @@ async function renderWorkspace(projectId) {
                 </div>
                 <div style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">${esc(p.file_path)} · ${esc(p.agent_name)}</div>
                 ${p.rationale ? `<div style="font-size:11.5px;color:var(--text-muted)">${esc(p.rationale)}</div>` : ''}
+                ${p.status !== 'pending' && p.resolved_by ? `<div class="proposal-resolution">${p.status === 'accepted' ? 'Accepted' : 'Rejected'} by ${esc(p.resolved_by)}</div>` : ''}
                 <div style="display:flex;gap:5px;margin-top:3px">
                   <button class="sm primary btn-review-prop" data-id="${esc(p.id)}" style="flex:1;justify-content:center">${esc(t('reviewDiff'))}</button>
                 </div>
               </div>
             `
-                )
-                .join('');
-        content.innerHTML = subTabsHtml + listHtml;
+                  )
+                  .join('');
+        content.innerHTML = subTabsHtml + filterHtml + listHtml;
+        content.querySelectorAll('.proposal-filter-btn').forEach((btn) => {
+          btn.onclick = () => {
+            state.proposalFilter = btn.dataset.filter;
+            renderSidebar();
+          };
+        });
         content.querySelectorAll('.btn-review-prop').forEach((btn) => {
           btn.onclick = () => openProposalDiffModal(btn.dataset.id);
         });
@@ -3508,6 +3534,9 @@ async function renderWorkspace(projectId) {
         `/api/projects/${encodeURIComponent(projectId)}/proposals/${encodeURIComponent(proposalId)}/diff`
       );
       const p = data.proposal;
+      const staleBannerText = data.is_stale
+        ? `Workspace changed since rev ${p.base_revision} (now rev ${data.current_revision}). Reject or request a fresh proposal before applying.`
+        : '';
       showModal(
         `🤖 AI Proposal: ${p.title}`,
         `
@@ -3522,6 +3551,7 @@ async function renderWorkspace(projectId) {
             <span style="color:var(--red);margin-left:6px">-${data.deletions}</span>
           </div>
         </div>
+        <div id="prop-stale-banner" class="proposal-stale-banner" style="${staleBannerText ? '' : 'display:none'}">${esc(staleBannerText)}</div>
         ${p.rationale ? `<div style="font-size:12.5px;color:var(--text-muted);background:var(--bg-panel);padding:8px 10px;border-radius:7px">${esc(p.rationale)}</div>` : ''}
         <div class="diff-file">
           <div class="diff-lines" style="max-height:46vh">
@@ -3571,6 +3601,11 @@ async function renderWorkspace(projectId) {
             renderSidebar();
             showToast('Accepted AI edit (snapshot saved automatically)!');
           } catch (err) {
+            const banner = document.getElementById('prop-stale-banner');
+            if (banner && /Workspace changed|already resolved/i.test(err.message || '')) {
+              banner.textContent = err.message;
+              banner.style.display = '';
+            }
             showToast(err.message);
           }
         };

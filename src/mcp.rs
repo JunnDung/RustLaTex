@@ -32,7 +32,7 @@ use crate::{
         resolve_citation_query,
     },
     build::{resolve_engine, run_isolated_compile},
-    db::{Member, now_iso},
+    db::{AiProposal, FileEntry, Member, now_iso},
     export::{
         analyze_manuscript_readiness, build_arxiv_package, count_latex_prose_words,
         readiness_summary_json,
@@ -380,6 +380,12 @@ pub async fn diff_proposal(
     let Some(prop) = state.db.get_ai_proposal(&project_id, &proposal_id)? else {
         return Err(ApiError::not_found("Proposal not found"));
     };
+    let current_revision = state
+        .db
+        .get_project(&project_id)?
+        .ok_or_else(|| ApiError::not_found("Project not found"))?
+        .revision;
+    let is_stale = prop.status == "pending" && prop.base_revision != current_revision;
     let current_text = state
         .db
         .get_file_by_path(&project_id, &prop.file_path)?
@@ -412,6 +418,8 @@ pub async fn diff_proposal(
 
     Ok(Json(json!({
         "proposal": prop,
+        "current_revision": current_revision,
+        "is_stale": is_stale,
         "additions": additions,
         "deletions": deletions,
         "lines": lines,
@@ -434,68 +442,41 @@ pub async fn accept_proposal(
         )));
     }
 
-    // Safety invariant: always snapshot before accepting an AI edit!
-    if let Ok(snap) = state.db.create_snapshot(
-        &project_id,
-        &format!("Before accepting AI edit: {}", prop.title),
-        &member.display_name,
-    ) {
-        state
-            .sync
-            .broadcast_project_event(
-                &project_id,
-                json!({
-                    "type": "snapshot_created",
-                    "snapshot": snap,
-                }),
-            )
-            .await;
-    }
-
-    let (_, mime) = detect_file_type(&prop.file_path, prop.proposed_content.as_bytes());
-    let (file, rev) = state.db.upsert_file(
-        &project_id,
-        &prop.file_path,
-        prop.proposed_content.into_bytes(),
-        false,
-        &mime,
-        Some(&member.id),
-    )?;
-    state.sync.invalidate_file(&project_id, &file.id).await;
-
-    let updated = state
-        .db
-        .resolve_ai_proposal(&project_id, &proposal_id, "accepted", &member.display_name)?
-        .ok_or_else(|| ApiError::conflict("Proposal already resolved"))?;
-
-    state
-        .sync
-        .broadcast_project_event(
-            &project_id,
-            json!({
-                "type": "file_changed",
-                "action": "upsert",
-                "file": file,
-                "revision": rev,
-            }),
-        )
-        .await;
-    state
-        .sync
-        .broadcast_project_event(
-            &project_id,
-            json!({
-                "type": "proposal_updated",
-                "proposal": updated,
-            }),
-        )
-        .await;
+    let label = format!("Before accepting AI edit: {}", prop.title);
+    let (updated, file, rev) =
+        apply_proposal(&state, prop, &label, &member.display_name, Some(&member.id)).await?;
 
     Ok(Json(json!({
         "proposal": updated,
         "file": file,
         "revision": rev,
     })))
+}
+
+async fn apply_proposal(
+    state: &AppState,
+    mut proposal: AiProposal,
+    label: &str,
+    author: &str,
+    member_id: Option<&str>,
+) -> Result<(AiProposal, FileEntry, i64), ApiError> {
+    let (_, mime) = detect_file_type(&proposal.file_path, proposal.proposed_content.as_bytes());
+    let (snapshot, file, rev) = state
+        .db
+        .apply_ai_proposal(&mut proposal, label, author, member_id, &mime)?
+        .ok_or_else(|| ApiError::conflict(
+            "Workspace changed or proposal was already resolved. Request a fresh proposal before applying.",
+        ))?;
+    let project_id = &proposal.project_id;
+    state.sync.invalidate_file(project_id, &file.id).await;
+    for event in [
+        json!({ "type": "snapshot_created", "snapshot": snapshot }),
+        json!({ "type": "file_changed", "action": "upsert", "file": file, "revision": rev }),
+        json!({ "type": "proposal_updated", "proposal": proposal }),
+    ] {
+        state.sync.broadcast_project_event(project_id, event).await;
+    }
+    Ok((proposal, file, rev))
 }
 
 pub async fn reject_proposal(
@@ -1127,62 +1108,24 @@ pub async fn mcp_endpoint(
                                     "Read-only token cannot accept a proposal via tasks/update",
                                 ));
                             }
-                            if let Ok(snap) = state.db.create_snapshot(
-                                &project_id,
-                                &format!("Before accepting AI edit (MCP task): {}", prop.title),
+                            let label =
+                                format!("Before accepting AI edit (MCP task): {}", prop.title);
+                            match apply_proposal(
+                                &state,
+                                prop,
+                                &label,
                                 &actor.name,
-                            ) {
-                                state
-                                    .sync
-                                    .broadcast_project_event(
-                                        &project_id,
-                                        json!({
-                                            "type": "snapshot_created",
-                                            "snapshot": snap,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                            let (_, mime) =
-                                detect_file_type(&prop.file_path, prop.proposed_content.as_bytes());
-                            let (file, rev) = state.db.upsert_file(
-                                &project_id,
-                                &prop.file_path,
-                                prop.proposed_content.into_bytes(),
-                                false,
-                                &mime,
                                 actor.member.as_ref().map(|m| m.id.as_str()),
-                            )?;
-                            state.sync.invalidate_file(&project_id, &file.id).await;
-                            let resolved_prop = state.db.resolve_ai_proposal(
-                                &project_id,
-                                pid,
-                                "accepted",
-                                &actor.name,
-                            )?;
-                            state
-                                .sync
-                                .broadcast_project_event(
-                                    &project_id,
-                                    json!({
-                                        "type": "file_changed",
-                                        "action": "upsert",
-                                        "file": file,
-                                        "revision": rev,
-                                    }),
-                                )
-                                .await;
-                            if let Some(updated_prop) = resolved_prop {
-                                state
-                                    .sync
-                                    .broadcast_project_event(
-                                        &project_id,
-                                        json!({
-                                            "type": "proposal_updated",
-                                            "proposal": updated_prop,
-                                        }),
-                                    )
-                                    .await;
+                            )
+                            .await
+                            {
+                                Ok(_) => {}
+                                Err(err) if err.status == StatusCode::CONFLICT => {
+                                    return Ok(rpc_err_response(
+                                        req.id, &negotiated_ver, -32009, err.message,
+                                    ));
+                                }
+                                Err(err) => return Err(err),
                             }
                             (
                                 "accepted".to_string(),
