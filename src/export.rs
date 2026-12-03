@@ -4,6 +4,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, header},
     response::{IntoResponse, Response},
 };
+use base64::Engine as _;
 use flate2::{Compression, write::GzEncoder};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -19,7 +20,7 @@ use crate::{
     AppState,
     archive::build_project_zip,
     auth::{ApiError, require_project_member},
-    bibtex::compute_bibliography_audit,
+    bibtex::{ParsedBibEntry, compute_bibliography_audit, parse_bibtex_entries},
     mcp::analyze_project_structure,
 };
 
@@ -30,8 +31,20 @@ static RE_IMG: LazyLock<Regex> =
 static RE_SECTION_WORD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\\(chapter|section|subsection)\*?\{([^}]+)\}").unwrap()
 });
-static RE_TODO: LazyLock<Regex> =
+static RE_TODO_COMMENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(TODO|FIXME|XXX|HACK)\b").unwrap());
+static RE_TODO_ACTIVE_UPPER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(TODO|FIXME|XXX|HACK)\b").unwrap());
+static RE_TODO_ACTIVE_CMD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\\(?:todo|fixme)\b").unwrap());
+static RE_TODO_MACRO_DEF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\\(?:(?:re)?newcommand\*?\s*\{\s*\\(?:todo|fixme)\b|def\s*\\(?:todo|fixme)\b)")
+        .unwrap()
+});
+static RE_INLINE_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\\label\{[^}]*\}").unwrap());
+static RE_MD_IMG_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^!\[([^\]]*)\]\(([^)]+)\)$").unwrap());
 static RE_MD_FMT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\\(textbf|textit|emph|texttt|underline)\{([^{}]*)\}").unwrap()
 });
@@ -89,6 +102,14 @@ pub struct TodoLeak {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ArxivPackagePreview {
+    pub packaged_files: Vec<String>,
+    pub inlined_inputs: Vec<String>,
+    pub excluded_junk: Vec<String>,
+    pub stripped_comment_lines: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ReadinessReport {
     pub project_id: String,
     pub project_title: String,
@@ -112,6 +133,7 @@ pub struct ReadinessReport {
     pub todo_leaks: Vec<TodoLeak>,
     pub section_words: Vec<SectionWordStat>,
     pub checks: Vec<ReadinessCheck>,
+    pub package_preview: ArxivPackagePreview,
 }
 
 fn venue_limits(venue: &str) -> (&'static str, usize, usize, usize) {
@@ -126,22 +148,87 @@ fn venue_limits(venue: &str) -> (&'static str, usize, usize, usize) {
     }
 }
 
-fn strip_comment_preserve_escaped(line: &str) -> &str {
+/// Splits a LaTeX line into `(active_code, optional_comment)` while preserving escaped `\%`
+/// and `%` characters inside `\url{...}`.
+fn split_comment_preserve_escaped(line: &str) -> (&str, Option<&str>) {
     let bytes = line.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'%' {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Protect literal `%` inside `\url{...}` (which uses verbatim catcodes in LaTeX)
+        if line[i..].starts_with("\\url{") {
+            i += 5;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'{' {
+                    depth += 1;
+                } else if bytes[i] == b'}' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'%' {
             let mut bs = 0usize;
-            let mut j = idx;
+            let mut j = i;
             while j > 0 && bytes[j - 1] == b'\\' {
                 bs += 1;
                 j -= 1;
             }
             if bs.is_multiple_of(2) {
-                return &line[..idx];
+                return (&line[..i], Some(&line[i..]));
             }
         }
+        i += 1;
     }
-    line
+    (line, None)
+}
+
+fn strip_comment_preserve_escaped(line: &str) -> &str {
+    split_comment_preserve_escaped(line).0
+}
+
+fn is_verbatim_open(active: &str) -> bool {
+    active.contains("\\begin{verbatim}")
+        || active.contains("\\begin{lstlisting}")
+        || active.contains("\\begin{minted}")
+}
+
+fn verbatim_close_end(line: &str) -> Option<usize> {
+    for tag in ["\\end{verbatim}", "\\end{lstlisting}", "\\end{minted}"] {
+        if let Some(pos) = line.find(tag) {
+            return Some(pos + tag.len());
+        }
+    }
+    None
+}
+
+fn is_verbatim_close(line: &str) -> bool {
+    verbatim_close_end(line).is_some()
+}
+
+/// Detects genuine TODO/FIXME/XXX/HACK leaks while avoiding false positives on normal
+/// lowercase/titlecase English prose (e.g. `"ad-hoc hack"` or `"Hack's law"`) or macro
+/// definitions (`\newcommand{\todo}`).
+pub fn line_has_todo_leak(raw: &str) -> bool {
+    let (active, comment) = split_comment_preserve_escaped(raw);
+    if let Some(c) = comment {
+        let ct = c.trim_start();
+        if !(ct.starts_with("%!TEX") || ct.starts_with("%!BIB")) && RE_TODO_COMMENT.is_match(c) {
+            return true;
+        }
+    }
+    if RE_TODO_ACTIVE_UPPER.is_match(active) {
+        return true;
+    }
+    if RE_TODO_ACTIVE_CMD.is_match(active) && !RE_TODO_MACRO_DEF.is_match(active) {
+        return true;
+    }
+    false
 }
 
 fn count_prose_words(s: &str) -> usize {
@@ -261,17 +348,98 @@ fn resolve_tex_input(
     None
 }
 
-fn resolve_asset_exists(raw: &str, known: &HashSet<String>) -> bool {
-    let norm = raw.trim().replace('\\', "/").trim_start_matches("./").to_string();
-    if known.contains(&norm) {
-        return true;
-    }
-    for ext in ["png", "jpg", "jpeg", "pdf", "eps", "svg", "webp"] {
-        if known.contains(&format!("{}.{}", norm, ext)) {
-            return true;
+/// Extracts directory prefixes declared via `\graphicspath{{figures/}{images/}}`.
+fn extract_graphicspaths(tex_map: &HashMap<String, String>) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut paths: Vec<&String> = tex_map.keys().collect();
+    paths.sort();
+
+    for p in paths {
+        let Some(content) = tex_map.get(p) else {
+            continue;
+        };
+        let mut in_verbatim = false;
+        for raw in content.lines() {
+            if in_verbatim {
+                if is_verbatim_close(raw) {
+                    in_verbatim = false;
+                }
+                continue;
+            }
+            let active = strip_comment_preserve_escaped(raw);
+            if is_verbatim_open(active) {
+                if !is_verbatim_close(raw) {
+                    in_verbatim = true;
+                }
+                continue;
+            }
+            if let Some(outer) = extract_braced(active, "\\graphicspath") {
+                let mut rest = outer.as_str();
+                while let Some(open) = rest.find('{') {
+                    let after_open = &rest[open + 1..];
+                    if let Some(close) = after_open.find('}') {
+                        let raw_dir = after_open[..close].trim().replace('\\', "/");
+                        let norm = raw_dir.trim_start_matches("./").trim_end_matches('/');
+                        let prefix = if norm.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}/", norm)
+                        };
+                        if !prefix.is_empty() && seen.insert(prefix.clone()) {
+                            dirs.push(prefix);
+                        }
+                        rest = &after_open[close + 1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
         }
     }
-    false
+    dirs
+}
+
+fn resolve_asset_path(
+    raw: &str,
+    known: &HashSet<String>,
+    graphicspaths: &[String],
+) -> Option<String> {
+    let norm = raw
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+    if norm.is_empty() {
+        return None;
+    }
+    let try_candidate = |candidate: &str| -> Option<String> {
+        if known.contains(candidate) {
+            return Some(candidate.to_string());
+        }
+        for ext in ["png", "jpg", "jpeg", "pdf", "eps", "svg", "webp", "gif"] {
+            let with_ext = format!("{}.{}", candidate, ext);
+            if known.contains(&with_ext) {
+                return Some(with_ext);
+            }
+        }
+        None
+    };
+
+    if let Some(found) = try_candidate(&norm) {
+        return Some(found);
+    }
+    for gp in graphicspaths {
+        let prefixed = format!("{}{}", gp, norm);
+        if let Some(found) = try_candidate(&prefixed) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_asset_exists(raw: &str, known: &HashSet<String>, graphicspaths: &[String]) -> bool {
+    resolve_asset_path(raw, known, graphicspaths).is_some()
 }
 
 /// Comprehensive pre-flight publication & arXiv readiness analyzer.
@@ -305,6 +473,7 @@ pub fn analyze_manuscript_readiness(
         .filter(|f| !f.meta.is_binary && f.meta.path.to_ascii_lowercase().ends_with(".tex"))
         .map(|f| (f.meta.path.clone(), String::from_utf8_lossy(&f.content).to_string()))
         .collect();
+    let graphicspaths = extract_graphicspaths(&tex_map);
 
     let mut missing_figures = Vec::new();
     let mut absolute_figure_paths = Vec::new();
@@ -327,6 +496,7 @@ pub fn analyze_manuscript_readiness(
         path: &str,
         tex_map: &HashMap<String, String>,
         known_paths: &HashSet<String>,
+        graphicspaths: &[String],
         stack: &mut HashSet<String>,
         ws: &mut WalkState,
     ) {
@@ -336,10 +506,27 @@ pub fn analyze_manuscript_readiness(
         ws.visited.insert(path.to_string());
         let has_doc = text.contains("\\begin{document}");
         let mut in_doc = !has_doc;
+        let mut in_verbatim = false;
+        let mut in_display_math = false;
 
         for (idx, raw) in text.lines().enumerate() {
             let line_no = idx + 1;
-            if RE_TODO.is_match(raw) && ws.todo_leaks.len() < 40 {
+            if in_verbatim {
+                if is_verbatim_close(raw) {
+                    in_verbatim = false;
+                }
+                continue;
+            }
+
+            let active = strip_comment_preserve_escaped(raw);
+            if is_verbatim_open(active) {
+                if !is_verbatim_close(raw) {
+                    in_verbatim = true;
+                }
+                continue;
+            }
+
+            if line_has_todo_leak(raw) && ws.todo_leaks.len() < 40 {
                 ws.todo_leaks.push(TodoLeak {
                     file: path.to_string(),
                     line: line_no,
@@ -347,7 +534,6 @@ pub fn analyze_manuscript_readiness(
                 });
             }
 
-            let active = strip_comment_preserve_escaped(raw);
             if !in_doc {
                 if active.contains("\\begin{document}") {
                     in_doc = true;
@@ -364,7 +550,14 @@ pub fn analyze_manuscript_readiness(
                 && !stack.contains(&target_path)
             {
                 stack.insert(target_path.clone());
-                walk_tex_file(&target_path, tex_map, known_paths, stack, ws);
+                walk_tex_file(
+                    &target_path,
+                    tex_map,
+                    known_paths,
+                    graphicspaths,
+                    stack,
+                    ws,
+                );
                 stack.remove(&target_path);
                 continue;
             }
@@ -395,9 +588,37 @@ pub fn analyze_manuscript_readiness(
                     || p.contains(":\\")
                 {
                     ws.absolute_figure_paths.push(p.clone());
-                } else if !resolve_asset_exists(&p, known_paths) {
+                } else if !resolve_asset_exists(&p, known_paths, graphicspaths) {
                     ws.missing_figures.push(p);
                 }
+            }
+
+            let trimmed = active.trim();
+            if trimmed.contains("\\begin{equation")
+                || trimmed.contains("\\begin{align")
+                || trimmed.contains("\\begin{gather")
+                || trimmed == "$$"
+                || trimmed.starts_with("\\[")
+            {
+                if !(trimmed.contains("\\end{equation")
+                    || trimmed.contains("\\end{align")
+                    || trimmed.contains("\\end{gather")
+                    || trimmed.contains("\\]"))
+                {
+                    in_display_math = true;
+                }
+                continue;
+            }
+            if in_display_math {
+                if trimmed.contains("\\end{equation")
+                    || trimmed.contains("\\end{align")
+                    || trimmed.contains("\\end{gather")
+                    || trimmed == "$$"
+                    || trimmed.contains("\\]")
+                {
+                    in_display_math = false;
+                }
+                continue;
             }
 
             if let Some(cap) = RE_SECTION_WORD.captures(active) {
@@ -429,7 +650,14 @@ pub fn analyze_manuscript_readiness(
     let mut stack = HashSet::new();
     if tex_map.contains_key(&project.main_file) {
         stack.insert(project.main_file.clone());
-        walk_tex_file(&project.main_file, &tex_map, &known_paths, &mut stack, &mut ws);
+        walk_tex_file(
+            &project.main_file,
+            &tex_map,
+            &known_paths,
+            &graphicspaths,
+            &mut stack,
+            &mut ws,
+        );
         stack.remove(&project.main_file);
         if let Some(prev) = ws.current_sec.take() {
             ws.section_words.push(prev);
@@ -446,12 +674,71 @@ pub fn analyze_manuscript_readiness(
     for path in remaining {
         ws.in_abstract = false;
         stack.insert(path.clone());
-        walk_tex_file(&path, &tex_map, &known_paths, &mut stack, &mut ws);
+        walk_tex_file(
+            &path,
+            &tex_map,
+            &known_paths,
+            &graphicspaths,
+            &mut stack,
+            &mut ws,
+        );
         stack.remove(&path);
         if let Some(prev) = ws.current_sec.take() {
             ws.section_words.push(prev);
         }
     }
+
+    // Build lightweight arXiv package manifest preview (reuses already-loaded project files)
+    let package_preview = {
+        let text_map_all: HashMap<String, String> = files
+            .iter()
+            .filter(|r| !r.meta.is_binary)
+            .map(|r| {
+                (
+                    r.meta.path.clone(),
+                    String::from_utf8_lossy(&r.content).to_string(),
+                )
+            })
+            .collect();
+        let (unstripped_flat, mut inlined) =
+            flatten_latex_source(&project.main_file, &text_map_all, false);
+        let inlined_set: HashSet<String> = inlined.iter().cloned().collect();
+        inlined.sort();
+        inlined.dedup();
+        let mut stripped_comment_lines = count_stripped_comment_lines(&unstripped_flat);
+
+        let main_stem_pdf = format!(
+            "{}.pdf",
+            project
+                .main_file
+                .strip_suffix(".tex")
+                .unwrap_or(&project.main_file)
+        );
+        let mut packaged_files = vec![project.main_file.clone()];
+        let mut excluded_junk = Vec::new();
+        for r in &files {
+            if r.meta.path == project.main_file || inlined_set.contains(&r.meta.path) {
+                continue;
+            }
+            if is_arxiv_junk(&r.meta.path) || r.meta.path == main_stem_pdf {
+                excluded_junk.push(r.meta.path.clone());
+                continue;
+            }
+            if !r.meta.is_binary && r.meta.path.to_ascii_lowercase().ends_with(".tex") {
+                stripped_comment_lines +=
+                    count_stripped_comment_lines(&String::from_utf8_lossy(&r.content));
+            }
+            packaged_files.push(r.meta.path.clone());
+        }
+        packaged_files.sort();
+        excluded_junk.sort();
+        ArxivPackagePreview {
+            packaged_files,
+            inlined_inputs: inlined,
+            excluded_junk,
+            stripped_comment_lines,
+        }
+    };
 
     missing_figures.extend(ws.missing_figures);
     absolute_figure_paths.extend(ws.absolute_figure_paths);
@@ -662,6 +949,7 @@ pub fn analyze_manuscript_readiness(
         todo_leaks,
         section_words,
         checks,
+        package_preview,
     })
 }
 
@@ -683,40 +971,81 @@ pub async fn get_readiness_report(
 
 // ---------------- Flattening, Comment Stripping & arXiv Packager ----------------
 
-/// Strips TeX comments while preserving escaped `\%`, `%!TEX`/`%!BIB` magic directives,
-/// and verbatim/code environments (`verbatim`, `lstlisting`, `minted`).
-pub fn strip_latex_comments(source: &str) -> String {
-    let mut out = Vec::new();
+/// Counts how many lines have full-line or inline comments stripped by `strip_latex_comments`.
+fn count_stripped_comment_lines(source: &str) -> usize {
+    let mut stripped = 0usize;
     let mut in_verbatim = false;
     for line in source.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.contains("\\begin{verbatim}")
-            || trimmed.contains("\\begin{lstlisting}")
-            || trimmed.contains("\\begin{minted}")
-        {
-            in_verbatim = true;
-            out.push(line.to_string());
-            continue;
-        }
         if in_verbatim {
-            out.push(line.to_string());
-            if trimmed.contains("\\end{verbatim}")
-                || trimmed.contains("\\end{lstlisting}")
-                || trimmed.contains("\\end{minted}")
-            {
+            if is_verbatim_close(line) {
                 in_verbatim = false;
             }
             continue;
         }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("%!TEX") || trimmed.starts_with("%!BIB") {
+            continue;
+        }
+        if trimmed.starts_with('%') {
+            stripped += 1;
+            continue;
+        }
+        let (active, comment) = split_comment_preserve_escaped(line);
+        if is_verbatim_open(active) {
+            if let Some(close_end) = verbatim_close_end(line) {
+                if split_comment_preserve_escaped(&line[close_end..]).1.is_some() {
+                    stripped += 1;
+                }
+            } else {
+                in_verbatim = true;
+            }
+            continue;
+        }
+        if comment.is_some() {
+            stripped += 1;
+        }
+    }
+    stripped
+}
+
+/// Strips TeX comments while preserving escaped `\%`, `%` inside `\url{...}`,
+/// `%!TEX`/`%!BIB` magic directives, and verbatim/code environments (`verbatim`, `lstlisting`, `minted`).
+/// Full-line comments (including commented-out `% \begin{verbatim}`) are dropped before verbatim detection.
+pub fn strip_latex_comments(source: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_verbatim = false;
+    for line in source.lines() {
+        if in_verbatim {
+            out.push(line.to_string());
+            if is_verbatim_close(line) {
+                in_verbatim = false;
+            }
+            continue;
+        }
+        let trimmed = line.trim_start();
         if trimmed.starts_with("%!TEX") || trimmed.starts_with("%!BIB") {
             out.push(line.to_string());
             continue;
         }
         if trimmed.starts_with('%') {
-            // Drop full-line comments cleanly to avoid leaking private notes on arXiv
+            // Drop full-line comments cleanly before verbatim checks so `% \begin{verbatim}` never leaks
             continue;
         }
-        let cleaned = strip_comment_preserve_escaped(line).trim_end();
+        let active = strip_comment_preserve_escaped(line);
+        if is_verbatim_open(active) {
+            if let Some(close_end) = verbatim_close_end(line) {
+                // Single-line verbatim environment: preserve verbatim body (including `%`)
+                // and strip any comment after `\end{...}`
+                let tail = strip_comment_preserve_escaped(&line[close_end..]);
+                let combined = format!("{}{}", &line[..close_end], tail);
+                out.push(combined.trim_end().to_string());
+            } else {
+                in_verbatim = true;
+                out.push(line.to_string());
+            }
+            continue;
+        }
+        let cleaned = active.trim_end();
         out.push(cleaned.to_string());
     }
     let mut joined = out.join("\n");
@@ -754,17 +1083,64 @@ fn flatten_recursive(
         return String::new();
     };
     let mut out = Vec::new();
+    let mut in_verbatim = false;
     for line in content.lines() {
-        let active = strip_comment_preserve_escaped(line);
-        if let Some(cap) = RE_INPUT.captures(active)
-            && let Some(target_path) = resolve_tex_input(path, &cap[1], files)
-            && !stack.contains(&target_path)
-        {
-            stack.insert(target_path.clone());
-            included.push(target_path.clone());
-            out.push(flatten_recursive(&target_path, files, stack, included));
-            stack.remove(&target_path);
+        if in_verbatim {
+            out.push(line.to_string());
+            if is_verbatim_close(line) {
+                in_verbatim = false;
+            }
             continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('%') {
+            out.push(line.to_string());
+            continue;
+        }
+        let (active, comment) = split_comment_preserve_escaped(line);
+        if is_verbatim_open(active) {
+            if !is_verbatim_close(line) {
+                in_verbatim = true;
+            }
+            out.push(line.to_string());
+            continue;
+        }
+
+        if RE_INPUT.is_match(active) {
+            let mut replaced = String::new();
+            let mut last = 0usize;
+            let mut any_expanded = false;
+            for cap in RE_INPUT.captures_iter(active) {
+                let m = cap.get(0).unwrap();
+                if let Some(target_path) = resolve_tex_input(path, &cap[1], files)
+                    && !stack.contains(&target_path)
+                {
+                    replaced.push_str(&active[last..m.start()]);
+                    stack.insert(target_path.clone());
+                    included.push(target_path.clone());
+                    let inner = flatten_recursive(&target_path, files, stack, included);
+                    replaced.push_str(&inner);
+                    stack.remove(&target_path);
+                    last = m.end();
+                    any_expanded = true;
+                }
+            }
+            if any_expanded {
+                replaced.push_str(&active[last..]);
+                if let Some(c) = comment {
+                    // Keep trailing comment only when non-empty surrounding text exists;
+                    // standalone `\input{foo} % note` preserves the note on its own line so
+                    // strip_comments=false keeps it while strip_comments=true drops it cleanly.
+                    if replaced.trim().is_empty() {
+                        replaced.push_str(c);
+                    } else {
+                        replaced.push('\n');
+                        replaced.push_str(c);
+                    }
+                }
+                out.push(replaced);
+                continue;
+            }
         }
         out.push(line.to_string());
     }
@@ -999,8 +1375,8 @@ pub async fn export_arxiv_archive(
 
 // ---------------- Clean LaTeX -> Markdown & Standalone HTML Exporters ----------------
 
-fn convert_inline_tex_to_md(raw: &str) -> String {
-    let mut s = raw.to_string();
+fn convert_inline_prose_to_md(raw: &str) -> String {
+    let mut s = RE_INLINE_LABEL.replace_all(raw, "").to_string();
     for _ in 0..3 {
         let next = RE_MD_FMT
             .replace_all(&s, |c: &regex::Captures| match &c[1] {
@@ -1026,6 +1402,142 @@ fn convert_inline_tex_to_md(raw: &str) -> String {
         .replace("\\_", "_")
         .replace("~", " ");
     s
+}
+
+/// Converts inline LaTeX formatting to Markdown while leaving `$...$` inline math spans untouched
+/// so TeX sequences like `\%` and `\_` inside math are never corrupted.
+fn convert_inline_tex_to_md(raw: &str) -> String {
+    let mut result = String::with_capacity(raw.len() + 8);
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+
+    let is_unescaped_dollar = |idx: usize| -> bool {
+        if bytes[idx] != b'$' {
+            return false;
+        }
+        let mut bs = 0usize;
+        let mut j = idx;
+        while j > 0 && bytes[j - 1] == b'\\' {
+            bs += 1;
+            j -= 1;
+        }
+        bs.is_multiple_of(2)
+    };
+
+    while i < bytes.len() {
+        if is_unescaped_dollar(i) {
+            // Find matching unescaped closing `$`
+            let mut end = None;
+            let mut k = i + 1;
+            while k < bytes.len() {
+                if is_unescaped_dollar(k) {
+                    end = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            if let Some(end_idx) = end
+                && end_idx > i + 1
+            {
+                result.push_str(&convert_inline_prose_to_md(&raw[seg_start..i]));
+                result.push_str(&raw[i..=end_idx]);
+                i = end_idx + 1;
+                seg_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if seg_start < raw.len() {
+        result.push_str(&convert_inline_prose_to_md(&raw[seg_start..]));
+    }
+    result
+}
+
+/// Splits a LaTeX tabular row on unescaped `&` column separators while preserving `\&`.
+fn split_unescaped_ampersands(row: &str) -> Vec<&str> {
+    let bytes = row.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'&' {
+            let mut bs = 0usize;
+            let mut j = idx;
+            while j > 0 && bytes[j - 1] == b'\\' {
+                bs += 1;
+                j -= 1;
+            }
+            if bs.is_multiple_of(2) {
+                parts.push(&row[start..idx]);
+                start = idx + 1;
+            }
+        }
+    }
+    parts.push(&row[start..]);
+    parts
+}
+
+/// Strips trailing LaTeX tabular row breaks (`\\`, `\\[4pt]`) and inline rules (`\hline`, `\midrule`, `\bottomrule`, `\toprule`, `\cline{...}`).
+fn strip_tabular_row_suffix(line: &str) -> &str {
+    let mut s = line.trim();
+    loop {
+        let prev = s;
+        for rule in ["\\hline", "\\midrule", "\\bottomrule", "\\toprule"] {
+            if let Some(rest) = s.strip_suffix(rule) {
+                s = rest.trim_end();
+            }
+        }
+        if let Some(idx) = s.rfind("\\cline{")
+            && s.ends_with('}')
+        {
+            s = s[..idx].trim_end();
+        }
+        if let Some(idx) = s.rfind("\\\\") {
+            let after = s[idx + 2..].trim();
+            if after.is_empty() || (after.starts_with('[') && after.ends_with(']')) {
+                s = s[..idx].trim_end();
+            }
+        }
+        if s == prev {
+            break;
+        }
+    }
+    s
+}
+
+fn clean_bib_field_value(raw: &str) -> String {
+    raw.replace(['{', '}'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_bib_reference_md(entry: &ParsedBibEntry) -> String {
+    let get = |name: &str| -> Option<String> {
+        entry
+            .fields
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| clean_bib_field_value(v))
+            .filter(|v| !v.is_empty())
+    };
+    let author = get("author").unwrap_or_else(|| "Unknown".to_string());
+    let year = get("year");
+    let title = get("title").unwrap_or_else(|| entry.key.clone());
+    let venue = get("booktitle")
+        .or_else(|| get("journal"))
+        .or_else(|| get("publisher"));
+
+    let mut line = format!("- **[{}]** {}", entry.key, author);
+    if let Some(yr) = year {
+        line.push_str(&format!(" ({})", yr));
+    }
+    line.push_str(&format!(". *{}*.", title));
+    if let Some(v) = venue {
+        line.push_str(&format!(" {}.", v));
+    }
+    line
 }
 
 fn extract_braced(s: &str, cmd: &str) -> Option<String> {
@@ -1073,6 +1585,15 @@ fn extract_optional_bracket(s: &str, env_cmd: &str) -> Option<String> {
 
 /// Converts a multi-file LaTeX manuscript into clean GitHub-Flavored Markdown preserving `$...$` and `$$...$$` math.
 pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
+    convert_latex_to_markdown_with_context(flattened_tex, &HashSet::new(), &[], &[])
+}
+
+fn convert_latex_to_markdown_with_context(
+    flattened_tex: &str,
+    known_paths: &HashSet<String>,
+    graphicspaths: &[String],
+    bib_entries: &[ParsedBibEntry],
+) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut title = String::new();
     let mut author = String::new();
@@ -1081,13 +1602,64 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
     let mut in_align = false;
     let mut in_code = false;
     let mut in_abstract = false;
+    let mut in_tabular = false;
     let mut table_row_idx = 0usize;
+    let mut cited_order: Vec<String> = Vec::new();
+    let mut cited_seen: HashSet<String> = HashSet::new();
+    let mut emitted_references = false;
+
+    let bib_map: HashMap<String, &ParsedBibEntry> = bib_entries
+        .iter()
+        .map(|e| (e.key.clone(), e))
+        .collect();
 
     let close_table = |table_row_idx: &mut usize| {
         *table_row_idx = 0;
     };
 
+    let record_citations = |text: &str, cited_order: &mut Vec<String>, cited_seen: &mut HashSet<String>| {
+        for cap in RE_MD_CITE.captures_iter(text) {
+            for key in cap[1].split(',').map(str::trim).filter(|k| !k.is_empty()) {
+                if cited_seen.insert(key.to_string()) {
+                    cited_order.push(key.to_string());
+                }
+            }
+        }
+    };
+
+    let emit_references_section = |out: &mut Vec<String>,
+                                   cited_order: &[String],
+                                   bib_map: &HashMap<String, &ParsedBibEntry>,
+                                   emitted: &mut bool| {
+        if *emitted || bib_map.is_empty() {
+            return;
+        }
+        let resolved: Vec<&ParsedBibEntry> = cited_order
+            .iter()
+            .filter_map(|k| bib_map.get(k).copied())
+            .collect();
+        if resolved.is_empty() {
+            return;
+        }
+        *emitted = true;
+        out.push("\n## References\n".to_string());
+        for entry in resolved {
+            out.push(format_bib_reference_md(entry));
+        }
+        out.push(String::new());
+    };
+
     for raw in flattened_tex.lines() {
+        if in_code {
+            if is_verbatim_close(raw) {
+                in_code = false;
+                out.push("```\n".to_string());
+            } else {
+                out.push(raw.to_string());
+            }
+            continue;
+        }
+
         let active = strip_comment_preserve_escaped(raw);
         let t = active.trim();
 
@@ -1119,35 +1691,48 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
             continue;
         }
 
-        if t.contains("\\begin{verbatim}") || t.contains("\\begin{lstlisting}") || t.contains("\\begin{minted}") {
+        if is_verbatim_open(t) {
             close_table(&mut table_row_idx);
-            in_code = true;
-            out.push("```".to_string());
-            continue;
-        }
-        if t.contains("\\end{verbatim}") || t.contains("\\end{lstlisting}") || t.contains("\\end{minted}") {
-            in_code = false;
-            out.push("```\n".to_string());
-            continue;
-        }
-        if in_code {
-            out.push(raw.to_string());
+            if is_verbatim_close(t) {
+                out.push("```".to_string());
+                out.push(t.to_string());
+                out.push("```\n".to_string());
+            } else {
+                in_code = true;
+                out.push("```".to_string());
+            }
             continue;
         }
 
-        // Single-line \[ ... \] display math
+        // Single-line $$ ... $$ display math
+        if let Some(inner) = t
+            .strip_prefix("$$")
+            .and_then(|rest| rest.strip_suffix("$$"))
+            && !inner.trim().is_empty()
+        {
+            close_table(&mut table_row_idx);
+            let clean_inner = RE_INLINE_LABEL.replace_all(inner, "");
+            out.push("$$".to_string());
+            out.push(clean_inner.trim().to_string());
+            out.push("$$\n".to_string());
+            continue;
+        }
+
+        // Single-line or multi-line \[ ... \] display math
         if let Some(rest) = t.strip_prefix("\\[") {
             close_table(&mut table_row_idx);
             if let Some(inner) = rest.strip_suffix("\\]") {
+                let clean_inner = RE_INLINE_LABEL.replace_all(inner, "");
                 out.push("$$".to_string());
-                out.push(inner.trim().to_string());
+                out.push(clean_inner.trim().to_string());
                 out.push("$$\n".to_string());
             } else {
                 in_math = true;
                 in_align = false;
                 out.push("$$".to_string());
-                if !rest.trim().is_empty() {
-                    out.push(rest.trim().to_string());
+                let clean_rest = RE_INLINE_LABEL.replace_all(rest, "");
+                if !clean_rest.trim().is_empty() {
+                    out.push(clean_rest.trim().to_string());
                 }
             }
             continue;
@@ -1169,7 +1754,8 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
                 if let Some(start_brace) = t.find('}')
                     && start_brace < end_pos
                 {
-                    let inner = t[start_brace + 1..end_pos].trim();
+                    let inner = RE_INLINE_LABEL.replace_all(&t[start_brace + 1..end_pos], "");
+                    let inner = inner.trim();
                     out.push("$$".to_string());
                     if is_align {
                         out.push("\\begin{aligned}".to_string());
@@ -1200,25 +1786,48 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
             continue;
         }
         if in_math {
-            if !t.starts_with("\\label{") {
-                out.push(t.to_string());
+            let cleaned = RE_INLINE_LABEL.replace_all(t, "");
+            let cleaned = cleaned.trim();
+            if !cleaned.is_empty() {
+                out.push(cleaned.to_string());
             }
             continue;
         }
 
-        if t.contains("\\begin{abstract}") {
+        if let Some(abs_start) = t.find("\\begin{abstract}") {
             close_table(&mut table_row_idx);
-            in_abstract = true;
             out.push("> **Abstract.**".to_string());
+            let after = &t[abs_start + "\\begin{abstract}".len()..];
+            if let Some(abs_end) = after.find("\\end{abstract}") {
+                let body = after[..abs_end].trim();
+                if !body.is_empty() {
+                    record_citations(body, &mut cited_order, &mut cited_seen);
+                    out.push(format!("> {}", convert_inline_tex_to_md(body)));
+                }
+                out.push(String::new());
+            } else {
+                in_abstract = true;
+                let body = after.trim();
+                if !body.is_empty() {
+                    record_citations(body, &mut cited_order, &mut cited_seen);
+                    out.push(format!("> {}", convert_inline_tex_to_md(body)));
+                }
+            }
             continue;
         }
-        if t.contains("\\end{abstract}") {
+        if let Some(abs_end) = t.find("\\end{abstract}") {
+            let before = t[..abs_end].trim();
+            if !before.is_empty() {
+                record_citations(before, &mut cited_order, &mut cited_seen);
+                out.push(format!("> {}", convert_inline_tex_to_md(before)));
+            }
             in_abstract = false;
             out.push(String::new());
             continue;
         }
         if in_abstract {
             if !t.is_empty() {
+                record_citations(t, &mut cited_order, &mut cited_seen);
                 out.push(format!("> {}", convert_inline_tex_to_md(t)));
             }
             continue;
@@ -1257,14 +1866,17 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
 
         // Algorithmic pseudocode directives
         if let Some(rest) = t.strip_prefix("\\Require") {
+            record_citations(rest, &mut cited_order, &mut cited_seen);
             out.push(format!("- **Require:** {}", convert_inline_tex_to_md(rest.trim())));
             continue;
         }
         if let Some(rest) = t.strip_prefix("\\Ensure") {
+            record_citations(rest, &mut cited_order, &mut cited_seen);
             out.push(format!("- **Ensure:** {}", convert_inline_tex_to_md(rest.trim())));
             continue;
         }
         if let Some(rest) = t.strip_prefix("\\State") {
+            record_citations(rest, &mut cited_order, &mut cited_seen);
             out.push(format!("- {}", convert_inline_tex_to_md(rest.trim())));
             continue;
         }
@@ -1294,19 +1906,34 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
 
         if let Some(cap) = RE_IMG.captures(t) {
             close_table(&mut table_row_idx);
-            let path = cap[1].trim();
-            out.push(format!("![Figure]({})", path));
+            let raw_path = cap[1].trim();
+            let resolved = resolve_asset_path(raw_path, known_paths, graphicspaths)
+                .unwrap_or_else(|| raw_path.to_string());
+            out.push(format!("![Figure]({})", resolved));
             continue;
         }
 
         if let Some(rest) = t.strip_prefix("\\item") {
             close_table(&mut table_row_idx);
+            record_citations(rest, &mut cited_order, &mut cited_seen);
             out.push(format!("- {}", convert_inline_tex_to_md(rest.trim())));
             continue;
         }
 
-        if t.starts_with("\\begin{tabular") || t.starts_with("\\end{tabular") || t.starts_with("\\end{table") {
+        if t.starts_with("\\begin{tabular") || t.starts_with("\\begin{longtable") {
             close_table(&mut table_row_idx);
+            in_tabular = true;
+            continue;
+        }
+        if t.starts_with("\\end{tabular") || t.starts_with("\\end{longtable") || t.starts_with("\\end{table") {
+            close_table(&mut table_row_idx);
+            in_tabular = false;
+            continue;
+        }
+
+        if t.starts_with("\\bibliography{") || t.starts_with("\\printbibliography") {
+            close_table(&mut table_row_idx);
+            emit_references_section(&mut out, &cited_order, &bib_map, &mut emitted_references);
             continue;
         }
 
@@ -1315,44 +1942,56 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
             || t.starts_with("\\label{")
             || t.starts_with("\\centering")
             || t.starts_with("\\bibliographystyle")
-            || t.starts_with("\\bibliography")
             || t.starts_with("\\tableofcontents")
             || t.starts_with("\\toprule")
             || t.starts_with("\\midrule")
             || t.starts_with("\\bottomrule")
             || t.starts_with("\\hline")
+            || t.starts_with("\\cline")
+            || t.starts_with("\\cmidrule")
         {
             continue;
         }
 
         if let Some(cap) = extract_braced(t, "\\caption") {
             close_table(&mut table_row_idx);
+            record_citations(&cap, &mut cited_order, &mut cited_seen);
             out.push(format!("*{}*\n", convert_inline_tex_to_md(&cap)));
             continue;
         }
 
-        if t.contains('&') && t.ends_with("\\\\") {
-            let cells: Vec<String> = t
-                .trim_end_matches("\\\\")
-                .split('&')
-                .map(|c| convert_inline_tex_to_md(c.trim()))
-                .collect();
-            out.push(format!("| {} |", cells.join(" | ")));
-            if table_row_idx == 0 {
-                let sep: Vec<&str> = cells.iter().map(|_| "---").collect();
-                out.push(format!("| {} |", sep.join(" | ")));
+        if in_tabular {
+            let row_body = strip_tabular_row_suffix(t);
+            let raw_cells = split_unescaped_ampersands(row_body);
+            if raw_cells.len() >= 2 {
+                record_citations(row_body, &mut cited_order, &mut cited_seen);
+                let cells: Vec<String> = raw_cells
+                    .into_iter()
+                    .map(|c| convert_inline_tex_to_md(c.trim()).replace('|', "\\|"))
+                    .collect();
+                out.push(format!("| {} |", cells.join(" | ")));
+                if table_row_idx == 0 {
+                    let sep: Vec<&str> = cells.iter().map(|_| "---").collect();
+                    out.push(format!("| {} |", sep.join(" | ")));
+                }
+                table_row_idx += 1;
+                continue;
             }
-            table_row_idx += 1;
-            continue;
         }
 
         close_table(&mut table_row_idx);
         if t.is_empty() {
             out.push(String::new());
         } else {
-            out.push(convert_inline_tex_to_md(t));
+            record_citations(t, &mut cited_order, &mut cited_seen);
+            let converted = convert_inline_tex_to_md(t);
+            if !converted.trim().is_empty() {
+                out.push(converted);
+            }
         }
     }
+
+    emit_references_section(&mut out, &cited_order, &bib_map, &mut emitted_references);
 
     // Collapse runs of >1 blank line for crisp GFM output
     let mut compact: Vec<String> = Vec::with_capacity(out.len());
@@ -1368,6 +2007,17 @@ pub fn convert_latex_to_markdown(flattened_tex: &str) -> String {
     format!("{}\n", compact.join("\n").trim())
 }
 
+fn collect_project_bib_entries(records: &[crate::db::FileRecord]) -> Vec<ParsedBibEntry> {
+    let mut entries = Vec::new();
+    for r in records {
+        if !r.meta.is_binary && r.meta.path.to_ascii_lowercase().ends_with(".bib") {
+            let text = String::from_utf8_lossy(&r.content);
+            entries.extend(parse_bibtex_entries(&text));
+        }
+    }
+    entries
+}
+
 pub async fn export_markdown(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1380,6 +2030,7 @@ pub async fn export_markdown(
         .get_project(&project_id)?
         .ok_or_else(|| ApiError::not_found("Project not found"))?;
     let records = state.db.list_files_with_content(&project_id)?;
+    let known_paths: HashSet<String> = records.iter().map(|r| r.meta.path.clone()).collect();
     let text_map: HashMap<String, String> = records
         .iter()
         .filter(|r| !r.meta.is_binary)
@@ -1390,8 +2041,10 @@ pub async fn export_markdown(
             )
         })
         .collect();
+    let graphicspaths = extract_graphicspaths(&text_map);
+    let bib_entries = collect_project_bib_entries(&records);
     let (flat, _) = flatten_latex_source(&project.main_file, &text_map, true);
-    let md = convert_latex_to_markdown(&flat);
+    let md = convert_latex_to_markdown_with_context(&flat, &known_paths, &graphicspaths, &bib_entries);
     let filename = format!("{}.md", slugify_title(&project.title));
 
     let mut resp = Response::new(axum::body::Body::from(md));
@@ -1466,18 +2119,40 @@ fn is_md_table_separator(line: &str) -> bool {
             .all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':'))
 }
 
-fn parse_md_table_cells(line: &str) -> Vec<&str> {
+fn parse_md_table_cells(line: &str) -> Vec<String> {
     let t = line.trim();
     let inner = t
         .strip_prefix('|')
         .unwrap_or(t)
         .strip_suffix('|')
         .unwrap_or(t);
-    inner.split('|').map(str::trim).collect()
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            chars.next();
+            cur.push('|');
+        } else if ch == '|' {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells
 }
 
 /// Converts exported GitHub-Flavored Markdown into clean, semantic standalone HTML.
 pub fn render_markdown_to_html(md: &str) -> String {
+    render_markdown_to_html_with_images(md, &|src| src.to_string())
+}
+
+fn render_markdown_to_html_with_images(
+    md: &str,
+    resolve_img: &dyn Fn(&str) -> String,
+) -> String {
     let mut body = String::new();
     let lines: Vec<&str> = md.lines().collect();
     let mut i = 0usize;
@@ -1520,6 +2195,37 @@ pub fn render_markdown_to_html(md: &str) -> String {
             body.push_str(&format!(
                 "<div class=\"math-block\">$$\n{}\n$$</div>\n",
                 math_lines.join("\n")
+            ));
+            continue;
+        }
+
+        // Standalone Markdown image lines ![alt](src) with optional following *caption*
+        if let Some(cap) = RE_MD_IMG_LINE.captures(trimmed) {
+            let alt = cap[1].trim();
+            let raw_src = cap[2].trim();
+            let resolved_src = resolve_img(raw_src);
+            i += 1;
+            let mut caption_html = String::new();
+            if i < lines.len() {
+                let next_t = lines[i].trim();
+                if next_t.len() > 2
+                    && next_t.starts_with('*')
+                    && next_t.ends_with('*')
+                    && !next_t.starts_with("**")
+                {
+                    let inner_cap = &next_t[1..next_t.len() - 1];
+                    caption_html = format!(
+                        "\n  <figcaption>{}</figcaption>",
+                        render_inline_md_to_html(inner_cap)
+                    );
+                    i += 1;
+                }
+            }
+            body.push_str(&format!(
+                "<figure>\n  <img src=\"{}\" alt=\"{}\" />{}\n</figure>\n",
+                html_escape(&resolved_src),
+                html_escape(alt),
+                caption_html
             ));
             continue;
         }
@@ -1598,7 +2304,7 @@ pub fn render_markdown_to_html(md: &str) -> String {
                     let headers = parse_md_table_cells(table_lines[0]);
                     body.push_str("  <thead><tr>");
                     for cell in headers {
-                        body.push_str(&format!("<th>{}</th>", render_inline_md_to_html(cell)));
+                        body.push_str(&format!("<th>{}</th>", render_inline_md_to_html(&cell)));
                     }
                     body.push_str("</tr></thead>\n  <tbody>\n");
                     for row in &table_lines[2..] {
@@ -1607,7 +2313,7 @@ pub fn render_markdown_to_html(md: &str) -> String {
                         }
                         body.push_str("    <tr>");
                         for cell in parse_md_table_cells(row) {
-                            body.push_str(&format!("<td>{}</td>", render_inline_md_to_html(cell)));
+                            body.push_str(&format!("<td>{}</td>", render_inline_md_to_html(&cell)));
                         }
                         body.push_str("</tr>\n");
                     }
@@ -1617,7 +2323,7 @@ pub fn render_markdown_to_html(md: &str) -> String {
                     for row in &table_lines {
                         body.push_str("    <tr>");
                         for cell in parse_md_table_cells(row) {
-                            body.push_str(&format!("<td>{}</td>", render_inline_md_to_html(cell)));
+                            body.push_str(&format!("<td>{}</td>", render_inline_md_to_html(&cell)));
                         }
                         body.push_str("</tr>\n");
                     }
@@ -1636,6 +2342,41 @@ pub fn render_markdown_to_html(md: &str) -> String {
     body
 }
 
+const MAX_INLINE_HTML_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+fn inline_image_data_uri(
+    raw_src: &str,
+    records_by_path: &HashMap<String, &[u8]>,
+    known_paths: &HashSet<String>,
+    graphicspaths: &[String],
+) -> String {
+    let Some(resolved) = resolve_asset_path(raw_src, known_paths, graphicspaths) else {
+        return raw_src.to_string();
+    };
+    let Some(&bytes) = records_by_path.get(&resolved) else {
+        return resolved;
+    };
+    if bytes.is_empty() || bytes.len() > MAX_INLINE_HTML_IMAGE_BYTES {
+        return resolved;
+    }
+    let low = resolved.to_ascii_lowercase();
+    let mime = if low.ends_with(".png") {
+        "image/png"
+    } else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if low.ends_with(".webp") {
+        "image/webp"
+    } else if low.ends_with(".gif") {
+        "image/gif"
+    } else if low.ends_with(".svg") {
+        "image/svg+xml"
+    } else {
+        return resolved;
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    format!("data:{};base64,{}", mime, b64)
+}
+
 pub async fn export_standalone_html(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1648,6 +2389,11 @@ pub async fn export_standalone_html(
         .get_project(&project_id)?
         .ok_or_else(|| ApiError::not_found("Project not found"))?;
     let records = state.db.list_files_with_content(&project_id)?;
+    let known_paths: HashSet<String> = records.iter().map(|r| r.meta.path.clone()).collect();
+    let records_by_path: HashMap<String, &[u8]> = records
+        .iter()
+        .map(|r| (r.meta.path.clone(), r.content.as_slice()))
+        .collect();
     let text_map: HashMap<String, String> = records
         .iter()
         .filter(|r| !r.meta.is_binary)
@@ -1658,9 +2404,13 @@ pub async fn export_standalone_html(
             )
         })
         .collect();
+    let graphicspaths = extract_graphicspaths(&text_map);
+    let bib_entries = collect_project_bib_entries(&records);
     let (flat, _) = flatten_latex_source(&project.main_file, &text_map, true);
-    let md = convert_latex_to_markdown(&flat);
-    let body_html = render_markdown_to_html(&md);
+    let md = convert_latex_to_markdown_with_context(&flat, &known_paths, &graphicspaths, &bib_entries);
+    let body_html = render_markdown_to_html_with_images(&md, &|src| {
+        inline_image_data_uri(src, &records_by_path, &known_paths, &graphicspaths)
+    });
 
     let html = format!(
         r#"<!DOCTYPE html>
@@ -1678,6 +2428,9 @@ pub async fn export_standalone_html(
   blockquote p {{ margin: 4px 0; }}
   ul {{ padding-left: 22px; }}
   li {{ margin: 4px 0; }}
+  figure {{ margin: 18px 0; text-align: center; }}
+  figure img {{ max-width: 100%; height: auto; border: 1px solid #e5e7eb; border-radius: 4px; }}
+  figcaption {{ margin-top: 6px; font-size: 13px; color: #4b5563; font-style: italic; }}
   table {{ width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px; }}
   th, td {{ border: 1px solid #d1d5db; padding: 6px 10px; text-align: left; }}
   thead th {{ background: #f3f4f6; font-weight: 700; }}
@@ -1859,5 +2612,138 @@ We present \textbf{RustLaTex}, a fast editor \cite{lamport1994latex} with $E = m
 "#;
         // Body prose words: Introduction (1) + We present RustLaTex a fast editor with (7) = 8
         assert_eq!(count_latex_prose_words(tex), 8);
+    }
+
+    #[test]
+    fn test_strip_comments_ignores_commented_verbatim_single_line_verbatim_and_url_percent() {
+        let src = r#"%!TEX program = xelatex
+\documentclass{article}
+\begin{document}
+% \begin{verbatim}
+% TODO: secret critique must never leak
+% \end{verbatim}
+\begin{verbatim}inline 100% ok\end{verbatim} % trailing note stripped
+See \url{https://example.com/a%20b} for details. % another secret
+\begin{verbatim}
+\input{should_not_expand}
+printf("100% verbatim % ok");
+\end{verbatim}
+\end{document}
+"#;
+        let mut files = HashMap::new();
+        files.insert("main.tex".into(), src.into());
+        files.insert("should_not_expand.tex".into(), "EXPANDED!".into());
+
+        let (flat, inlined) = flatten_latex_source("main.tex", &files, true);
+        assert!(inlined.is_empty());
+        assert!(flat.contains("%!TEX program = xelatex"));
+        assert!(!flat.contains("secret critique"));
+        assert!(!flat.contains("trailing note stripped"));
+        assert!(!flat.contains("another secret"));
+        assert!(flat.contains("\\url{https://example.com/a%20b}"));
+        assert!(flat.contains("\\input{should_not_expand}"));
+        assert!(!flat.contains("EXPANDED!"));
+        assert!(flat.contains("printf(\"100% verbatim % ok\");"));
+    }
+
+    #[test]
+    fn test_todo_leak_detector_precision_comments_vs_prose_and_macros() {
+        // Real leaks (must flag)
+        assert!(line_has_todo_leak("% TODO: strip before arXiv"));
+        assert!(line_has_todo_leak("% fixme: tighten bound"));
+        assert!(line_has_todo_leak("Precision 98.5\\%. % hack: temporary"));
+        assert!(line_has_todo_leak("TODO: finish Section 4"));
+        assert!(line_has_todo_leak("We will \\todo{add ablation} soon."));
+
+        // Non-leaks (must NOT flag)
+        assert!(!line_has_todo_leak("Unlike an ad-hoc hack or Hack's law heuristic."));
+        assert!(!line_has_todo_leak("Our methodology supports todonotes cleanly."));
+        assert!(!line_has_todo_leak("%!TEX program = xelatex"));
+        assert!(!line_has_todo_leak("\\newcommand{\\todo}[1]{\\textbf{#1}}"));
+    }
+
+    #[test]
+    fn test_graphicspath_extraction_and_asset_resolution() {
+        let mut tex_map = HashMap::new();
+        tex_map.insert(
+            "main.tex".into(),
+            "\\documentclass{article}\n\\graphicspath{{figures/}{./figs/}}\n\\begin{document}\\end{document}\n".into(),
+        );
+        let gps = extract_graphicspaths(&tex_map);
+        assert_eq!(gps, vec!["figures/".to_string(), "figs/".to_string()]);
+
+        let known: HashSet<String> = ["figures/curve.png".into(), "figs/diagram.pdf".into()]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            resolve_asset_path("curve", &known, &gps).as_deref(),
+            Some("figures/curve.png")
+        );
+        assert_eq!(
+            resolve_asset_path("diagram", &known, &gps).as_deref(),
+            Some("figs/diagram.pdf")
+        );
+        assert_eq!(resolve_asset_path("missing_fig", &known, &gps), None);
+    }
+
+    #[test]
+    fn test_markdown_and_html_tables_math_images_labels_and_references() {
+        let tex = r#"\documentclass{article}
+\graphicspath{{figures/}}
+\title{Audit Test}
+\begin{document}
+\maketitle
+\section{Intro}\label{sec:intro}
+We cite \cite{vaswani2017attention} and reach $98.5\%$ with $\text{my\_var}$.
+\begin{equation}
+E = mc^2 \label{eq:einstein}
+\end{equation}
+\begin{figure}[h]
+\includegraphics{curve}
+\caption{Training curve.}\label{fig:curve}
+\end{figure}
+\begin{tabular}{lcc}
+\toprule
+Model & Accuracy (\%) & Params \\
+\midrule
+Baseline A & 84.2\% & 12M \\ \hline
+Method \& Theory & 91.7\% & 8M \\
+Ours & \textbf{96.4\%} & \textbf{6M}
+\end{tabular}
+\bibliography{references}
+\end{document}
+"#;
+        let known: HashSet<String> = ["figures/curve.png".into()].into_iter().collect();
+        let gps = vec!["figures/".to_string()];
+        let bib = parse_bibtex_entries(
+            r#"@inproceedings{vaswani2017attention,
+  author = {Ashish Vaswani},
+  title = {{Attention Is All You Need}},
+  booktitle = {NeurIPS},
+  year = {2017}
+}
+@book{knuth1984tex,
+  author = {Donald Knuth},
+  title = {The TeXbook},
+  year = {1984}
+}"#,
+        );
+
+        let md = convert_latex_to_markdown_with_context(tex, &known, &gps, &bib);
+        assert!(md.contains("$98.5\\%$"));
+        assert!(md.contains("$\\text{my\\_var}$"));
+        assert!(!md.contains("\\label{eq:einstein}"));
+        assert!(md.contains("![Figure](figures/curve.png)"));
+        assert!(md.contains("| Model | Accuracy (%) | Params |\n| --- | --- | --- |\n| Baseline A | 84.2% | 12M |\n| Method & Theory | 91.7% | 8M |\n| Ours | **96.4%** | **6M** |"));
+        assert!(md.contains("## References"));
+        assert!(md.contains("**[vaswani2017attention]** Ashish Vaswani (2017). *Attention Is All You Need*. NeurIPS."));
+        assert!(!md.contains("knuth1984tex"));
+
+        let html = render_markdown_to_html(&md);
+        assert!(html.contains("<figure>\n  <img src=\"figures/curve.png\" alt=\"Figure\" />\n  <figcaption>Training curve.</figcaption>\n</figure>"));
+        assert!(!html.contains("![Figure]("));
+        assert!(html.contains("<td>Method &amp; Theory</td>"));
+        assert!(html.contains("<td><strong>96.4%</strong></td>"));
+        assert!(html.contains("<h2>References</h2>"));
     }
 }

@@ -1854,6 +1854,32 @@ button.ghost.active {
   gap: 8px;
 }
 
+.arxiv-manifest-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 11.5px;
+}
+
+.arxiv-manifest-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.arxiv-manifest-files {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .ai-stream-box {
   background: var(--bg-input);
   border: 1px solid var(--accent);

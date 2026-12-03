@@ -6034,3 +6034,188 @@ async fn test_ws_stale_epoch_subscribe_and_update_rejected_without_corrupting_sq
 
     assert_eq!(fresh_text.get_string(&fresh_doc.transact()), replacement);
 }
+
+#[tokio::test]
+async fn test_arxiv_packager_graphicspath_todo_precision_commented_verbatim_and_html_embedded_figures()
+{
+    use flate2::read::GzDecoder;
+    use std::io::{Cursor, Read};
+    use zip::ZipArchive;
+
+    let srv = TestServer::start_in_memory().await;
+    let owner = client_with_cookies();
+
+    let created: Value = owner
+        .post(srv.url("/api/projects"))
+        .json(&json!({
+            "title": "ArXiv Regression Paper",
+            "owner_name": "Alice",
+            "template": "blank"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+    let upsert = |path: &'static str, content: &'static str| {
+        let owner = owner.clone();
+        let url = srv.url(&format!("/api/projects/{}/files", project_id));
+        async move {
+            let r = owner
+                .post(&url)
+                .json(&json!({ "path": path, "content": content }))
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success(), "upsert {path} failed");
+        }
+    };
+
+    upsert(
+        "main.tex",
+        "%!TEX program = xelatex\n\\documentclass{article}\n\\usepackage{amsmath,booktabs,graphicx}\n\\graphicspath{{figures/}}\n\\title{ArXiv Regression}\n\\begin{document}\n\\maketitle\n\\begin{abstract}Short test abstract for venue budget validation.\\end{abstract}\n\\input{sections/intro}\n\\include{sections/method}\n\\bibliography{references}\n\\end{document}\n",
+    )
+    .await;
+    upsert(
+        "sections/intro.tex",
+        "\\section{Intro}\\label{sec:intro}\n% TODO: real comment leak\nUnlike an ad-hoc hack or Hack's law, we cite \\cite{vaswani2017attention} with $98.5\\%$ and $\\text{my\\_var}$.\n",
+    )
+    .await;
+    upsert(
+        "sections/method.tex",
+        "\\section{Method \\& Results}\n\\begin{equation}\na = b + c \\label{eq:abc}\n\\end{equation}\n\\begin{figure}[h]\n\\includegraphics{curve}\n\\caption{Curve caption.}\\label{fig:curve}\n\\end{figure}\n% \\begin{verbatim}\n% TODO: secret commented verbatim critique\n% \\end{verbatim}\n\\begin{verbatim}\nprintf(\"100% verbatim % ok\");\n\\end{verbatim}\n\\begin{tabular}{lcc}\n\\toprule\nModel & Acc (\\%) & Params \\\\\n\\midrule\nBaseline & 84.2\\% & 12M \\\\ \\hline\nMethod \\& Theory & 91.7\\% & 8M \\\\\nOurs & \\textbf{96.4\\%} & \\textbf{6M}\n\\end{tabular}\n",
+    )
+    .await;
+    upsert(
+        "references.bib",
+        "@inproceedings{vaswani2017attention,\n  author = {Ashish Vaswani},\n  title = {{Attention Is All You Need}},\n  booktitle = {NeurIPS},\n  year = {2017}\n}\n@book{knuth1984tex,\n  author = {Donald Knuth},\n  title = {The TeXbook},\n  year = {1984}\n}\n",
+    )
+    .await;
+    upsert("main.aux", "\\relax\n").await;
+
+    // Upload real PNG figure into figures/curve.png
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAADklEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")
+        .unwrap();
+    let form = reqwest::multipart::Form::new()
+        .text("folder", "figures")
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(png_bytes.clone())
+                .file_name("curve.png")
+                .mime_str("image/png")
+                .unwrap(),
+        );
+    let up = owner
+        .post(srv.url(&format!("/api/projects/{}/files/upload", project_id)))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert!(up.status().is_success());
+
+    // 1. Readiness audit: graphicspath resolved, prose "hack" NOT flagged, 2 real TODO comments flagged, manifest preview populated
+    let rep: Value = owner
+        .get(srv.url(&format!("/api/projects/{}/readiness?venue=neurips", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rep["missing_figures"], json!([]));
+    assert_eq!(rep["broken_refs"], json!([]));
+    assert_eq!(rep["undefined_citations"], json!([]));
+    assert_eq!(rep["score"], 89); // 100 - 3 (unused bib) - 8 (TODOs)
+    assert_eq!(rep["ready_for_submission"], true);
+    let todos = rep["todo_leaks"].as_array().unwrap();
+    assert_eq!(todos.len(), 2);
+    assert!(todos.iter().all(|t| !t["snippet"].as_str().unwrap().contains("ad-hoc hack")));
+    assert_eq!(
+        rep["package_preview"]["packaged_files"],
+        json!(["figures/curve.png", "main.tex", "references.bib"])
+    );
+    assert_eq!(
+        rep["package_preview"]["inlined_inputs"],
+        json!(["sections/intro.tex", "sections/method.tex"])
+    );
+    assert_eq!(rep["package_preview"]["excluded_junk"], json!(["main.aux"]));
+    assert_eq!(rep["package_preview"]["stripped_comment_lines"], 4);
+
+    // 2. arXiv .tar.gz and .zip: commented-out verbatim block stripped cleanly, binary PNG intact
+    let tgz_bytes = owner
+        .get(srv.url(&format!(
+            "/api/projects/{}/export/arxiv?format=tar.gz&flatten=true&strip_comments=true",
+            project_id
+        )))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let mut gz = GzDecoder::new(&tgz_bytes[..]);
+    let mut tar_bytes = Vec::new();
+    gz.read_to_end(&mut tar_bytes).unwrap();
+    let tar_str = String::from_utf8_lossy(&tar_bytes);
+    assert!(!tar_str.contains("secret commented verbatim critique"));
+    assert!(!tar_str.contains("real comment leak"));
+    assert!(tar_str.contains("printf(\"100% verbatim % ok\");"));
+    assert!(tar_str.contains("figures/curve.png"));
+
+    let zip_bytes = owner
+        .get(srv.url(&format!(
+            "/api/projects/{}/export/arxiv?format=zip&flatten=true&strip_comments=true",
+            project_id
+        )))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let mut za = ZipArchive::new(Cursor::new(zip_bytes.to_vec())).unwrap();
+    let mut fig_buf = Vec::new();
+    za.by_name("figures/curve.png")
+        .unwrap()
+        .read_to_end(&mut fig_buf)
+        .unwrap();
+    assert_eq!(fig_buf, png_bytes);
+
+    // 3. Markdown & Standalone HTML: math, tables, embedded data-URI figure, references
+    let md = owner
+        .get(srv.url(&format!("/api/projects/{}/export/markdown", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(md.contains("$98.5\\%$"));
+    assert!(md.contains("$\\text{my\\_var}$"));
+    assert!(!md.contains("\\label{eq:abc}"));
+    assert!(md.contains("![Figure](figures/curve.png)"));
+    assert!(md.contains("| Method & Theory | 91.7% | 8M |"));
+    assert!(md.contains("| Ours | **96.4%** | **6M** |"));
+    assert!(md.contains("## References"));
+    assert!(md.contains("Attention Is All You Need"));
+    assert!(!md.contains("knuth1984tex"));
+
+    let html = owner
+        .get(srv.url(&format!("/api/projects/{}/export/html", project_id)))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("<figure>\n  <img src=\"data:image/png;base64,"));
+    assert!(html.contains("<figcaption>Curve caption.</figcaption>"));
+    assert!(!html.contains("![Figure]("));
+    assert!(!html.contains("\\label{eq:abc}"));
+    assert!(html.contains("<td>Method &amp; Theory</td>"));
+    assert!(html.contains("<h2>References</h2>"));
+}

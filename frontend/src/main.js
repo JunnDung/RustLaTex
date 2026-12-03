@@ -4012,6 +4012,7 @@ async function renderWorkspace(projectId) {
   async function openReadinessExportModal(venueOverride = null) {
     if (venueOverride) state.readinessVenue = venueOverride;
     const venue = state.readinessVenue || 'neurips';
+    await flushPendingEditorEdits();
     let rep;
     try {
       rep = await api(
@@ -4024,6 +4025,7 @@ async function renderWorkspace(projectId) {
 
     const scoreColor = rep.score >= 85 ? 'var(--accent)' : rep.score >= 65 ? 'var(--amber)' : 'var(--red)';
     const sevIcon = (sev) => (sev === 'pass' ? '✅' : sev === 'error' ? '❌' : sev === 'warning' ? '⚠️' : 'ℹ️');
+    const pkg = rep.package_preview || null;
 
     showModal(
       `📊 ${t('readinessExport')} — arXiv, Camera-Ready, Markdown & HTML`,
@@ -4078,7 +4080,7 @@ async function renderWorkspace(projectId) {
                   .slice(0, 10)
                   .map(
                     (tk) =>
-                      `<button class="sm btn-jump-todo" data-file="${esc(tk.file)}" data-line="${tk.line}">${esc(tk.file)}:${tk.line}</button>`
+                      `<button class="sm btn-jump-todo" data-file="${esc(tk.file)}" data-line="${tk.line}" title="${esc(tk.snippet || '')}">${esc(tk.file)}:${tk.line}</button>`
                   )
                   .join('')}
               </div>
@@ -4115,6 +4117,21 @@ async function renderWorkspace(projectId) {
             </label>
           </div>
         </div>
+        ${
+          pkg
+            ? `<div id="arxiv-package-manifest" class="arxiv-manifest-strip">
+                <div class="arxiv-manifest-stats">
+                  <span class="badge accent">${pkg.packaged_files.length} packaged</span>
+                  <span class="badge">${pkg.inlined_inputs.length} inlined</span>
+                  <span class="badge">${pkg.excluded_junk.length} aux excluded</span>
+                  <span class="badge">${pkg.stripped_comment_lines} comment lines stripped</span>
+                </div>
+                <div class="arxiv-manifest-files" title="${esc(pkg.packaged_files.join(', '))}">
+                  Archive: ${esc(pkg.packaged_files.slice(0, 8).join(', '))}${pkg.packaged_files.length > 8 ? ` +${pkg.packaged_files.length - 8} more` : ''}
+                </div>
+              </div>`
+            : ''
+        }
         <div class="export-card-grid">
           <button id="btn-exp-arxiv-tgz" class="primary sm" style="justify-content:center">📦 arXiv .tar.gz</button>
           <button id="btn-exp-arxiv-zip" class="sm" style="justify-content:center">🗜 arXiv .zip</button>
@@ -4142,19 +4159,24 @@ async function renderWorkspace(projectId) {
       const strip = document.getElementById('exp-strip-comments')?.checked ?? true;
       return `/api/projects/${encodeURIComponent(projectId)}/export/arxiv?format=${encodeURIComponent(fmt)}&flatten=${flatten}&strip_comments=${strip}`;
     };
-    document.getElementById('btn-exp-arxiv-tgz').onclick = () => {
+    document.getElementById('btn-exp-arxiv-tgz').onclick = async () => {
+      await flushPendingEditorEdits();
       window.location.href = buildArxivUrl('tar.gz');
     };
-    document.getElementById('btn-exp-arxiv-zip').onclick = () => {
+    document.getElementById('btn-exp-arxiv-zip').onclick = async () => {
+      await flushPendingEditorEdits();
       window.location.href = buildArxivUrl('zip');
     };
-    document.getElementById('btn-exp-arxiv-tex').onclick = () => {
+    document.getElementById('btn-exp-arxiv-tex').onclick = async () => {
+      await flushPendingEditorEdits();
       window.location.href = buildArxivUrl('tex');
     };
-    document.getElementById('btn-exp-markdown').onclick = () => {
+    document.getElementById('btn-exp-markdown').onclick = async () => {
+      await flushPendingEditorEdits();
       window.location.href = `/api/projects/${encodeURIComponent(projectId)}/export/markdown`;
     };
-    document.getElementById('btn-exp-html').onclick = () => {
+    document.getElementById('btn-exp-html').onclick = async () => {
+      await flushPendingEditorEdits();
       window.location.href = `/api/projects/${encodeURIComponent(projectId)}/export/html`;
     };
     document.getElementById('btn-exp-git-bundle').onclick = async () => {
