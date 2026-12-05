@@ -6,7 +6,7 @@
 
 **RustLaTex** is a blazing-fast, lightweight, **100% open-source and forever free (MIT)** collaborative, **AI-native & MCP-first** LaTeX IDE built with **Rust**, **Axum**, **SQLite**, **Yrs/Yjs CRDT**, **CodeMirror 6**, **Vite 8 (Rolldown)**, and **KaTeX 0.19**.
 
-Self-host it on your own laptop, lab server, or Docker container as a single **15.7 MB** native binary — no MongoDB, no Redis, no collaborator limits, no 10-second compile timeout paywalls, and full first-class **Model Context Protocol (`2026-07-28` Stateless Core + Official `io.modelcontextprotocol/tasks` MRTR Extension + `2025-xx` dual-era compat)** support for Claude Code, Claude Desktop, Cursor, Antigravity, and local Ollama models.
+Self-host it on your own laptop, lab server, or Docker container as a single **16.3 MB** native binary — no MongoDB, no Redis, no collaborator limits, no 10-second compile timeout paywalls, and full first-class **Model Context Protocol (`2026-07-28` Stateless Core + Official `io.modelcontextprotocol/tasks` MRTR Extension + `2025-xx` dual-era compat)** support for Claude Code, Claude Desktop, Cursor, Antigravity, and local Ollama models.
 
 ---
 
@@ -21,22 +21,24 @@ Self-host it on your own laptop, lab server, or Docker container as a single **1
 | **Publication Readiness & arXiv Packager** | Manual | Manual | CLI scripts | **Live 0–100 Venue Readiness Audit (NeurIPS/ICML/ICLR/IEEE/ACM/Thesis), TODO-Leak Detector & 1-Click arXiv `.tar.gz`/`.zip` (Flattened + Comment-Stripped), Markdown & HTML Export** |
 | **Bidirectional PDF SyncTeX** | Yes | Yes | Yes | **Built-in Forward & Reverse SyncTeX (`tectonic --synctex`, `pdflatex -synctex=1`, AND Built-in Rust Fast-PDF Line Map)** |
 | **Real-time CRDT + Live Cursors** | 1 collab Free / Paid Pro | Yes (Yjs) | No | **Unlimited (Yrs/Yjs CRDT + Offline IndexedDB + Editor & Viewer roles)** |
-| **Instant Live Math & Algorithm Preview** | No | No | Hover math only | **~60 ms KaTeX 0.19 Preview (`algorithm`, `theorem`, `lstlisting`/`minted`, `\footnote`, `\newcommand`, Floating Math Card, Click-to-Source)** |
+| **Instant Live Math & Algorithm Preview** | No | No | Hover math only | **~25–34 ms KaTeX 0.19 Preview (`algorithm`, `theorem`, `lstlisting`/`minted`, `\footnote`, `\newcommand`, Floating Math Card, Click-to-Source)** |
 | **Git Repository & History** | Paid Pro ($200+/yr) | Native Git | Native Git | **Free Snapshots + Diff + Restore + Cloneable `.bundle` Git Repo Export** |
-| **Resource Footprint** | SaaS / ~1,800 MB CE | 2 containers | ~680 MB (1 user) | **Single 15.7 MB Rust binary (8.2 MB idle / 14.7 MB for 8 active browsers)** |
+| **Resource Footprint** | SaaS / ~1,800 MB CE | 2 containers | ~680 MB (1 user) | **Single 16.3 MB Rust binary (8.7 MB idle / 15.1 MB for 8 active browsers)** |
 | **License** | Proprietary / AGPL+Pro | AGPL-3.0 | MIT | **MIT (100% Free & Open Source)** |
 
-### Measured Release Benchmarks (v0.6.0 Windows x64, Rust Unit & Integration Suite + Playwright E2E)
+### Measured Release Benchmarks (v0.6.0 Windows x64, Rust Unit & Integration Suite + Headed Chromium)
 
 | Metric | Measured Result |
 |---|---|
-| Single portable release binary (embedded CodeMirror 6 + Yjs + KaTeX 0.19 + Vite 8 + MCP `2026-07-28` + Tasks MRTR + SyncTeX + arXiv `.tar.gz` + Streaming Copilot/OCR) | **15.68 MB** (`16,443,904` bytes) |
-| Frontend production build time (Vite 8.4.1 + Rolldown) | **382 ms** |
-| Server RAM at idle / with 8 concurrent browsers | **8.15 MB / 14.65 MB** |
-| Keystroke → Instant KaTeX live preview (p50 / p95) | **61.6 ms / 70.8 ms** |
-| Keystroke → Remote browser peer CRDT sync (p50 / p95) | **78.4 ms / 101.8 ms** |
-| 25-user concurrent CRDT stress test (300 persisted SQLite WAL writes) | **588–630 writes/s** (`p50=23 ms`, `p99=40–49 ms`, 100% convergence) |
-| 20-section / 20-equation / 10-table PDF build + SyncTeX index (Built-in Rust Fast-PDF) | **2 ms p50 server / 3.2 ms p50 E2E HTTP** (`p95=3.6 ms`, cold `11.6 ms`, 6-page PDF + 74 SyncTeX anchors) |
+| Single portable release binary (embedded CodeMirror 6 + Yjs + KaTeX 0.19 + Vite 8 + MCP `2026-07-28` + Tasks MRTR + SyncTeX + arXiv `.tar.gz` + Streaming Copilot/OCR) | **16.32 MB** (`17,115,136` bytes; `1.97 MB` embedded `web/dist` across 66 files) |
+| Frontend production build time (Vite 8.4.1 + Rolldown) | **411 ms** warm median (`407–419 ms`, `n=5`; cold `532 ms`) |
+| Server RAM at idle / with 8 concurrent browsers | **8.74 MB / 15.13 MB** RSS (`2.57 MB / 6.89 MB` private, 2-trial median) |
+| Keystroke → Instant KaTeX live preview (p50 / p95, `n=40`) | **25.3 ms / 29.3 ms** painted small (`23.9 / 26.7 ms` DOM) · **33.9 ms / 38.3 ms** painted 20-sec doc (`32.4 / 36.4 ms` DOM) |
+| Keystroke → Remote browser peer CRDT sync (p50 / p95, `n=40`) | **22.6 ms / 23.7 ms** remote editor DOM · **44.8 ms / 46.3 ms** remote painted KaTeX preview |
+| 25-user concurrent CRDT stress test (300 persisted SQLite WAL writes) | **657–903 writes/s** live disk WAL (`p50=9.1–14.7 ms`, `p99=64–107 ms`, 100% convergence) · **475–605 writes/s** Rust in-memory suite (`p50=23.5–32.7 ms`, `p99=40–59 ms`) |
+| 20-section / 20-equation / 10-table PDF build + SyncTeX index (Built-in Rust Fast-PDF) | **1 ms p50 server (`p95=3 ms`) / 2.8–4.1 ms p50 E2E HTTP** (`p95=3.7–5.6 ms`, cold `10–11 ms` server, 4-page PDF + 71 SyncTeX anchors) |
+
+> Reproduce every figure locally against a compiled release binary with `node scripts/benchmark-release.mjs --headed` (or `npm --prefix frontend run bench:release`). Full methodology and machine protocol: [`docs/2026-12-03-benchmarks.md`](docs/2026-12-03-benchmarks.md).
 
 ---
 
